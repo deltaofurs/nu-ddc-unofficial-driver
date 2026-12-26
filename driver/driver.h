@@ -1,0 +1,518 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * driver.h - Core KMDF 1.31 device context, page-aligned 64B-isolated hot runtime,
+ * lifecycle, and module interfaces.
+ */
+#pragma once
+
+#include "precomp.h"
+
+/* Custom device setup class GUID (instantiated in guids.c) */
+EXTERN_C const GUID GUID_DEVCLASS_NUDDC;
+
+/* Isoch OUT & Feedback IN fixed pool dimensions */
+#define NUDDC_URB_SIZE_VARIANTS         5U    /* OUT UrbMs in {1, 2, 4, 8, 16} => 8..128 packets */
+#define NUDDC_FB_SIZE_VARIANTS          3U    /* FB FbUrbMs in {4, 8, 16} => 4, 8, 16 packets */
+#define NUDDC_OUT_URB_SLOTS             NUDDC_MAX_QUEUE_COUNT /* 6 pre-allocated slots */
+#define NUDDC_FB_URB_SLOTS              2U    /* 2 rotating Feedback IN URBs */
+#define NUDDC_FB_DMA_BUF_BYTES          64U   /* Single 64B cache line accommodates up to 16 * 4B */
+#define NUDDC_FB_WINDOW_DEDUP_MS        16U   /* Mandatory 16 ms XMOS feedback dedup window (62.5 Hz) */
+#define NUDDC_FB_SPARSE_STRIDE_MS       16U   /* Sparse 1-pkt Explicit-StartFrame FB stride (62.5 Hz) */
+#define NUDDC_FB_SPARSE_MAX_ZERO_LEN    4U    /* Consecutive pktLen==0 limit before auto-fallback */
+#define NUDDC_MAX_CONSEC_BAD_START      16U   /* Auto safe-stop threshold on BAD_START_FRAME */
+#define NUDDC_MAX_CONSEC_URB_ERRS       8U    /* Generic consecutive URB error auto-stop limit */
+#define NUDDC_MIN_REMAINING_STACK_BYTES 6144U /* Stack guard replacing atomic SubmitRecursionDepth */
+
+C_ASSERT(NUDDC_OUT_URB_SLOTS == 6U);
+
+/* Packed 64-bit WASAPI producer state bitfields (NUDDC_KS_PRODUCER_LINE.WriteStatePacked) */
+#define NUDDC_KS_WSTATE_FRAMES_MASK  0x00003FFFFFFFFFFFULL /* Bits [45:0]: ValidWriteFrames */
+#define NUDDC_KS_WSTATE_EOS_BIT      (1ULL << 46)          /* Bit  [46]:   EosReceived */
+#define NUDDC_KS_WSTATE_PKTMODE_BIT  (1ULL << 47)          /* Bit  [47]:   PacketModeActive */
+#define NUDDC_KS_WSTATE_EPOCH_SHIFT  48U                   /* Bits [63:48]: 16-bit ResetEpoch */
+#define NUDDC_KS_WSTATE_EPOCH_MASK   0xFFFF000000000000ULL
+
+typedef struct _NUDDC_DEVICE_CONTEXT NUDDC_DEVICE_CONTEXT, *PNUDDC_DEVICE_CONTEXT;
+typedef struct _NUDDC_HOT_RUNTIME    NUDDC_HOT_RUNTIME,    *PNUDDC_HOT_RUNTIME;
+
+/* Dedicated 64B cache line for Engine SpinLock (never shares a line with ActiveTuning) */
+typedef struct NUDDC_ALIGN64 _NUDDC_LOCK_LINE {
+    KSPIN_LOCK SpinLock;
+    uint8_t    Pad[56];
+} NUDDC_LOCK_LINE;
+C_ASSERT(sizeof(NUDDC_LOCK_LINE) == 64);
+
+/* Dedicated 64B cache line for URB drain reference count (defense-in-depth drain pin) */
+typedef struct NUDDC_ALIGN64 _NUDDC_DRAIN_LINE {
+    volatile LONG TotalActiveUrbCount; /* Running bias (1) + in-flight OUT + FB URBs */
+    uint8_t       Pad[60];
+} NUDDC_DRAIN_LINE;
+C_ASSERT(sizeof(NUDDC_DRAIN_LINE) == 64);
+
+/*
+ * Dedicated 64B cache line for WASAPI position & metadata snapshot:
+ *   - Single writer under LockLine.SpinLock (CPU #1 DPC + PASSIVE lifecycle transitions)
+ *   - Lock-free seqlock reader on CPU #2 (GetPosition & SetWritePacket)
+ */
+typedef struct NUDDC_ALIGN64 _NUDDC_KS_POS_SNAPSHOT {
+    volatile LONG Seq;                   /*  0.. 3: Seqlock counter (odd=writing, even=stable) */
+    uint32_t      StreamToken;           /*  4.. 7: Active WaveRT stream handle cookie */
+    uint64_t      CompletedFrames;       /*  8..15: Cumulative DMA-completed frames since STOP */
+    uint64_t      CompletedPackets;      /* 16..23: Cumulative full WaveRT packets completed */
+    uint64_t      LastCompletedQpcTicks; /* 24..31: QPC timestamp paired with CompletedFrames */
+    uint32_t      PlayRingCursorFrames;  /* 32..35: Exact CompletedFrames % BufferFrames */
+    uint32_t      WriteRingCursorFrames; /* 36..39: Exact Submitted/Play cursor (when running/stopped) */
+    uint32_t      BufferFrames;          /* 40..43: WaveRT cyclic buffer frames */
+    uint32_t      PacketFrames;          /* 44..47: BufferFrames / NotificationCount (0=Push) */
+    uint16_t      ResetEpoch;            /* 48..49: Matches ProdLine.WriteStatePacked[63:48] */
+    uint8_t       StreamOpen;            /* 50:     1 while WaveRT stream is open */
+    uint8_t       BufferAttached;        /* 51:     1 while WaveRT cyclic buffer is attached */
+    uint8_t       NotificationCount;     /* 52:     0=Push, 1..8=Event-driven */
+    uint8_t       IsRunning;             /* 53:     1 while USB engine actively serves WASAPI */
+    uint8_t       FrameStrideBytes;      /* 54:     4 (16-bit), 6 (24-bit packed), or 8 (32-bit) */
+    uint8_t       Reserved[9];           /* 55..63: Exact 64B cache line */
+} NUDDC_KS_POS_SNAPSHOT, *PNUDDC_KS_POS_SNAPSHOT;
+C_ASSERT(sizeof(NUDDC_KS_POS_SNAPSHOT) <= 64);
+C_ASSERT(sizeof(NUDDC_KS_POS_SNAPSHOT) == 64);
+
+/*
+ * Dedicated 64B cache line for WASAPI SetWritePacket producer state:
+ *   - CPU #2 updates via epoch-checked 64-bit CAS (zero SpinLock contention)
+ *   - CPU #1 reads via single ReadAcquire64 inside NuddcPrepareOutSlotLocked
+ */
+typedef struct NUDDC_ALIGN64 _NUDDC_KS_PRODUCER_LINE {
+    volatile LONG64 WriteStatePacked; /* ValidWriteFrames[45:0] | EOS[46] | PktMode[47] | Epoch[63:48] */
+    uint8_t         Pad[56];
+} NUDDC_KS_PRODUCER_LINE, *PNUDDC_KS_PRODUCER_LINE;
+C_ASSERT(sizeof(NUDDC_KS_PRODUCER_LINE) == 64);
+
+/* Dedicated 64B cache line for branchless SafeReadFrameIndex computation across all 6 OUT slots */
+typedef struct NUDDC_ALIGN64 _NUDDC_ZC_LINE {
+    uint64_t ZcStartFrames[NUDDC_OUT_URB_SLOTS]; /* 48B: ~0ULL when inactive/non-ZC */
+    uint64_t Pad[2];                             /* 16B -> 64B exact */
+} NUDDC_ZC_LINE;
+C_ASSERT(sizeof(NUDDC_ZC_LINE) == 64);
+
+/* Single Isoch OUT URB slot (192B = 3 cache lines; mutable hot fields in 0..31) */
+typedef struct NUDDC_ALIGN64 _NUDDC_OUT_URB_SLOT {
+    /* --- Hot per-URB mutable fields (0..31) --- */
+    uint64_t              ZeroCopyStartFrame;  /*  0.. 7: Monotonic start frame in flight */
+    uint32_t              SubmittedFrames;     /*  8..11 */
+    uint32_t              SubmittedPackets;    /* 12..15 */
+    uint32_t              UrbMsInFlight;       /* 16..19 */
+    uint32_t              DmaBufBytes;         /* 20..23 */
+    uint8_t               InUse;               /* 24 */
+    uint8_t               UsedZeroCopy;        /* 25: 1 if PartialMdl is active */
+    uint8_t               UsedChainedMdl;      /* 26: 1 if PartialMdl->Next=PartialMdl2 is active */
+    uint8_t               UsedPreroll;         /* 27: 1 if rate-change digital-zero pre-roll URB */
+    uint8_t               PoolIdxInFlight;     /* 28: Direct index into UrbMem[]/UrbPtr[] */
+    uint8_t               UsedPostroll;        /* 29: 1 if graceful click-free stop post-roll URB */
+    uint8_t               SyncRecursionDepth;  /* 30: Sync completion nesting depth (0 in async DPC) */
+    uint8_t               UsedExplicitFrame;   /* 31: 1 if submitted with Explicit StartFrame */
+    /* --- Read-only after pool allocation (32..167) --- */
+    PNUDDC_DEVICE_CONTEXT DevCtx;              /* 32..39 */
+    WDFREQUEST            Request;             /* 40..47 */
+    WDFMEMORY             UrbMem[NUDDC_URB_SIZE_VARIANTS]; /* 48..87: 8,16,32,64,128-pkt URBs */
+    PURB                  UrbPtr[NUDDC_URB_SIZE_VARIANTS]; /* 88..127: Cached URB pointers */
+    PVOID                 DmaBuf;              /* 128..135: Rate-adaptive fallback copy buffer */
+    PMDL                  DmaMdl;              /* 136..143: MDL for fallback DmaBuf */
+    PMDL                  PartialMdl;          /* 144..151: Primary Zero-Copy partial MDL */
+    PMDL                  PartialMdl2;         /* 152..159: Secondary wraparound chained partial MDL */
+    uint32_t              SlotIndex;           /* 160..163 */
+    uint8_t               DmaBufIsContiguous;  /* 164: 1 if DmaBuf allocated contiguously */
+    uint8_t               DmaBufIsBelow4GB;    /* 165: 1 if DmaBuf physically < 4 GB */
+    uint16_t              Reserved1;           /* 166..167 */
+    ULONG_PTR             SubmitSp;            /* 168..175: Stack ptr at WdfRequestSend (0-call guard) */
+    uint8_t               CacheLinePad[16];    /* 176..191: Pad to 192B (3 cache lines) */
+} NUDDC_OUT_URB_SLOT, *PNUDDC_OUT_URB_SLOT;
+C_ASSERT(sizeof(NUDDC_OUT_URB_SLOT) == 192);
+
+/* Single Feedback IN URB slot (128B = 2 cache lines; mutable hot fields in 0..31) */
+typedef struct NUDDC_ALIGN64 _NUDDC_FB_URB_SLOT {
+    /* --- Hot per-URB mutable fields (0..31) --- */
+    ULONG_PTR             SubmitSp;            /*  0.. 7: Stack ptr at WdfRequestSend (0-call guard) */
+    uint32_t              StartFrameInFlight;  /*  8..11: Active Explicit StartFrame when in flight */
+    uint16_t              FbMsInFlight;        /* 12..13: 16 for sparse, 4/8/16 for contiguous */
+    uint16_t              SubmittedPackets;    /* 14..15: 1 for sparse, 4/8/16 for contiguous */
+    uint16_t              DmaBufBytes;         /* 16..17: <= 1024 B */
+    uint16_t              PacketStrideBytes;   /* 18..19: <= 64 B */
+    uint8_t               InUse;               /* 20 */
+    uint8_t               UsedExplicitFrame;   /* 21: 1 if submitted with Explicit StartFrame */
+    uint8_t               UsedSparse1Pkt;      /* 22: 1 if submitted via SparseUrbPtr (1 pkt) */
+    uint8_t               PoolIdxInFlight;     /* 23: Direct index into UrbMem[]/UrbPtr[] */
+    uint8_t               SyncRecursionDepth;  /* 24: Sync completion nesting depth (0 in async DPC) */
+    uint8_t               SlotIndex;           /* 25: 0..NUDDC_FB_URB_SLOTS-1 */
+    uint16_t              ReservedHot;         /* 26..27 */
+    uint32_t              Reserved0;           /* 28..31 */
+    /* --- Read-only after pool allocation (32..127) --- */
+    PNUDDC_DEVICE_CONTEXT DevCtx;              /* 32..39 */
+    WDFREQUEST            Request;             /* 40..47 */
+    WDFMEMORY             UrbMem[NUDDC_FB_SIZE_VARIANTS]; /* 48..71: 4, 8, 16 packet URBs */
+    PURB                  UrbPtr[NUDDC_FB_SIZE_VARIANTS]; /* 72..95: Cached URB pointers */
+    WDFMEMORY             SparseUrbMem;        /* 96..103: 1-packet Sparse FB Isoch URB memory */
+    PURB                  SparseUrbPtr;        /* 104..111: Cached 1-packet Sparse FB URB pointer */
+    PVOID                 DmaBuf;              /* 112..119: 64B-aligned slice inside FbDmaPage */
+    PMDL                  DmaMdl;              /* 120..127 */
+} NUDDC_FB_URB_SLOT, *PNUDDC_FB_URB_SLOT;
+C_ASSERT(sizeof(NUDDC_FB_URB_SLOT) == 128);
+
+/* Shared memory & ASIO stream owner state (Section-backed + Dual-MDL: Pin vs Ring-only DMA) */
+typedef struct _NUDDC_SHM_STATE {
+    WDFFILEOBJECT volatile StreamOwnerFile; /* Strict single ASIO handle owner */
+    PEPROCESS              OwnerProcess;    /* Referenced owning EPROCESS */
+    PKEVENT                NotifyEvent;     /* Referenced user Win32 event */
+    PVOID                  SectionObject;   /* Referenced kernel-owned Section object */
+    PVOID                  SectionSystemVa; /* MmMapViewInSystemSpace base VA (Page 0..128) */
+    PVOID                  ShmKernelVa;     /* Non-paged SystemPTE VA from ShmPinMdl (528,384 B) */
+    PMDL                   ShmPinMdl;       /* Locked MDL pinning Page 0..128 (IoModifyAccess) */
+    PMDL                   ShmDmaMdl;       /* Dedicated DMA source MDL (Page 1..128, IoReadAccess) */
+    PVOID volatile         ShmUserVa;       /* UserMode Section view VA (atomically cleared) */
+    BOOLEAN                ShmIsContiguous; /* TRUE if all 128 DMA PFNs are physically contiguous */
+    BOOLEAN                ShmIsBelow4GB;   /* TRUE if all 128 DMA PFNs are physically < 4 GB */
+    /* Saved ASIO format so ASIO can resume after an intervening WASAPI session */
+    BOOLEAN                FormatConfigured;
+    uint32_t               ConfiguredRateHz;
+    uint32_t               ConfiguredFormatTag;
+    uint32_t               ConfiguredBufferFrames;
+    uint32_t               ConfiguredSilenceWord;
+    uint32_t               ConfiguredRingCapFrames;
+    NUDDC_ALT_CAP          ConfiguredAltCap;
+} NUDDC_SHM_STATE, *PNUDDC_SHM_STATE;
+
+/* Child PortCls WaveRT bus & stream bridge state (hot PosSnap & ProdLine live in Hot runtime) */
+typedef struct _NUDDC_KS_STATE {
+    /* ControlLock-protected lifetime state */
+    WDFDEVICE      ChildPdo;           /* Static child PDO (NULL when EnableWasapiChild == 0) */
+    BOOLEAN        WasapiChildEnabled; /* TRUE when Hardware Key EnableWasapiChild != 0 */
+    volatile LONG  KsChildConnected;   /* 1 while nuddc_ks.sys holds active bus interface */
+    BOOLEAN        StreamOpen;         /* TRUE while a WaveRT pin stream is open */
+    uint32_t       StreamToken;        /* Non-zero cookie identifying active WaveRT stream */
+    uint32_t       StreamRateHz;       /* Active WaveRT sample rate */
+    uint32_t       StreamValidBits;    /* 16, 24, or 32 (always 32-bit container on wire) */
+
+    /* SpinLock-protected WaveRT buffer, position & notification state (single writer) */
+    PMDL           WaveRtDmaMdl;       /* Dedicated DMA source MDL (KernelVa..BufferBytes) */
+    PVOID          WaveRtKernelVa;     /* Page-aligned non-paged WaveRT cyclic buffer VA */
+    uint32_t       BufferBytes;        /* Exact cyclic byte length */
+    uint32_t       BufferFrames;       /* BufferBytes / FrameStrideBytes */
+    uint32_t       NotificationCount;  /* 0=Push, 1..8=Event-driven */
+    uint32_t       PacketFrames;       /* BufferFrames / NotificationCount (0 when Push) */
+    uint8_t        BufferAttached;     /* 1 while WaveRtDmaMdl/WaveRtKernelVa are valid */
+    uint8_t        BufferIsContiguous; /* 1 if allocated via MmAllocateContiguousNodeMemory */
+    uint8_t        BufferIsBelow4GB;   /* 1 if physically allocated < 4 GB */
+    uint8_t        BufferNo64kSplit;   /* 1 if <=64KB buffer guaranteed inside single 64KB boundary */
+    uint16_t       ResetEpoch;         /* Epoch bumped ONLY on Open/Attach/Detach/STOP(Reset)/Close */
+    uint8_t        FrameStrideBytes;   /* 4 (16-bit), 6 (24-bit packed), or 8 (32-bit Zero-Copy) */
+    uint8_t        ReservedEpoch;
+
+    uint64_t       CompletedFrames;       /* Cumulative DMA-completed frames since STOP */
+    uint64_t       CompletedPackets;      /* Cumulative full WaveRT packets completed since STOP */
+    uint64_t       LastCompletedQpcTicks; /* QPC timestamp paired with CompletedFrames */
+    uint32_t       SubmitRingCursorFrames;/* Incremental SubmittedFrameIndex % BufferFrames (0 DIV) */
+    uint32_t       PlayRingCursorFrames;  /* Incremental CompletedFrames % BufferFrames (0 DIV) */
+    uint32_t       PacketFrameAccum;      /* Incremental CompletedFrames % PacketFrames (0 DIV) */
+    uint32_t       ReservedCursor;
+
+    PKEVENT        NotifyEvents[NUDDC_KS_MAX_NOTIFY_EVENTS];
+    uint32_t       NotifyEventCount;
+} NUDDC_KS_STATE, *PNUDDC_KS_STATE;
+
+/* Isochronous streaming engine state (resides inside page-aligned NUDDC_HOT_RUNTIME) */
+typedef struct _NUDDC_STREAM_ENGINE {
+    /* --- Hot DISPATCH_LEVEL persistent region (preserved across StreamStart) --- */
+    NUDDC_TUNING_PARAMS ActiveTuning;
+    NUDDC_PACING_STATE  Pacing;
+
+    uint64_t            SubmittedFrameIndex;   /* Monotonic frame frontier submitted to USB */
+    uint64_t            SafeReadFrameIndex;    /* Monotonic DMA-safe reclaim frontier */
+    uint64_t            LastNotifiedWriteIdx;  /* Dekker deduplication: last notified WriteIdx */
+    uint32_t            PrerollFramesRemaining;/* Rate-change digital-zero pre-roll frames left */
+    uint32_t            PoolOutBufBytes;       /* Allocated bytes per OUT slot fallback DmaBuf */
+
+    uint8_t             FbSparseFallbackLatched;   /* 1 if 3-way fallback latched off Sparse 1-pkt */
+    uint8_t             ChainedMdlFallbackLatched; /* 1 if runtime circuit-breaker tripped */
+    uint8_t             PpmCacheHit;               /* 1 if current stream seeded from per-rate ppm cache */
+    uint8_t             PoolAllocated;
+    uint8_t             AllOutDmaContiguous;
+    uint8_t             AllOutDmaBelow4GB;
+    uint8_t             FbDmaPageIsContiguous;
+    uint8_t             FbDmaBelow4GB;
+    uint8_t             RunningBiasActive;
+    uint8_t             PoolOutSlots;          /* Rate/session-adaptive active OUT slot count (2..6) */
+    uint8_t             PoolOutVariants;       /* Rate/session-adaptive OUT URB variants (1..5) */
+    uint8_t             PoolFbVariants;        /* Rate-adaptive FB URB variants (1..3) */
+    uint8_t             PoolMaxUrbMs;          /* Max OUT URB ms supported by active pool (1..16) */
+    uint8_t             PoolMaxFbUrbMs;        /* Max FB URB ms supported by active pool (4..16) */
+    int8_t              ActiveRateSlot;        /* Cached NuddcPacingSampleRateToSlot(SampleRateHz) */
+    uint8_t             LastOutEndedWithSilence; /* 1 when last submitted OUT URB ended with silence */
+    uint16_t            RequestedPrerollMs;      /* Unclamped user/default RateChangePrerollMs (<=500) */
+    uint8_t             EffectiveTelemFull;      /* 1 when ActiveTuning.TelemetryMode==FULL or TelemetryLeaseCount>0 */
+    uint8_t             ReservedHotPad;
+
+    /* Hot-read active stream format parameters (kept ahead of HotColdCacheGuard) */
+    uint32_t            SampleRateHz;
+    uint32_t            FormatTag;
+    uint32_t            AsioBufferFrames;
+    uint32_t            SilenceWord;
+    uint32_t            ActiveRingCapFrames;     /* Dynamic compact ASIO ring capacity (16384..65536) */
+    uint32_t            ActiveRingMask;          /* ActiveRingCapFrames - 1 */
+
+    uint64_t            PresentedFrames;       /* Kernel-private monotonic ASIO frames presented */
+    LONG                TimingSeq;             /* Kernel-private seqlock counter (always even at rest) */
+    uint32_t            ReservedTimingPad;     /* Explicit 8B alignment padding */
+
+    /* --- Hot per-session reset block (LastNotifiedThreshold..HotColdCacheGuard: zeroed on START) --- */
+    uint32_t            LastNotifiedThreshold; /* Dekker deduplication: last notified threshold */
+    uint32_t            NextOutStartFrame;
+    uint32_t            NextFbStartFrame;
+    uint32_t            ConsecutiveBadStartFrames;
+    uint32_t            ConsecutiveOutErrors;
+    uint32_t            ConsecutiveFbErrors;
+    uint32_t            ActiveOutCount;
+    uint32_t            FbWindowMsAccum;       /* Contiguous FB 16ms deduplication accumulator */
+    uint32_t            FbWindowLastValid16_16;/* Last valid 4B FB packet in current 16ms window */
+    uint8_t             FbWindowHasValid;      /* 1 if current 16ms window saw a valid 4B FB packet */
+    uint8_t             FbSparseActive;        /* 1 while Sparse 1-pkt FB IN is actively armed */
+    uint8_t             FbSparseConsecZeroLen; /* Consecutive pktLen==0 count in Sparse FB mode */
+    uint8_t             ExplicitFrameSeeded;
+    uint8_t             OutFrameEverSeeded;    /* Prevents concurrent BAD_START_FRAME rewind */
+    uint8_t             FbFrameSeeded;
+    uint8_t             HasLastDpcCpu;
+    uint8_t             AsioUrbRampHoldCount;  /* Bounded smooth URB growth ramp grace counter */
+    uint8_t             DrainingPostroll;      /* 1 while clean STOP/PAUSE zero-tail post-roll runs */
+    uint8_t             PostrollUrbsRemaining; /* Remaining post-roll URBs to submit (16-24 ms) */
+    uint16_t            ReservedSessionPad;
+
+    /* S3-A: Graceful click-free stop post-roll PCM C1 smoothstep fade state (used only on STOP/PAUSE) */
+    int32_t             PostrollLastL;
+    int32_t             PostrollLastR;
+    uint32_t            PostrollFadeStepQ30;
+    uint32_t            PostrollFadeUQ30;
+    uint32_t            PostrollFadeRemainingFrames;
+    uint32_t            ReservedPostrollPad;
+
+    uint64_t            TotalFramesSent;
+    uint64_t            TotalPacketsSent;
+    uint64_t            ZeroCopyUrbCount;
+    uint64_t            CopyFallbackUrbCount;
+    uint32_t            RingUnderrunCount;
+    uint32_t            DroppedPacketCount;
+    uint32_t            BadStartFrameCount;
+    uint32_t            LastUsbdStatus;
+    uint64_t            DpcCount;
+
+    /* --- Cold / synchronization / diagnostic region (64B guard prevents false sharing) --- */
+    uint8_t             HotColdCacheGuard[64];
+    KEVENT              AllUrbsDrainedEvent;
+    PVOID               FbDmaPage;             /* Single <4GB-preferred 4KB page for FbSlots[0..1] */
+
+    /* Cold active stream alt descriptor (used only at START / pool geometry) */
+    NUDDC_ALT_CAP       ActiveAltCap;
+    uint32_t            PoolFbBufBytes;        /* Allocated bytes per FB slot DmaBuf (pool reuse key) */
+    uint32_t            PoolFbPktStride;       /* FB packet stride bytes (pool reuse key) */
+    CCHAR               PoolOutStackSize;      /* Allocated OUT WDFREQUEST IRP stack size */
+    CCHAR               PoolFbStackSize;       /* Allocated FB WDFREQUEST IRP stack size */
+
+    uint64_t            QpcFreqHz;
+    uint32_t            TelemetryLeaseCount;   /* Active WDFFILEOBJECT telemetry leases (preserved across START) */
+    uint32_t            ReservedColdPad;
+
+    /* --- Cold per-session telemetry reset block (DpcIntervalCount..end: zeroed on START) --- */
+    uint64_t            DpcIntervalCount;
+    uint64_t            DpcIntervalSumUs_x100;
+    uint32_t            DpcLastUs;
+    uint32_t            DpcMaxUs;
+    uint32_t            LastDpcCpuCore;
+    uint32_t            CoreMigrationCount;
+} NUDDC_STREAM_ENGINE, *PNUDDC_STREAM_ENGINE;
+
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, SampleRateHz)     < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, FormatTag)        < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, AsioBufferFrames) < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, SilenceWord)      < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ActiveRateSlot)   < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, DrainingPostroll) < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, LastOutEndedWithSilence) < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ActiveRingCapFrames)     < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ActiveRingMask)          < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+
+/*
+ * Single page-aligned (>= 4096 B) non-paged hot runtime allocation.
+ * Guarantees true 64B hardware cache-line alignment for every hot sub-block
+ * despite KMDF allocating WDFDEVICE contexts on a 16B boundary.
+ */
+struct NUDDC_ALIGN64 _NUDDC_HOT_RUNTIME {
+    NUDDC_LOCK_LINE        LockLine;                       /* +0x000: 64B SpinLock line */
+    NUDDC_DRAIN_LINE       DrainLine;                      /* +0x040: 64B TotalActiveUrbCount line */
+    NUDDC_KS_POS_SNAPSHOT  PosSnap;                        /* +0x080: 64B WASAPI seqlock snapshot */
+    NUDDC_KS_PRODUCER_LINE ProdLine;                       /* +0x0C0: 64B WASAPI epoch-CAS producer */
+    NUDDC_ZC_LINE          ZcLine;                         /* +0x100: 64B ZcStartFrames[6] */
+    NUDDC_OUT_URB_SLOT     OutSlots[NUDDC_OUT_URB_SLOTS];  /* +0x140: 6 * 192B = 1152B */
+    NUDDC_FB_URB_SLOT      FbSlots[NUDDC_FB_URB_SLOTS];    /* +0x5C0: 2 * 128B = 256B */
+    NUDDC_STREAM_ENGINE    Engine;                         /* +0x6C0: 64B-aligned Engine state */
+};
+
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, LockLine)  % 64) == 0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, DrainLine) % 64) == 0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, PosSnap)   % 64) == 0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, ProdLine)  % 64) == 0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, ZcLine)    % 64) == 0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, OutSlots)  % 64) == 0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, FbSlots)   % 64) == 0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine)    % 64) == 0);
+
+/* Top-level WDFDEVICE context (16B-aligned by KMDF; points to page-aligned Hot runtime) */
+typedef struct _NUDDC_DEVICE_CONTEXT {
+    WDFDEVICE                  Device;
+    KEVENT                     ControlLock; /* Inline PASSIVE_LEVEL SynchronizationEvent serializer */
+    KEVENT                     HwAbortEvent;/* NotificationEvent signaled on D0Exit/SurpriseRemoval/ReleaseHw */
+    PNUDDC_HOT_RUNTIME         Hot;         /* Page-aligned (>=4096B) 64B-isolated hot runtime */
+
+    /* USB handles (IF 2 DFU is intentionally never stored or touched) */
+    WDFUSBDEVICE               UsbDevice;
+    WDFUSBINTERFACE            AcInterface;    /* Interface 0 (AudioControl) */
+    WDFUSBINTERFACE            AsOutInterface; /* Interface 1 (AudioStreaming OUT) */
+    WDFUSBPIPE                 OutIsochPipe;   /* EP 0x01 OUT (active only in Alt > 0) */
+    WDFUSBPIPE                 FbIsochPipe;    /* EP 0x81 IN  (active only in Alt > 0) */
+    USBD_PIPE_HANDLE           OutPipeHandle;  /* Cached WDM handle for DPC hot path */
+    WDFIOTARGET                OutIoTarget;    /* Cached I/O target for DPC hot path */
+    USBD_PIPE_HANDLE           FbPipeHandle;   /* Cached WDM handle for FB DPC hot path */
+    WDFIOTARGET                FbIoTarget;     /* Cached I/O target for FB DPC hot path */
+    uint8_t                    CurrentAsAltSetting;
+
+    /* Direct USBDI v1 bus interface for DISPATCH_LEVEL QueryBusTime (seed/recovery only) */
+    USB_BUS_INTERFACE_USBDI_V1 BusInterface;
+    BOOLEAN                    HasBusInterface;
+    BOOLEAN                    ChainedMdlsSupported; /* GUID_USB_CAPABILITY_CHAINED_MDLS */
+
+    /* Sleep-prevention power request (PowerRequestSystemRequired held only during playback) */
+    PVOID                      PowerRequest;
+    BOOLEAN                    SystemPowerRequestActive;
+
+    /* Hardware presence, power, ownership & clock state */
+    volatile LONG              HardwarePresent;
+    volatile LONG              DeviceInD0;
+    volatile LONG              StreamState;        /* NUDDC_STREAM_STATE */
+    volatile LONG              ActiveStreamOwner;  /* NUDDC_STREAM_OWNER (NONE/ASIO/WASAPI) */
+    uint32_t                   HardwareClockRateHz;/* Last rate locked on Clock Source 41 (0=unknown) */
+    BOOLEAN                    HasEnteredD0Once;
+    BOOLEAN                    NeedsClockReprogramAfterResume;
+    uint8_t                    RateChangedSinceLastPlay; /* 1 when clock rate changed since last START */
+    uint64_t                   LastClockVerifiedQpc;     /* QPC tick of last successful CS_CLOCK_VALID */
+    uint32_t                   LastClockVerifiedRateHz;  /* RateHz validated at LastClockVerifiedQpc */
+
+    /* Parsed descriptors & cached capabilities */
+    USB_DEVICE_DESCRIPTOR      UsbDeviceDesc;
+    NUDDC_UAC2_DESC_INFO       DescInfo;
+    NUDDC_CAPS_OUT             Caps;
+
+    /* Subsystems (cold/control fields; hot lines live in DevCtx->Hot) */
+    NUDDC_SHM_STATE            Shm;
+    NUDDC_KS_STATE             Ks;
+
+    /* Cold PASSIVE_LEVEL persisted tuning state (dedups registry writes on telem toggles) */
+    KEVENT                     PersistLock;
+    NUDDC_PERSISTED_TUNING_V1  LastPersistedBlob;
+    BOOLEAN                    HasPersistedBlob;
+
+    /*
+     * S3 + S1-A: Cold tail per-rate & 2-family (44.1x / 48x) crystal ppm seed cache
+     * separated by >= 64B from HardwarePresent/StreamState/ActiveStreamOwner and Ks
+     * to prevent cross-core false sharing (protected by Hot->LockLine.SpinLock).
+     */
+    uint8_t                    PpmCacheGuard[64];
+    int64_t                    CachedRate16_48[NUDDC_PACING_RATE_CACHE_SLOTS];
+    int64_t                    CachedFamilyBase16_48[NUDDC_PACING_FAMILY_COUNT];
+    uint8_t                    CachedRateValid[NUDDC_PACING_RATE_CACHE_SLOTS];
+    uint8_t                    CachedFamilyValid[NUDDC_PACING_FAMILY_COUNT];
+} NUDDC_DEVICE_CONTEXT, *PNUDDC_DEVICE_CONTEXT;
+
+C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48) >=
+         FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, HardwarePresent) + 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48) >=
+         FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, StreamState) + 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48) >=
+         FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, ActiveStreamOwner) + 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48) >=
+         FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, Ks) + sizeof(NUDDC_KS_STATE) + 64);
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NUDDC_DEVICE_CONTEXT, NuddcGetDeviceContext)
+
+/* Per-handle WDFFILEOBJECT context for lifetime-bound TelemetryLease & cleanup fence */
+typedef struct _NUDDC_FILE_CONTEXT {
+    BOOLEAN HoldsTelemetryLease;
+    BOOLEAN CleanedUp;
+} NUDDC_FILE_CONTEXT, *PNUDDC_FILE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NUDDC_FILE_CONTEXT, NuddcGetFileContext)
+
+/*
+ * Inline PASSIVE_LEVEL serializer embedded directly in NUDDC_DEVICE_CONTEXT.
+ * Immune to WDF child-handle disposal during Hybrid surprise-removal teardown
+ * while parent WDFDEVICE remains pinned via InterfaceReference.
+ */
+static __forceinline void
+NuddcAcquireControlLock(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    (void)KeWaitForSingleObject(
+        &DevCtx->ControlLock,
+        Executive,
+        KernelMode,
+        FALSE,
+        NULL
+    );
+}
+
+static __forceinline void
+NuddcReleaseControlLock(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    (void)KeSetEvent(&DevCtx->ControlLock, IO_NO_INCREMENT, FALSE);
+}
+
+/* Detect whether active WaveRT stream is packet-based (WASAPI Shared via SetWritePacket) */
+static __forceinline uint8_t
+NuddcKsIsPacketModeLocked(
+    _In_ const NUDDC_DEVICE_CONTEXT* DevCtx
+)
+{
+    uint64_t wstate = (uint64_t)ReadAcquire64(&DevCtx->Hot->ProdLine.WriteStatePacked);
+    uint16_t wEpoch = (uint16_t)(wstate >> NUDDC_KS_WSTATE_EPOCH_SHIFT);
+    return (wEpoch == DevCtx->Ks.ResetEpoch &&
+            (wstate & NUDDC_KS_WSTATE_PKTMODE_BIT) != 0ULL) ? 1U : 0U;
+}
+
+/*
+ * Publish consistent 64B WASAPI PosSnap cache line for lock-free CPU #2 readers.
+ * Caller MUST hold DevCtx->Hot->LockLine.SpinLock (defined once in ks_bus.c .text).
+ */
+_IRQL_requires_(DISPATCH_LEVEL)
+void
+NuddcKsPublishPosSnapLocked(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ BOOLEAN IsRunning
+);
+
+/* Publish live ActiveTuning fields to mapped ASIO SHM Consumer header under SpinLock */
+_IRQL_requires_(DISPATCH_LEVEL)
+void
+NuddcPublishTuningToShmLocked(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ BOOLEAN IncludeAsioCpu
+);
+
+/* Driver & PnP callbacks */
+DRIVER_INITIALIZE                     DriverEntry;
+EVT_WDF_DRIVER_DEVICE_ADD             NuddcEvtDeviceAdd;
+EVT_WDF_OBJECT_CONTEXT_DESTROY        NuddcEvtDeviceContextDestroy;
+EVT_WDF_DEVICE_PREPARE_HARDWARE       NuddcEvtDevicePrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE       NuddcEvtDeviceReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY               NuddcEvtDeviceD0Entry;
+EVT_WDF_DEVICE_D0_EXIT                NuddcEvtDeviceD0Exit;
+EVT_WDF_DEVICE_SURPRISE_REMOVAL       NuddcEvtDeviceSurpriseRemoval;
+EVT_WDF_FILE_CLEANUP                  NuddcEvtFileCleanup;
+EVT_WDF_IO_IN_CALLER_CONTEXT          NuddcEvtIoInCallerContext;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL    NuddcEvtIoDeviceControl;

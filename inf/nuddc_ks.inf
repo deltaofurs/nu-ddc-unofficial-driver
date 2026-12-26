@@ -1,0 +1,128 @@
+;=============================================================================
+; nuddc_ks.inf - Edition B: PortCls WaveRT Child Driver for WATERFALL NU-DDC
+; Target Child PDO: NUDDC_ENUM\VID_20B1&PID_3066&KS (enumerated by nuddc_drv.sys)
+; Target OS:        Windows 10 2004+ / Windows 11 x64 (Build 19041+)
+; Architecture:     Minimal PortCls WaveRT + Topology, Disable_SysFx = 1,
+;                   EventDriven = 1, OEMFormat = 48kHz / 32-bit / 2ch Stereo
+; License:          GNU General Public License v3.0 (GPL-3.0-only)
+;=============================================================================
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = nuddc_ks.cat
+DriverVer   = 12/26/2026,1.2.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+nuddc_ks.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64.10.0...19041
+
+[Standard.NTamd64.10.0...19041]
+%NuddcKs.DeviceDesc% = NuddcKs, NUDDC_ENUM\VID_20B1&PID_3066&KS
+
+[NuddcKs.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = NuddcKs.CopyList
+AddReg    = NuddcKs.AddReg
+
+[NuddcKs.CopyList]
+nuddc_ks.sys
+
+[NuddcKs.AddReg]
+HKR,,AssociatedFilters,,"wdmaud"
+HKR,,Driver,,nuddc_ks.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%NuddcKs.DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%NuddcKs.DeviceDesc%
+HKR,PowerSettings,ConservationIdleTime,%REG_BINARY%,00,00,00,00
+HKR,PowerSettings,PerformanceIdleTime,%REG_BINARY%,00,00,00,00
+HKR,PowerSettings,IdlePowerState,%REG_BINARY%,00,00,00,00
+
+[NuddcKs.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME_Wave%, NuddcKs.Interface.Wave
+AddInterface = %KSCATEGORY_RENDER%, %KSNAME_Wave%, NuddcKs.Interface.Wave
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Wave%, NuddcKs.Interface.Wave
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME_Topology%, NuddcKs.Interface.Topology
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_Topology%, NuddcKs.Interface.Topology
+
+[NuddcKs.Interface.Wave]
+AddReg = NuddcKs.Interface.Wave.AddReg
+
+[NuddcKs.Interface.Wave.AddReg]
+HKR,,FriendlyName,,%NuddcKs.Wave.szPname%
+HKR,,CLSID,,%Proxy.CLSID%
+
+[NuddcKs.Interface.Topology]
+AddReg = NuddcKs.Interface.Topology.AddReg, NuddcKs.EP.AddReg, NuddcKs.FX.AddReg
+
+[NuddcKs.Interface.Topology.AddReg]
+HKR,,FriendlyName,,%NuddcKs.Topology.szPname%
+HKR,,CLSID,,%Proxy.CLSID%
+
+; Endpoint Properties (copied to MMDevices\...\Properties on endpoint creation):
+;   - Physical & FullRange stereo speakers (prevents OS bass-management / high-pass filtering)
+;   - Supports Event-Driven WASAPI Exclusive & Shared
+;   - Default Shared Mode Format: 48,000 Hz / 32-bit / 2ch PCM (WAVEFORMATEXTENSIBLE, 48B PROPVARIANT)
+[NuddcKs.EP.AddReg]
+HKR,"EP\\0",%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_SPEAKER%
+HKR,"EP\\0",%PKEY_AudioEndpoint_PhysicalSpeakers%,%REG_DWORD%,0x00000003
+HKR,"EP\\0",%PKEY_AudioEndpoint_FullRangeSpeakers%,%REG_DWORD%,0x00000003
+HKR,"EP\\0",%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,%REG_DWORD%,1
+HKR,"EP\\0",%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,DC,05,00,08,00,20,00,16,00,20,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
+; Effects Properties (copied to MMDevices\...\FxProperties on endpoint creation):
+;   - Disable OS System Effects / APO processing by default for bit-pure playback
+[NuddcKs.FX.AddReg]
+HKR,"FX\\0",%PKEY_FX_Association%,,%KSNODETYPE_SPEAKER%
+HKR,"FX\\0",%PKEY_AudioEndpoint_Disable_SysFx%,%REG_DWORD%,1
+
+;-------------- Service installation (StartType = 3 Demand Start for safe recovery)
+[NuddcKs.NT.Services]
+AddService = nuddc_ks,%SPSVCINST_ASSOCSERVICE%,nuddc_ks_Service_Inst
+
+[nuddc_ks_Service_Inst]
+DisplayName    = %NuddcKs.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\nuddc_ks.sys
+
+[Strings]
+SPSVCINST_ASSOCSERVICE                       = 0x00000002
+REG_BINARY                                   = 0x00000001
+REG_DWORD                                    = 0x00010001
+ManufacturerName                             = "NU-DDC Unofficial Driver Project"
+DiskName                                     = "NU-DDC Unofficial WaveRT Audio Installation Disk"
+NuddcKs.DeviceDesc                           = "NU-DDC Unofficial WaveRT Audio (WASAPI)"
+NuddcKs.SVCDESC                              = "NU-DDC Unofficial PortCls WaveRT Driver"
+NuddcKs.Wave.szPname                         = "NU-DDC Unofficial WaveRT"
+NuddcKs.Topology.szPname                     = "NU-DDC Unofficial Topology"
+Proxy.CLSID                                  = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO                             = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER                            = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_TOPOLOGY                          = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSCATEGORY_REALTIME                          = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSNAME_Wave                                  = "Wave"
+KSNAME_Topology                              = "Topology"
+KSNODETYPE_SPEAKER                           = "{DFF21CE1-F70F-11D0-B917-00A0C9223196}"
+PKEY_FX_Association                          = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},0"
+PKEY_AudioEndpoint_Association               = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_AudioEndpoint_PhysicalSpeakers          = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},3"
+PKEY_AudioEndpoint_Disable_SysFx             = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},5"
+PKEY_AudioEndpoint_FullRangeSpeakers         = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},6"
+PKEY_AudioEndpoint_Supports_EventDriven_Mode = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"
+PKEY_AudioEngine_OEMFormat                   = "{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04},3"

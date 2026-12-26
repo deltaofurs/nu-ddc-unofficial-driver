@@ -1,0 +1,88 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vs2022-x64",
+      "displayName": "VS 2022 x64 (ASIO 64-bit + CTL + Unit Tests)",
+      "description": "64-bit MSVC build for nuddc_asio64.dll, nuddc-ctl.exe, and user-space unit tests",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/vs2022-x64",
+      "cacheVariables": {
+        "NUDDC_BUILD_ASIO": "ON",
+        "NUDDC_BUILD_CTL": "ON",
+        "NUDDC_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "vs2022-x86",
+      "displayName": "VS 2022 Win32/x86 (ASIO 32-bit)",
+      "description": "32-bit MSVC build for nuddc_asio32.dll (IASIO __thiscall ABI)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "Win32",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/vs2022-x86",
+      "cacheVariables": {
+        "NUDDC_BUILD_ASIO": "ON",
+        "NUDDC_BUILD_CTL": "OFF",
+        "NUDDC_BUILD_TESTS": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vs2022-x64-release",
+      "displayName": "Build x64 Release",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "vs2022-x64-debug",
+      "displayName": "Build x64 Debug",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Debug"
+    },
+    {
+      "name": "vs2022-x86-release",
+      "displayName": "Build x86 Release",
+      "configurePreset": "vs2022-x86",
+      "configuration": "Release"
+    },
+    {
+      "name": "vs2022-x86-debug",
+      "displayName": "Build x86 Debug",
+      "configurePreset": "vs2022-x86",
+      "configuration": "Debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "vs2022-x64-release",
+      "displayName": "Run Unit Tests (x64 Release)",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "vs2022-x64-debug",
+      "displayName": "Run Unit Tests (x64 Debug)",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,1939 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// WATERFALL NU-DDC Minimal ASIO 2.2 Driver
+// Pro Audio MMCSS real-time worker thread implementation.
+// NOTE: Strictly avoids timeBeginPeriod(); relies solely on kernel NotifyEvent + MMCSS.
+
+#include "mmcss_thread.h"
+
+#include <avrt.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace nuddc::asio {
+
+namespace {
+
+using FnGetSystemCpuSetInformation = BOOL(WINAPI*)(
+    PSYSTEM_CPU_SET_INFORMATION Information,
+    ULONG BufferLength,
+    PULONG ReturnedLength,
+    HANDLE Process,
+    ULONG Flags);
+
+using FnSetThreadSelectedCpuSets = BOOL(WINAPI*)(
+    HANDLE Thread,
+    const ULONG* CpuSetIds,
+    ULONG CpuSetIdCount);
+
+// Local binary-identical definition of Windows 10 1709+ THREAD_POWER_THROTTLING_STATE
+// so both x64 and x86 (regardless of NTDDI_VERSION) compile cleanly with zero warnings.
+struct NuddcThreadPowerThrottlingState {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+};
+
+constexpr DWORD kNuddcThreadInfoClassPowerThrottling  = 3U; // ThreadPowerThrottling
+constexpr ULONG kNuddcThreadPowerThrottlingCurVersion = 1U; // THREAD_POWER_THROTTLING_CURRENT_VERSION
+constexpr ULONG kNuddcThreadPowerThrottlingExecSpeed  = 1U; // THREAD_POWER_THROTTLING_EXECUTION_SPEED
+
+#ifdef THREAD_POWER_THROTTLING_CURRENT_VERSION
+static_assert(sizeof(NuddcThreadPowerThrottlingState) == sizeof(THREAD_POWER_THROTTLING_STATE),
+              "THREAD_POWER_THROTTLING_STATE size mismatch");
+static_assert(kNuddcThreadPowerThrottlingCurVersion == THREAD_POWER_THROTTLING_CURRENT_VERSION,
+              "THREAD_POWER_THROTTLING_CURRENT_VERSION mismatch");
+static_assert(kNuddcThreadPowerThrottlingExecSpeed == THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+              "THREAD_POWER_THROTTLING_EXECUTION_SPEED mismatch");
+#endif
+
+// Local binary-identical definition of Windows 8+ MEMORY_PRIORITY_INFORMATION
+// so both x64 and x86 (regardless of NTDDI_VERSION) compile cleanly with zero warnings.
+struct NuddcMemoryPriorityInfo {
+    ULONG MemoryPriority;
+};
+
+constexpr DWORD kNuddcThreadInfoClassMemoryPriority = 0U; // ThreadMemoryPriority
+constexpr ULONG kNuddcMemoryPriorityNormal          = 5U; // MEMORY_PRIORITY_NORMAL
+
+#ifdef MEMORY_PRIORITY_NORMAL
+static_assert(sizeof(NuddcMemoryPriorityInfo) == sizeof(MEMORY_PRIORITY_INFORMATION),
+              "MEMORY_PRIORITY_INFORMATION size mismatch");
+static_assert(kNuddcMemoryPriorityNormal == static_cast<ULONG>(MEMORY_PRIORITY_NORMAL),
+              "MEMORY_PRIORITY_NORMAL mismatch");
+#endif
+
+using FnSetThreadInformation = BOOL(WINAPI*)(
+    HANDLE Thread,
+    DWORD ThreadInformationClass,
+    LPVOID ThreadInformation,
+    DWORD ThreadInformationSize);
+
+// Local binary-identical definition of Windows 10 1709+ PROCESS_POWER_THROTTLING_STATE
+// so both x64 and x86 (regardless of NTDDI_VERSION) compile cleanly with zero warnings.
+struct NuddcProcessPowerThrottlingState {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+};
+
+constexpr DWORD kNuddcProcessInfoClassMemoryPriority   = 0U; // ProcessMemoryPriority
+constexpr DWORD kNuddcProcessInfoClassPowerThrottling  = 4U; // ProcessPowerThrottling
+constexpr ULONG kNuddcProcessPowerThrottlingCurVersion = 1U; // PROCESS_POWER_THROTTLING_CURRENT_VERSION
+constexpr ULONG kNuddcProcessPowerThrottlingExecSpeed  = 1U; // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+static_assert(sizeof(NuddcProcessPowerThrottlingState) == sizeof(PROCESS_POWER_THROTTLING_STATE),
+              "PROCESS_POWER_THROTTLING_STATE size mismatch");
+static_assert(kNuddcProcessPowerThrottlingCurVersion == PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+              "PROCESS_POWER_THROTTLING_CURRENT_VERSION mismatch");
+static_assert(kNuddcProcessPowerThrottlingExecSpeed == PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+              "PROCESS_POWER_THROTTLING_EXECUTION_SPEED mismatch");
+#endif
+
+using FnGetProcessInformation = BOOL(WINAPI*)(
+    HANDLE Process,
+    DWORD ProcessInformationClass,
+    LPVOID ProcessInformation,
+    DWORD ProcessInformationSize);
+
+using FnSetProcessInformation = BOOL(WINAPI*)(
+    HANDLE Process,
+    DWORD ProcessInformationClass,
+    LPVOID ProcessInformation,
+    DWORD ProcessInformationSize);
+
+FnGetProcessInformation ResolveGetProcessInformation() noexcept
+{
+    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    static const FnGetProcessInformation pFn =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnGetProcessInformation>(
+                  GetProcAddress(hKernel32, "GetProcessInformation"))
+            : nullptr;
+    return pFn;
+}
+
+FnSetProcessInformation ResolveSetProcessInformation() noexcept
+{
+    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    static const FnSetProcessInformation pFn =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnSetProcessInformation>(
+                  GetProcAddress(hKernel32, "SetProcessInformation"))
+            : nullptr;
+    return pFn;
+}
+
+// Local binary-identical definition of Windows 8+ WIN32_MEMORY_RANGE_ENTRY and
+// QUOTA_LIMITS_HARDWS_* flags so both x64 and x86 compile cleanly with zero new imports.
+struct NuddcMemoryRangeEntry {
+    PVOID  VirtualAddress;
+    SIZE_T NumberOfBytes;
+};
+
+constexpr DWORD kNuddcQuotaHardWsMinEnable  = 0x00000001UL; // QUOTA_LIMITS_HARDWS_MIN_ENABLE
+constexpr DWORD kNuddcQuotaHardWsMinDisable = 0x00000002UL; // QUOTA_LIMITS_HARDWS_MIN_DISABLE
+
+#ifdef QUOTA_LIMITS_HARDWS_MIN_ENABLE
+static_assert(kNuddcQuotaHardWsMinEnable == QUOTA_LIMITS_HARDWS_MIN_ENABLE,
+              "QUOTA_LIMITS_HARDWS_MIN_ENABLE mismatch");
+static_assert(kNuddcQuotaHardWsMinDisable == QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+              "QUOTA_LIMITS_HARDWS_MIN_DISABLE mismatch");
+#endif
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0602)
+static_assert(sizeof(NuddcMemoryRangeEntry) == sizeof(WIN32_MEMORY_RANGE_ENTRY),
+              "WIN32_MEMORY_RANGE_ENTRY size mismatch");
+#endif
+
+using FnPrefetchVirtualMemory = BOOL(WINAPI*)(
+    HANDLE hProcess,
+    ULONG_PTR NumberOfEntries,
+    NuddcMemoryRangeEntry* VirtualAddresses,
+    ULONG Flags);
+
+using FnGetProcessWorkingSetSizeEx = BOOL(WINAPI*)(
+    HANDLE hProcess,
+    PSIZE_T lpMinimumWorkingSetSize,
+    PSIZE_T lpMaximumWorkingSetSize,
+    PDWORD Flags);
+
+using FnSetProcessWorkingSetSizeEx = BOOL(WINAPI*)(
+    HANDLE hProcess,
+    SIZE_T dwMinimumWorkingSetSize,
+    SIZE_T dwMaximumWorkingSetSize,
+    DWORD Flags);
+
+FnPrefetchVirtualMemory ResolvePrefetchVirtualMemory() noexcept
+{
+    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    static const FnPrefetchVirtualMemory pFn =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnPrefetchVirtualMemory>(
+                  GetProcAddress(hKernel32, "PrefetchVirtualMemory"))
+            : nullptr;
+    return pFn;
+}
+
+FnGetProcessWorkingSetSizeEx ResolveGetProcessWorkingSetSizeEx() noexcept
+{
+    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    static const FnGetProcessWorkingSetSizeEx pFn =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnGetProcessWorkingSetSizeEx>(
+                  GetProcAddress(hKernel32, "GetProcessWorkingSetSizeEx"))
+            : nullptr;
+    return pFn;
+}
+
+FnSetProcessWorkingSetSizeEx ResolveSetProcessWorkingSetSizeEx() noexcept
+{
+    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    static const FnSetProcessWorkingSetSizeEx pFn =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnSetProcessWorkingSetSizeEx>(
+                  GetProcAddress(hKernel32, "SetProcessWorkingSetSizeEx"))
+            : nullptr;
+    return pFn;
+}
+
+// Pure-integer zero-fill (0-SIMD safe: uses rep stosq/stosd + byte tail, never UCRT AVX memset).
+__declspec(noinline) void ZeroBytesNoSimd(void* dst, size_t bytes) noexcept
+{
+    if (dst == nullptr || bytes == 0U) {
+        return;
+    }
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t rem = bytes;
+#if defined(_M_X64)
+    const size_t qwords = rem >> 3;
+    if (qwords > 0U) {
+        __stosq(reinterpret_cast<unsigned __int64*>(p), 0ULL, qwords);
+        p   += qwords << 3;
+        rem &= 7U;
+    }
+#else
+    const size_t dwords = rem >> 2;
+    if (dwords > 0U) {
+        __stosd(reinterpret_cast<unsigned long*>(p), 0UL, dwords);
+        p   += dwords << 2;
+        rem &= 3U;
+    }
+#endif
+    volatile uint8_t* tail = p;
+    for (size_t i = 0U; i < rem; ++i) {
+        tail[i] = 0U;
+    }
+}
+
+void PreTouchReadOnlyPages(const void* base, size_t bytes) noexcept
+{
+    if (base == nullptr || bytes == 0U) {
+        return;
+    }
+    const volatile uint8_t* p = static_cast<const volatile uint8_t*>(base);
+    volatile uint8_t sink = 0U;
+    for (size_t off = 0U; off < bytes; off += 4096U) {
+        sink = p[off];
+    }
+    sink = p[bytes - 1U];
+    (void)sink;
+}
+
+// Pre-touch 32 KB of committed worker stack pages (8 x 4 KB pages) once before
+// entering the real-time loop so guard-page expansion and initial zero-page faults
+// occur during startup instead of inside the first host bufferSwitch() callback.
+// Stack memory is NEVER VirtualLock'd (automatically reclaimed on thread exit).
+__declspec(noinline) void PreTouchWorkerStackPages() noexcept
+{
+    constexpr size_t kProbeBytes = 32U * 1024U;
+    volatile uint8_t stackProbe[kProbeBytes];
+    for (size_t off = 0U; off < kProbeBytes; off += 4096U) {
+        stackProbe[off] = 0U;
+    }
+    stackProbe[kProbeBytes - 1U] = 0U;
+}
+
+// RAII wrapper guaranteeing symmetric PlaybackProcessQosManager::Acquire()/Release()
+// across every RunLoop() exit path (normal stop, re-entrant stop, kernel abort).
+class ScopedPlaybackProcessQos final {
+public:
+    explicit ScopedPlaybackProcessQos(PlaybackProcessQosManager& mgr) noexcept
+        : m_mgr(mgr)
+        , m_active(true)
+    {
+        m_mgr.Acquire();
+    }
+
+    ~ScopedPlaybackProcessQos() noexcept
+    {
+        ReleaseNow();
+    }
+
+    void ReleaseNow() noexcept
+    {
+        if (m_active) {
+            m_active = false;
+            m_mgr.Release();
+        }
+    }
+
+    ScopedPlaybackProcessQos(const ScopedPlaybackProcessQos&) = delete;
+    ScopedPlaybackProcessQos& operator=(const ScopedPlaybackProcessQos&) = delete;
+
+private:
+    PlaybackProcessQosManager& m_mgr;
+    bool                       m_active;
+};
+
+// Initial stack commit for CreateThread (64 KB, WITHOUT STACK_SIZE_PARAM_IS_A_RESERVATION
+// so the host process's default 1 MB reservation is fully preserved for heavy callbacks).
+constexpr SIZE_T kWorkerStackPreCommitBytes = static_cast<SIZE_T>(64U) * 1024U;
+
+RefcountedCodePin         g_dllCodePin;
+PlaybackProcessQosManager g_playbackProcessQos;
+
+void DisableThreadPowerThrottling(HANDLE thread) noexcept
+{
+    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    static const FnSetThreadInformation pSetThreadInfo =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnSetThreadInformation>(
+                  GetProcAddress(hKernel32, "SetThreadInformation"))
+            : nullptr;
+    if (pSetThreadInfo == nullptr) {
+        return;
+    }
+
+    NuddcThreadPowerThrottlingState state{};
+    state.Version     = kNuddcThreadPowerThrottlingCurVersion;
+    state.ControlMask = kNuddcThreadPowerThrottlingExecSpeed;
+    state.StateMask   = 0U; // HighQoS: explicitly disable EcoQoS / E-Core demotion
+    (void)pSetThreadInfo(thread,
+                         kNuddcThreadInfoClassPowerThrottling,
+                         &state,
+                         static_cast<DWORD>(sizeof(state)));
+
+    // Pin worker thread memory priority to MEMORY_PRIORITY_NORMAL (5) so Windows
+    // background/minimized host demotion cannot aggressively trim RT worker pages.
+    NuddcMemoryPriorityInfo memPrio{};
+    memPrio.MemoryPriority = kNuddcMemoryPriorityNormal;
+    (void)pSetThreadInfo(thread,
+                         kNuddcThreadInfoClassMemoryPriority,
+                         &memPrio,
+                         static_cast<DWORD>(sizeof(memPrio)));
+}
+
+bool TryClearCpuSets(HANDLE thread) noexcept
+{
+    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    static const FnSetThreadSelectedCpuSets pSetThreadCpuSets =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnSetThreadSelectedCpuSets>(
+                  GetProcAddress(hKernel32, "SetThreadSelectedCpuSets"))
+            : nullptr;
+    if (pSetThreadCpuSets == nullptr) {
+        return false;
+    }
+    return pSetThreadCpuSets(thread, nullptr, 0U) != FALSE;
+}
+
+uint32_t QueryLogicalProcessorCountGroup0() noexcept
+{
+    const DWORD active = GetActiveProcessorCount(0);
+    if (active > 0) {
+        return static_cast<uint32_t>(active);
+    }
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    return (sysInfo.dwNumberOfProcessors > 0)
+        ? static_cast<uint32_t>(sysInfo.dwNumberOfProcessors)
+        : 1U;
+}
+
+bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogicalCpu) noexcept
+{
+    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    static const FnGetSystemCpuSetInformation pGetCpuSets =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnGetSystemCpuSetInformation>(
+                  GetProcAddress(hKernel32, "GetSystemCpuSetInformation"))
+            : nullptr;
+    static const FnSetThreadSelectedCpuSets pSetThreadCpuSets =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnSetThreadSelectedCpuSets>(
+                  GetProcAddress(hKernel32, "SetThreadSelectedCpuSets"))
+            : nullptr;
+
+    if (pGetCpuSets == nullptr || pSetThreadCpuSets == nullptr) {
+        return false;
+    }
+
+    // Stack buffer holds up to 128 CPU set records (4 KB) without heap allocation on RT thread.
+    // Avoid zero-filling 4 KB before GetSystemCpuSetInformation overwrites returnedLen bytes.
+    alignas(8) uint8_t stackBuf[4096];
+    ULONG returnedLen = 0;
+
+    if (pGetCpuSets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(stackBuf),
+                    static_cast<ULONG>(sizeof(stackBuf)),
+                    &returnedLen,
+                    GetCurrentProcess(),
+                    0) == FALSE) {
+        return false;
+    }
+
+    ULONG offset = 0;
+    while (offset + sizeof(ULONG) * 2U <= returnedLen) {
+        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(stackBuf + offset);
+        if (info->Size == 0U || info->Size > returnedLen - offset) {
+            break;
+        }
+        if (info->Type == CpuSetInformation &&
+            info->CpuSet.Group == 0 &&
+            static_cast<uint32_t>(info->CpuSet.LogicalProcessorIndex) == targetLogicalCpu) {
+            const ULONG cpuSetId = info->CpuSet.Id;
+            return pSetThreadCpuSets(thread, &cpuSetId, 1U) != FALSE;
+        }
+        offset += info->Size;
+    }
+
+    return false;
+}
+
+// Computes floor((a * b) / denom) without 64-bit overflow, given a < denom and denom > 0.
+uint64_t MulDivU64Exact(uint64_t a, uint64_t b, uint64_t denom) noexcept
+{
+    if (a == 0ULL || b == 0ULL) {
+        return 0ULL;
+    }
+    if (a <= UINT64_MAX / b) {
+        return (a * b) / denom;
+    }
+#if defined(_M_X64)
+    uint64_t hi = 0ULL;
+    const uint64_t lo = _umul128(a, b, &hi);
+    uint64_t rem = 0ULL;
+    return _udiv128(hi, lo, denom, &rem);
+#else
+    // Portable exact 64-bit shift-add modular multiply-divide (a < denom guarantees no overflow).
+    uint64_t quotient  = 0ULL;
+    uint64_t remainder = 0ULL;
+    for (int bit = 63; bit >= 0; --bit) {
+        quotient <<= 1;
+        // Double remainder mod denom
+        if (remainder >= denom - remainder) {
+            remainder = remainder - (denom - remainder);
+            quotient += 1ULL;
+        } else {
+            remainder <<= 1;
+        }
+        if (((b >> bit) & 1ULL) != 0ULL) {
+            if (remainder >= denom - a) {
+                remainder = remainder - (denom - a);
+                quotient += 1ULL;
+            } else {
+                remainder += a;
+            }
+        }
+    }
+    return quotient;
+#endif
+}
+
+struct StandaloneAsioMessageContext {
+    decltype(ASIOCallbacks::asioMessage) asioMessage;
+    ASIOInt32                            selector;
+    HMODULE                              hModSelf;
+};
+
+DWORD WINAPI StandaloneAsioMessageThreadProc(LPVOID param) noexcept
+{
+    auto* ctx = static_cast<StandaloneAsioMessageContext*>(param);
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    auto            asioMessage = ctx->asioMessage;
+    const ASIOInt32 selector    = ctx->selector;
+    HMODULE         hModSelf    = ctx->hModSelf;
+    HeapFree(GetProcessHeap(), 0, ctx);
+
+    if (asioMessage != nullptr) {
+        (void)asioMessage(selector, 0, nullptr, nullptr);
+    }
+
+    if (hModSelf != nullptr) {
+        FreeLibraryAndExitThread(hModSelf, 0);
+    }
+    return 0;
+}
+
+void LaunchStandaloneAsyncAsioMessage(decltype(ASIOCallbacks::asioMessage) asioMessage,
+                                      ASIOInt32 selector) noexcept
+{
+    if (asioMessage == nullptr) {
+        return;
+    }
+
+    HMODULE hModSelf = nullptr;
+    (void)GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        reinterpret_cast<LPCWSTR>(&StandaloneAsioMessageThreadProc),
+        &hModSelf);
+
+    auto* ctx = static_cast<StandaloneAsioMessageContext*>(
+        HeapAlloc(GetProcessHeap(), 0, sizeof(StandaloneAsioMessageContext)));
+    if (ctx == nullptr) {
+        if (hModSelf != nullptr) {
+            FreeLibrary(hModSelf);
+        }
+        return;
+    }
+
+    ctx->asioMessage = asioMessage;
+    ctx->selector    = selector;
+    ctx->hModSelf    = hModSelf;
+
+    HANDLE hThread = CreateThread(nullptr, 0, &StandaloneAsioMessageThreadProc, ctx, 0, nullptr);
+    if (hThread == nullptr) {
+        HeapFree(GetProcessHeap(), 0, ctx);
+        if (hModSelf != nullptr) {
+            FreeLibrary(hModSelf);
+        }
+        return;
+    }
+    // Detached: never joined in Stop() -> zero AB-BA deadlock with host callbacks.
+    CloseHandle(hThread);
+}
+
+} // namespace
+
+uint64_t GetCachedQpcFrequencyHz() noexcept
+{
+    static const uint64_t kFreq = []() noexcept -> uint64_t {
+        LARGE_INTEGER li{};
+        if (QueryPerformanceFrequency(&li) != FALSE && li.QuadPart > 0) {
+            return static_cast<uint64_t>(li.QuadPart);
+        }
+        return 10000000ULL;
+    }();
+    return kFreq;
+}
+
+uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexcept
+{
+    constexpr uint64_t kNsPerSec = 1000000000ULL;
+    if (qpcFrequencyHz == 10000000ULL) {
+        return (qpcTicks > (UINT64_MAX / 100ULL)) ? UINT64_MAX : (qpcTicks * 100ULL);
+    }
+    if (qpcFrequencyHz == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t secs   = qpcTicks / qpcFrequencyHz;
+    const uint64_t rem    = qpcTicks % qpcFrequencyHz;
+    const uint64_t fracNs = MulDivU64Exact(rem, kNsPerSec, qpcFrequencyHz);
+    if (secs > (UINT64_MAX / kNsPerSec)) {
+        return UINT64_MAX;
+    }
+    const uint64_t secNs = secs * kNsPerSec;
+    return (fracNs > UINT64_MAX - secNs) ? UINT64_MAX : (secNs + fracNs);
+}
+
+bool ApplyThreadCpuAffinity(HANDLE thread,
+                            uint32_t targetLogicalCpu,
+                            uint32_t& outAppliedCpu) noexcept
+{
+    DWORD_PTR procMask = 0;
+    DWORD_PTR sysMask  = 0;
+    const bool hasProcMask =
+        (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != FALSE) &&
+        (procMask != 0);
+
+    const bool isCurrentThread =
+        (thread == GetCurrentThread()) ||
+        (GetThreadId(thread) == GetCurrentThreadId());
+    const uint32_t curCpu = isCurrentThread ? GetCurrentProcessorNumber() : 0U;
+    const uint32_t cpuCount = (targetLogicalCpu == NUDDC_CPU_UNCHANGED)
+        ? 0U
+        : QueryLogicalProcessorCountGroup0();
+    constexpr uint32_t kMaxMaskBits = static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U);
+
+    const CpuAffinityDecision decision = ResolveThreadCpuAffinityDecision(
+        targetLogicalCpu,
+        cpuCount,
+        hasProcMask,
+        static_cast<uint64_t>(procMask),
+        kMaxMaskBits,
+        isCurrentThread,
+        curCpu);
+
+    switch (decision.plan) {
+    case CpuAffinityPlan::UnpinRestoreProcessMask: {
+        // Explicit unpin: clear CPU Sets and restore full process affinity mask.
+        (void)TryClearCpuSets(thread);
+        bool restored = false;
+        if (hasProcMask) {
+            restored = (SetThreadAffinityMask(thread, procMask) != 0);
+        }
+        outAppliedCpu = isCurrentThread
+            ? GetCurrentProcessorNumber()
+            : (hasProcMask ? LowestAllowedCpuInMask(static_cast<uint64_t>(procMask)) : 0U);
+        return restored;
+    }
+
+    case CpuAffinityPlan::OutOfRange:
+        return false;
+
+    case CpuAffinityPlan::DisallowedByProcessMask:
+        // Target CPU is explicitly excluded by host/ProcessGovernor hard ProcessAffinityMask.
+        // Do NOT call TryPinWithCpuSets (Windows 10 intersects {target} with procMask = empty
+        // and silently keeps running on procMask) and do NOT falsely report targetLogicalCpu.
+        outAppliedCpu = decision.fallbackCpu;
+        return false;
+
+    case CpuAffinityPlan::HardPinAndCpuSet: {
+        // Hard-pin with SetThreadAffinityMask (verified within procMask), paired with
+        // SetThreadSelectedCpuSets + SetThreadIdealProcessor for zero off-core migration.
+        const DWORD_PTR targetMask = (static_cast<DWORD_PTR>(1) << targetLogicalCpu);
+        if (SetThreadAffinityMask(thread, targetMask) != 0) {
+            (void)TryPinWithCpuSets(thread, targetLogicalCpu);
+            (void)SetThreadIdealProcessor(thread, static_cast<DWORD>(targetLogicalCpu));
+            outAppliedCpu = targetLogicalCpu;
+            return true;
+        }
+        // Re-check procMask in case an external controller narrowed it concurrently;
+        // report the actual allowed/current CPU honestly instead of targetLogicalCpu.
+        DWORD_PTR curProcMask = 0;
+        DWORD_PTR curSysMask  = 0;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &curProcMask, &curSysMask) != FALSE &&
+            curProcMask != 0) {
+            const uint32_t nowCpu = isCurrentThread ? GetCurrentProcessorNumber() : 0U;
+            if (isCurrentThread &&
+                nowCpu < kMaxMaskBits &&
+                ((curProcMask & (static_cast<DWORD_PTR>(1) << nowCpu)) != 0)) {
+                outAppliedCpu = nowCpu;
+            } else {
+                outAppliedCpu = LowestAllowedCpuInMask(static_cast<uint64_t>(curProcMask));
+            }
+        }
+        return false;
+    }
+
+    case CpuAffinityPlan::CpuSetOnly:
+        // Only reached when targetLogicalCpu >= sizeof(DWORD_PTR)*8 (e.g. >= 64 on x64)
+        // or when GetProcessAffinityMask failed (e.g. multi-group process).
+        if (TryPinWithCpuSets(thread, targetLogicalCpu)) {
+            if (targetLogicalCpu < 64U) {
+                (void)SetThreadIdealProcessor(thread, static_cast<DWORD>(targetLogicalCpu));
+            }
+            outAppliedCpu = targetLogicalCpu;
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
+
+MmcssAudioThread::~MmcssAudioThread() noexcept
+{
+    Stop();
+}
+
+bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
+{
+    if (m_running.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (m_hThread != nullptr) {
+        // Clean up any stale exited thread handle (e.g., after re-entrant stop() inside
+        // bufferSwitch() or asynchronous exit on NUDDC_STATE_ERROR). Never self-join.
+        if (IsOnWorkerThread()) {
+            return false;
+        }
+        WaitForSingleObject(m_hThread, INFINITE);
+        CloseHandle(m_hThread);
+        m_hThread = nullptr;
+        m_workerThreadId.store(0U, std::memory_order_release);
+    }
+    if (config.shmHeader == nullptr ||
+        config.ringBase == nullptr ||
+        config.ringCapacityFrames == 0U ||
+        config.asioBufferFrames == 0U ||
+        config.hNotifyEvent == nullptr ||
+        config.interleaveFn == nullptr) {
+        return false;
+    }
+
+    m_cfg                 = config;
+    m_activeInterleaveFn  = config.interleaveFn;
+    m_writeFrameIndex     = config.initialWriteFrameIndex;
+    m_blocksDone          = 0ULL;
+    m_activeSimdMode      = NUDDC_SIMD_SSE2;
+    m_pendingBufferIndex  = 0;
+    m_inBufferSwitch      = false;
+    m_blockCommitted      = true;
+    m_lastReportedSamplePos.store(0ULL, std::memory_order_relaxed);
+
+    uint64_t qpcFreq = config.shmHeader->Meta.QpcFrequencyHz;
+    if (qpcFreq == 0ULL) {
+        qpcFreq = GetCachedQpcFrequencyHz();
+    }
+    m_cachedQpcFreqHz.store(qpcFreq, std::memory_order_release);
+
+    m_running.store(true, std::memory_order_release);
+
+    DWORD threadId = 0;
+    // Pass 64 KB initial stack commit WITHOUT STACK_SIZE_PARAM_IS_A_RESERVATION so Windows
+    // pre-commits 16 stack pages up front while preserving the full default 1 MB reservation.
+    HANDLE hThread = CreateThread(nullptr,
+                                  kWorkerStackPreCommitBytes,
+                                  &MmcssAudioThread::ThreadEntryProc,
+                                  this,
+                                  CREATE_SUSPENDED,
+                                  &threadId);
+    if (hThread == nullptr) {
+        m_running.store(false, std::memory_order_release);
+        return false;
+    }
+
+    // Publish m_hThread and m_workerThreadId BEFORE resuming so the worker thread can
+    // never race with Start() on IsOnWorkerThread() or DetachCurrentThreadHandle().
+    m_hThread = hThread;
+    m_workerThreadId.store(threadId, std::memory_order_release);
+    if (ResumeThread(hThread) == static_cast<DWORD>(-1)) {
+        m_running.store(false, std::memory_order_release);
+        m_workerThreadId.store(0U, std::memory_order_release);
+        m_hThread = nullptr;
+        (void)TerminateThread(hThread, 0);
+        CloseHandle(hThread);
+        return false;
+    }
+
+    return true;
+}
+
+void MmcssAudioThread::RequestAsyncStop() noexcept
+{
+    m_running.store(false, std::memory_order_release);
+    if (m_cfg.hNotifyEvent != nullptr) {
+        SetEvent(m_cfg.hNotifyEvent);
+    }
+}
+
+void MmcssAudioThread::DetachCurrentThreadHandle() noexcept
+{
+    if (m_hThread != nullptr) {
+        CloseHandle(m_hThread);
+        m_hThread = nullptr;
+    }
+    m_running.store(false, std::memory_order_release);
+    m_workerThreadId.store(0U, std::memory_order_release);
+    m_cfg.shmHeader    = nullptr;
+    m_cfg.ringBase     = nullptr;
+    m_cfg.hNotifyEvent = nullptr;
+}
+
+void MmcssAudioThread::Stop() noexcept
+{
+    if (m_hThread == nullptr) {
+        m_running.store(false, std::memory_order_release);
+        return;
+    }
+
+    m_running.store(false, std::memory_order_release);
+    if (m_cfg.hNotifyEvent != nullptr) {
+        SetEvent(m_cfg.hNotifyEvent);
+    }
+
+    // Wait until the worker thread exits completely so no host callback can fire after stop().
+    // Guard against self-deadlock if a pathological host ever calls stop() inside bufferSwitch().
+    if (IsOnWorkerThread()) {
+        return;
+    }
+    WaitForSingleObject(m_hThread, INFINITE);
+    CloseHandle(m_hThread);
+    m_hThread = nullptr;
+    m_workerThreadId.store(0, std::memory_order_release);
+    m_cfg.shmHeader    = nullptr;
+    m_cfg.ringBase     = nullptr;
+    m_cfg.hNotifyEvent = nullptr;
+}
+
+bool MmcssAudioThread::IsRunning() const noexcept
+{
+    return m_running.load(std::memory_order_acquire) && (m_hThread != nullptr);
+}
+
+bool MmcssAudioThread::IsOnWorkerThread() const noexcept
+{
+    const DWORD workerTid = m_workerThreadId.load(std::memory_order_acquire);
+    return (workerTid != 0U) && (GetCurrentThreadId() == workerTid);
+}
+
+bool MmcssAudioThread::HasThreadHandle() const noexcept
+{
+    return (m_hThread != nullptr);
+}
+
+bool MmcssAudioThread::HasActiveWorkerId() const noexcept
+{
+    return (m_workerThreadId.load(std::memory_order_acquire) != 0U);
+}
+
+void MmcssAudioThread::ResetPositionTracking() noexcept
+{
+    m_lastReportedSamplePos.store(0ULL, std::memory_order_relaxed);
+}
+
+TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmHeader,
+                                                          uint32_t sampleRateHz) const noexcept
+{
+    TimingSnapshot snap{};
+
+    uint64_t qpcFreq = m_cachedQpcFreqHz.load(std::memory_order_acquire);
+    if (qpcFreq == 0ULL && shmHeader != nullptr) {
+        qpcFreq = shmHeader->Meta.QpcFrequencyHz;
+    }
+    if (qpcFreq == 0ULL) {
+        qpcFreq = GetCachedQpcFrequencyHz();
+    }
+
+    if (shmHeader == nullptr) {
+        LARGE_INTEGER nowLi{};
+        QueryPerformanceCounter(&nowLi);
+        const uint64_t nowQpc = (nowLi.QuadPart > 0) ? static_cast<uint64_t>(nowLi.QuadPart) : 0ULL;
+        snap.systemTimeNs     = QpcTicksToNanoseconds(nowQpc, qpcFreq);
+        return snap;
+    }
+
+    // Lock-free consistent snapshot of (PresentedFrames, LastDpcQpcTicks).
+    // Uses Consumer.TimingSeq seqlock (odd = kernel DPC writing, even > 0 = stable)
+    // to eliminate torn (P_new, T_old) snapshots that cause +1 URB extrapolation spikes.
+    // Preserves backward-compatible double-read fallback when TimingSeq == 0
+    // (unit tests or older driver builds).
+    uint64_t presented = 0ULL;
+    uint64_t dpcQpc    = 0ULL;
+
+    const uint32_t initialSeq = ShmLoadAcquire32(&shmHeader->Consumer.TimingSeq);
+    if (initialSeq != 0U) {
+        uint32_t seq1       = initialSeq;
+        bool     consistent = false;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            if (attempt > 0) {
+                seq1 = ShmLoadAcquire32(&shmHeader->Consumer.TimingSeq);
+            }
+            if ((seq1 & 1U) != 0U) {
+                _mm_pause();
+                continue;
+            }
+            const uint64_t p = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
+            const uint64_t t = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
+            // Mandatory compiler barrier (MSVC _ReadWriteBarrier) between payload loads and
+            // closing TimingSeq load so payload reads cannot be reordered past seq2.
+            std::atomic_signal_fence(std::memory_order_acquire);
+            const uint32_t seq2 = ShmLoadAcquire32(&shmHeader->Consumer.TimingSeq);
+            if (seq1 == seq2) {
+                presented  = p;
+                dpcQpc     = t;
+                consistent = true;
+                break;
+            }
+            _mm_pause();
+        }
+        if (!consistent) {
+            // Exhausted 16 spin attempts while writer stayed active: use latest presented
+            // count without extrapolating against a potentially torn QPC timestamp.
+            presented = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
+            dpcQpc    = 0ULL;
+        }
+    } else {
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            const uint64_t p1 = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
+            const uint64_t t1 = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
+            const uint64_t p2 = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
+            const uint64_t t2 = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
+            if (p1 == p2 && t1 == t2) {
+                presented = p1;
+                dpcQpc    = t1;
+                break;
+            }
+            presented = p2;
+            dpcQpc    = t2;
+        }
+    }
+
+    // Sample QPC AFTER reading the SHM snapshot so nowQpc >= dpcQpc holds for the latest DPC.
+    LARGE_INTEGER nowLi{};
+    QueryPerformanceCounter(&nowLi);
+    const uint64_t nowQpc = (nowLi.QuadPart > 0) ? static_cast<uint64_t>(nowLi.QuadPart) : 0ULL;
+    snap.systemTimeNs     = QpcTicksToNanoseconds(nowQpc, qpcFreq);
+
+    uint64_t samplePos = presented;
+    if (dpcQpc != 0ULL && nowQpc > dpcQpc && qpcFreq != 0ULL && sampleRateHz != 0U) {
+        uint64_t elapsedTicks = nowQpc - dpcQpc;
+        // Cap QPC extrapolation tightly to max(2 * activeUrbMs, 32) ms to bound stall runaway.
+        uint32_t activeUrbMs = ShmLoadAcquire32(&shmHeader->Consumer.ActiveUrbMs);
+        if (activeUrbMs < NUDDC_MIN_URB_MS || activeUrbMs > NUDDC_MAX_URB_MS) {
+            activeUrbMs = (m_cfg.initialUrbMs >= NUDDC_MIN_URB_MS &&
+                           m_cfg.initialUrbMs <= NUDDC_MAX_URB_MS)
+                ? m_cfg.initialUrbMs
+                : 8U;
+        }
+        const uint32_t maxExtrapolationMs = (std::max)(2U * activeUrbMs, 32U);
+        const uint64_t maxExtrapolationTicks = (qpcFreq == 10000000ULL)
+            ? (static_cast<uint64_t>(maxExtrapolationMs) * 10000ULL)
+            : ((qpcFreq <= (UINT64_MAX / static_cast<uint64_t>(maxExtrapolationMs)))
+                ? ((qpcFreq * static_cast<uint64_t>(maxExtrapolationMs)) / 1000ULL)
+                : ((qpcFreq / 1000ULL) * static_cast<uint64_t>(maxExtrapolationMs)));
+        if (maxExtrapolationTicks > 0ULL && elapsedTicks > maxExtrapolationTicks) {
+            elapsedTicks = maxExtrapolationTicks;
+        }
+
+        const uint64_t rate = static_cast<uint64_t>(sampleRateHz);
+        uint64_t extraFrames = 0ULL;
+        if (qpcFreq == 10000000ULL) {
+            extraFrames = (elapsedTicks * rate) / 10000000ULL;
+        } else {
+            const uint64_t wholeSecs = elapsedTicks / qpcFreq;
+            const uint64_t remTicks  = elapsedTicks % qpcFreq;
+            extraFrames = wholeSecs * rate + MulDivU64Exact(remTicks, rate, qpcFreq);
+        }
+        samplePos = (extraFrames > UINT64_MAX - presented) ? UINT64_MAX : (presented + extraFrames);
+    }
+
+    // Enforce monotonic non-decreasing sample position across concurrent readers.
+    uint64_t prev = m_lastReportedSamplePos.load(std::memory_order_relaxed);
+    while (samplePos > prev &&
+           !m_lastReportedSamplePos.compare_exchange_weak(
+               prev, samplePos, std::memory_order_relaxed)) {
+    }
+    if (samplePos < prev) {
+        samplePos = prev;
+    }
+
+    snap.samplePosition = samplePos;
+    return snap;
+}
+
+void MmcssAudioThread::OnHostOutputReady() noexcept
+{
+    // Only commit synchronously when called on the active audio callback thread
+    // inside bufferSwitch / bufferSwitchTimeInfo. Out-of-band probes simply return ASE_OK.
+    if (!IsOnWorkerThread()) {
+        return;
+    }
+    if (!m_inBufferSwitch || m_blockCommitted || !m_running.load(std::memory_order_acquire)) {
+        return;
+    }
+    m_blockCommitted = true;
+    CommitBufferBlock(m_pendingBufferIndex);
+}
+
+void MmcssAudioThread::CommitBufferBlock(int32_t doubleBufferIndex) noexcept
+{
+    const uint32_t bufIdx = (doubleBufferIndex != 0) ? 1U : 0U;
+    const int32_t* ch0    = m_cfg.channelBuffers[0][bufIdx];
+    const int32_t* ch1    = m_cfg.channelBuffers[1][bufIdx];
+    const StereoInterleaveFn interleaveFn =
+        (m_activeInterleaveFn != nullptr) ? m_activeInterleaveFn : m_cfg.interleaveFn;
+
+    WriteInterleavedToRing(interleaveFn,
+                           m_cfg.ringBase,
+                           m_cfg.ringCapacityFrames,
+                           m_writeFrameIndex,
+                           ch0,
+                           ch1,
+                           m_cfg.asioBufferFrames);
+
+    m_writeFrameIndex += static_cast<uint64_t>(m_cfg.asioBufferFrames);
+    m_blocksDone      += 1ULL;
+
+    // Store ProducerBlocksDone BEFORE the single Release store to WriteFrameIndex so the
+    // Producer cache line is published once per block (eliminates double MESI RFO bounce).
+    ShmStoreRelaxed64(&m_cfg.shmHeader->Producer.ProducerBlocksDone, m_blocksDone);
+    ShmStoreRelease64(&m_cfg.shmHeader->Producer.WriteFrameIndex, m_writeFrameIndex);
+}
+
+void MmcssAudioThread::ApplyRequestedAffinity(uint32_t requestedCpu,
+                                              uint32_t& lastRequestedCpu,
+                                              uint32_t& currentAppliedCpu) noexcept
+{
+    lastRequestedCpu = requestedCpu;
+    const uint32_t targetCpu = (requestedCpu == NUDDC_CPU_UNCHANGED)
+        ? NUDDC_DEFAULT_ASIO_CPU
+        : requestedCpu;
+
+    uint32_t appliedCpu = currentAppliedCpu;
+    if (ApplyThreadCpuAffinity(GetCurrentThread(), targetCpu, appliedCpu) ||
+        appliedCpu != currentAppliedCpu) {
+        currentAppliedCpu = appliedCpu;
+        ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
+    }
+}
+
+DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
+{
+    auto* self = static_cast<MmcssAudioThread*>(param);
+    if (self == nullptr) {
+        return 0;
+    }
+
+    const MmcssThreadConfig::WorkerExitFinalFn exitFinalFn  = self->m_cfg.onWorkerExitFinal;
+    void* const                                exitFinalCtx = self->m_cfg.workerExitCtx;
+
+    self->RunLoop();
+
+    // Clear worker TID BEFORE invoking exitFinalFn and NEVER touch `self` afterwards:
+    // exitFinalFn may destroy the owning NuddcAsioDriver and call FreeLibraryAndExitThread.
+    self->m_workerThreadId.store(0U, std::memory_order_release);
+
+    if (exitFinalFn != nullptr) {
+        exitFinalFn(exitFinalCtx);
+    }
+    return 0;
+}
+
+void MmcssAudioThread::RunLoop() noexcept
+{
+    m_workerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+
+    // 1. Elevate to MMCSS "Pro Audio" + AVRT_PRIORITY_CRITICAL (never calling timeBeginPeriod),
+    //    and disable Windows dynamic priority boosting for strictly deterministic scheduling.
+    DWORD taskIndex = 0;
+    HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+    if (hAvrt != nullptr) {
+        AvSetMmThreadPriority(hAvrt, AVRT_PRIORITY_CRITICAL);
+    } else {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+    (void)SetThreadPriorityBoost(GetCurrentThread(), TRUE);
+    DisableThreadPowerThrottling(GetCurrentThread());
+
+    // Pre-touch 32 KB of committed worker stack pages and elevate host process QoS
+    // (HighQoS + MemoryPriority NORMAL) strictly for the duration of playback.
+    PreTouchWorkerStackPages();
+    ScopedPlaybackProcessQos processQosGuard(GetGlobalPlaybackProcessQos());
+
+    // 2. Capture ActiveTuningGen FIRST with acquire semantics BEFORE reading any tuning
+    //    field so a concurrent startup SET_TUNING_LIVE cannot slip past syncLiveTuning().
+    uint32_t lastTuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+
+    // 3. Apply initial target CPU affinity (public default: auto / OS scheduler).
+    uint32_t lastRequestedCpu  = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
+    uint32_t initialTargetCpu  = (lastRequestedCpu == NUDDC_CPU_UNCHANGED)
+        ? NUDDC_DEFAULT_ASIO_CPU
+        : lastRequestedCpu;
+    uint32_t currentAppliedCpu = GetCurrentProcessorNumber();
+
+    if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, currentAppliedCpu)) {
+        // Fallback if target CPU exceeds logical CPU count or is blocked by process mask.
+        currentAppliedCpu = GetCurrentProcessorNumber();
+    }
+    ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
+
+    // 4. Select initial SIMD interleave kernel and ASIO batch refill multiplier
+    //    from packed Consumer.RequestedSimdMode.
+    uint32_t lastPackedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
+    uint32_t initSimdMode       = NUDDC_SHM_UNPACK_SIMD_MODE(lastPackedAsioMode);
+    uint32_t activeBatchMult    = NUDDC_ASIO_BATCH_CODE_TO_MULT(
+        NUDDC_SHM_UNPACK_BATCH_CODE(lastPackedAsioMode));
+
+    m_activeSimdMode     = initSimdMode;
+    m_activeInterleaveFn = ResolvePcmS32InterleaverForMode(initSimdMode);
+
+    // 5. Cache ActiveUrbMs / ActiveQueueCount / batchMult / targetFill / lowWaterMark
+    //    so steady-state wakeups execute zero 64-bit divisions.
+    const uint32_t defaultQueueCount =
+        (m_cfg.initialQueueCount >= NUDDC_MIN_QUEUE_COUNT && m_cfg.initialQueueCount <= NUDDC_MAX_QUEUE_COUNT)
+            ? m_cfg.initialQueueCount
+            : 3U;
+    uint32_t activeUrbMs      = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
+    if (activeUrbMs < NUDDC_MIN_URB_MS || activeUrbMs > NUDDC_MAX_URB_MS) {
+        activeUrbMs = m_cfg.initialUrbMs;
+    }
+    uint32_t activeQueueCount = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
+    if (activeQueueCount < NUDDC_MIN_QUEUE_COUNT || activeQueueCount > NUDDC_MAX_QUEUE_COUNT) {
+        activeQueueCount = defaultQueueCount;
+    }
+    uint32_t lastActiveUrbMs      = activeUrbMs;
+    uint32_t lastActiveQueueCount = activeQueueCount;
+    uint32_t lastBatchMult        = activeBatchMult;
+    uint32_t effBatchMult         = ComputeEffectiveAsioBatchMultiplier(m_cfg.asioBufferFrames,
+                                                                        activeUrbMs,
+                                                                        m_cfg.sampleRateHz,
+                                                                        m_cfg.ringCapacityFrames,
+                                                                        activeQueueCount,
+                                                                        activeBatchMult);
+    uint32_t usbFloor             = ComputeUsbSafetyFloorFrames(activeUrbMs,
+                                                                m_cfg.sampleRateHz,
+                                                                activeQueueCount);
+    uint32_t targetFill           = ComputeTargetRingFill(m_cfg.asioBufferFrames,
+                                                          activeUrbMs,
+                                                          m_cfg.sampleRateHz,
+                                                          m_cfg.ringCapacityFrames,
+                                                          activeQueueCount,
+                                                          effBatchMult);
+    uint32_t lowWaterMark         = ComputeNotifyLowWaterMark(targetFill,
+                                                              m_cfg.asioBufferFrames,
+                                                              effBatchMult,
+                                                              usbFloor);
+    uint32_t lastNotifyThreshold  = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.NotifyThreshold);
+    if (lowWaterMark != lastNotifyThreshold) {
+        lastNotifyThreshold = lowWaterMark;
+        ShmStoreRelease32(&m_cfg.shmHeader->Producer.NotifyThreshold, lowWaterMark);
+    }
+
+    // Dynamic safety timeout (>= 250 ms or max(4, 2*effBatchMult) x ASIO block duration)
+    // eliminates spurious timer wakeups during deep batch sleeps while guarding surprise disconnect.
+    const uint32_t blockMs = (m_cfg.sampleRateHz > 0U)
+        ? static_cast<uint32_t>((static_cast<uint64_t>(m_cfg.asioBufferFrames) * 1000ULL) /
+                                static_cast<uint64_t>(m_cfg.sampleRateHz))
+        : 20U;
+    auto calcWaitTimeoutMs = [blockMs](uint32_t batchMult) noexcept -> DWORD {
+        const uint32_t mult = (batchMult * 2U > 4U) ? (batchMult * 2U) : 4U;
+        return static_cast<DWORD>((std::max)(250U, blockMs * mult));
+    };
+    DWORD waitTimeoutMs         = calcWaitTimeoutMs(effBatchMult);
+    bool  latencyChangedPending = false;
+    bool  tuningGenCheckPrefBuf = false;
+    uint64_t lastPrefBufPollTick = GetTickCount64();
+
+    // When unpinned (TargetAsioCpuIndex == auto), keep Producer.ActiveAsioCpuIndex fresh
+    // with zero extra writes unless the OS scheduler actually migrated this thread to another core.
+    auto refreshUnpinnedActiveCpu = [&]() noexcept {
+        const uint32_t effectiveTargetCpu = (lastRequestedCpu == NUDDC_CPU_UNCHANGED)
+            ? NUDDC_DEFAULT_ASIO_CPU
+            : lastRequestedCpu;
+        if (effectiveTargetCpu == NUDDC_CPU_UNCHANGED) {
+            const uint32_t curCpu = GetCurrentProcessorNumber();
+            if (curCpu != currentAppliedCpu) {
+                currentAppliedCpu = curCpu;
+                ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
+            }
+        }
+    };
+
+    // Shared live-tuning sync helper invoked at outer loop, inner refill loop, and
+    // Dekker post-WAITING re-check so live URB/Queue/CPU/SIMD/Batch changes take effect
+    // immediately before deciding whether to sleep or continue refilling.
+    auto syncLiveTuning = [&]() noexcept {
+        const uint32_t tuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+        if (tuningGen != 0U && tuningGen == lastTuningGen) {
+            return;
+        }
+        const bool genAdvanced = (tuningGen != 0U && tuningGen != lastTuningGen);
+        const uint32_t activeUrbRaw   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
+        const uint32_t activeQueueRaw = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
+        const uint32_t requestedCpu   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
+        const uint32_t packedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
+
+        const uint32_t curUrbMs =
+            (activeUrbRaw >= NUDDC_MIN_URB_MS && activeUrbRaw <= NUDDC_MAX_URB_MS)
+                ? activeUrbRaw
+                : m_cfg.initialUrbMs;
+        const uint32_t curQueueCount =
+            (activeQueueRaw >= NUDDC_MIN_QUEUE_COUNT && activeQueueRaw <= NUDDC_MAX_QUEUE_COUNT)
+                ? activeQueueRaw
+                : defaultQueueCount;
+
+        lastTuningGen = tuningGen;
+        if (genAdvanced) {
+            tuningGenCheckPrefBuf = true;
+        }
+        if (curUrbMs == lastActiveUrbMs &&
+            curQueueCount == lastActiveQueueCount &&
+            requestedCpu == lastRequestedCpu &&
+            packedAsioMode == lastPackedAsioMode) {
+            return;
+        }
+
+        if (requestedCpu != lastRequestedCpu) {
+            ApplyRequestedAffinity(requestedCpu, lastRequestedCpu, currentAppliedCpu);
+        }
+
+        uint32_t curBatchMult = lastBatchMult;
+        if (packedAsioMode != lastPackedAsioMode) {
+            lastPackedAsioMode = packedAsioMode;
+
+            const uint32_t newSimdMode = NUDDC_SHM_UNPACK_SIMD_MODE(packedAsioMode);
+            if (newSimdMode != m_activeSimdMode) {
+                m_activeSimdMode     = newSimdMode;
+                m_activeInterleaveFn = ResolvePcmS32InterleaverForMode(newSimdMode);
+            }
+
+            curBatchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(
+                NUDDC_SHM_UNPACK_BATCH_CODE(packedAsioMode));
+        }
+
+        if (curUrbMs != lastActiveUrbMs ||
+            curQueueCount != lastActiveQueueCount ||
+            curBatchMult != lastBatchMult) {
+            const uint32_t prevUrbMs      = lastActiveUrbMs;
+            const uint32_t prevQueueCount = lastActiveQueueCount;
+            const uint32_t prevEffBatch   = effBatchMult;
+            const uint32_t prevTargetFill = targetFill;
+            const uint32_t prevLowWater   = lowWaterMark;
+
+            lastActiveUrbMs      = curUrbMs;
+            lastActiveQueueCount = curQueueCount;
+            lastBatchMult        = curBatchMult;
+            effBatchMult         = ComputeEffectiveAsioBatchMultiplier(m_cfg.asioBufferFrames,
+                                                                       curUrbMs,
+                                                                       m_cfg.sampleRateHz,
+                                                                       m_cfg.ringCapacityFrames,
+                                                                       curQueueCount,
+                                                                       curBatchMult);
+            usbFloor             = ComputeUsbSafetyFloorFrames(curUrbMs,
+                                                               m_cfg.sampleRateHz,
+                                                               curQueueCount);
+            targetFill           = ComputeTargetRingFill(m_cfg.asioBufferFrames,
+                                                         curUrbMs,
+                                                         m_cfg.sampleRateHz,
+                                                         m_cfg.ringCapacityFrames,
+                                                         curQueueCount,
+                                                         effBatchMult);
+            lowWaterMark         = ComputeNotifyLowWaterMark(targetFill,
+                                                             m_cfg.asioBufferFrames,
+                                                             effBatchMult,
+                                                             usbFloor);
+            waitTimeoutMs        = calcWaitTimeoutMs(effBatchMult);
+            if (lowWaterMark != lastNotifyThreshold) {
+                lastNotifyThreshold = lowWaterMark;
+                ShmStoreRelease32(&m_cfg.shmHeader->Producer.NotifyThreshold, lowWaterMark);
+            }
+            if (curUrbMs != prevUrbMs ||
+                curQueueCount != prevQueueCount ||
+                effBatchMult != prevEffBatch ||
+                targetFill != prevTargetFill ||
+                lowWaterMark != prevLowWater) {
+                latencyChangedPending = true;
+            }
+        }
+    };
+
+    // Prepare reusable ASIOTime structure and pre-encoded IEEE-754 integer bit patterns
+    // ONCE before entering the RT loop so steady-state bufferSwitchTimeInfo executes
+    // ZERO floating-point / XMM instructions inside RunLoop().
+    ASIOTime asioTime{};
+    uint64_t speedBits      = 0ULL;
+    uint64_t sampleRateBits = 0ULL;
+    {
+        const double one   = 1.0;
+        const double srDbl = static_cast<double>(m_cfg.sampleRateHz);
+        std::memcpy(&speedBits, &one, sizeof(speedBits));
+        std::memcpy(&sampleRateBits, &srDbl, sizeof(sampleRateBits));
+    }
+    std::memcpy(&asioTime.timeInfo.speed, &speedBits, sizeof(speedBits));
+    std::memcpy(&asioTime.timeInfo.sampleRate, &sampleRateBits, sizeof(sampleRateBits));
+
+    int32_t doubleBufferIndex         = 0;
+    bool    kernelAbortedUnexpectedly = false;
+
+    // 5. Real-time event-driven producer loop with Zero-Copy contract & Dekker armed-wait.
+    while (m_running.load(std::memory_order_acquire)) {
+        // C-3 S3 2-stage resume: while kernel is suspended (D0Exit -> SUSPENDED), park quietly
+        // on hNotifyEvent using WaitForSingleObject (0 WaitForMultipleObjects imports) without
+        // firing kAsioResetRequest. Stop() sets m_running=false + SetEvent(hNotifyEvent) to
+        // wake immediately; D0Entry transitions SUSPENDED -> READY/OPENED/CLOSED (or ERROR)
+        // after DeviceInD0==1 and signals hNotifyEvent so reset fires against live hardware.
+        const uint32_t streamState = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.StreamState);
+        if (streamState == NUDDC_STATE_SUSPENDED) {
+            const DWORD suspendWait = WaitForSingleObject(m_cfg.hNotifyEvent, 100U);
+            if (suspendWait == WAIT_FAILED) {
+                break;
+            }
+            continue;
+        }
+        if (streamState != NUDDC_STATE_RUNNING) {
+            if (m_running.load(std::memory_order_acquire)) {
+                kernelAbortedUnexpectedly = true;
+            }
+            break;
+        }
+
+        // Keep unpinned ActiveAsioCpuIndex accurate across OS scheduler migrations
+        // once per wakeup (zero extra writes when unchanged; zero cost when pinned).
+        refreshUnpinnedActiveCpu();
+
+        // Refill ring up to targetFill in asioBufferFrames increments.
+        // Zero-Copy safety contract:
+        //   - freeFrames uses ReadFrameIndex (DMA-completed frontier) to guarantee zero
+        //     overwrites of in-flight Partial-MDL buffers.
+        //   - pendingFrames uses SubmittedFrameIndex (already submitted to xHCI) so high
+        //     sample rates / deep URB queues never stall refill and underrun.
+        while (m_running.load(std::memory_order_acquire)) {
+            // Single 1-load ActiveTuningGen check at refill loop top (covers both outer wakeup
+            // and live URB/Queue/CPU/SIMD changes between consecutive host callbacks).
+            syncLiveTuning();
+
+            const uint64_t readIdx       = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.ReadFrameIndex);
+            const uint64_t submittedIdx  = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.SubmittedFrameIndex);
+            const uint64_t inUseFrames   = (m_writeFrameIndex >= readIdx)
+                ? (m_writeFrameIndex - readIdx)
+                : 0ULL;
+            const uint64_t freeFrames    = (inUseFrames < static_cast<uint64_t>(m_cfg.ringCapacityFrames))
+                ? (static_cast<uint64_t>(m_cfg.ringCapacityFrames) - inUseFrames)
+                : 0ULL;
+            const uint64_t pendingFrames = (m_writeFrameIndex >= submittedIdx)
+                ? (m_writeFrameIndex - submittedIdx)
+                : 0ULL;
+
+            const bool needMore =
+                (pendingFrames + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(targetFill)) &&
+                (freeFrames >= static_cast<uint64_t>(m_cfg.asioBufferFrames));
+            if (!needMore) {
+                break;
+            }
+
+            // Invoke ASIO host callback; host may call outputReady() synchronously on this thread.
+            m_pendingBufferIndex = doubleBufferIndex;
+            m_blockCommitted     = false;
+            m_inBufferSwitch     = true;
+
+            if ((m_cfg.useTimeInfo || m_cfg.callbacks.bufferSwitch == nullptr) &&
+                m_cfg.callbacks.bufferSwitchTimeInfo != nullptr) {
+                const TimingSnapshot timing = ReadInterpolatedPosition(m_cfg.shmHeader, m_cfg.sampleRateHz);
+                asioTime.timeInfo.flags =
+                    kSystemTimeValid | kSamplePositionValid | kSampleRateValid | kSpeedValid;
+                std::memcpy(&asioTime.timeInfo.speed, &speedBits, sizeof(speedBits));
+                std::memcpy(&asioTime.timeInfo.sampleRate, &sampleRateBits, sizeof(sampleRateBits));
+                AssignAsioTimeStamp(asioTime.timeInfo.systemTime, timing.systemTimeNs);
+                AssignAsioSamples(asioTime.timeInfo.samplePosition, timing.samplePosition);
+                asioTime.timeCode.flags = 0;
+
+                m_cfg.callbacks.bufferSwitchTimeInfo(&asioTime,
+                                                     static_cast<ASIOInt32>(doubleBufferIndex),
+                                                     ASIOTrue);
+            } else if (m_cfg.callbacks.bufferSwitch != nullptr) {
+                m_cfg.callbacks.bufferSwitch(static_cast<ASIOInt32>(doubleBufferIndex), ASIOTrue);
+            }
+
+            m_inBufferSwitch = false;
+
+            // If host did not invoke outputReady() during callback, commit immediately now
+            // unless stop() was invoked re-entrantly during bufferSwitch().
+            if (!m_blockCommitted && m_running.load(std::memory_order_acquire)) {
+                m_blockCommitted = true;
+                CommitBufferBlock(doubleBufferIndex);
+            }
+
+            doubleBufferIndex ^= 1;
+
+            // Zero-syscall stop check (avoids per-block WaitForSingleObject kernel transition).
+            if (!m_running.load(std::memory_order_acquire)) {
+                break;
+            }
+        }
+
+        if (!m_running.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        // Dispatch async host notifications strictly AFTER the ring is topped up to targetFill
+        // (maximum audio headroom, zero synchronous host callbacks on the RT worker thread).
+        if (latencyChangedPending) {
+            latencyChangedPending = false;
+            if (m_cfg.notifyLatenciesChanged) {
+                if (m_cfg.onLatenciesChanged != nullptr) {
+                    m_cfg.onLatenciesChanged(m_cfg.latenciesChangedCtx, m_cfg.callbacks.asioMessage);
+                } else if (m_cfg.callbacks.asioMessage != nullptr) {
+                    LaunchStandaloneAsyncAsioMessage(m_cfg.callbacks.asioMessage, kAsioLatenciesChanged);
+                }
+            }
+        }
+        if (m_cfg.onCheckPrefBufChange != nullptr) {
+            const uint64_t nowTick = GetTickCount64();
+            if (tuningGenCheckPrefBuf || (nowTick - lastPrefBufPollTick) >= 1000ULL) {
+                tuningGenCheckPrefBuf = false;
+                lastPrefBufPollTick   = nowTick;
+                (void)m_cfg.onCheckPrefBufChange(m_cfg.prefBufCheckCtx);
+            }
+        }
+
+        // Dekker armed-wait handshake:
+        //   1) Publish NUDDC_PROD_FLAG_WAITING with full barrier (LOCK OR is already a full
+        //      StoreLoad barrier on x86/x64; signal fence avoids a redundant second LOCK/MFENCE).
+        //   2) Re-check StreamState, live tuning (URB/Queue growth), ReadFrameIndex, and
+        //      SubmittedFrameIndex.
+        //   3) Because MmcssAudioThread is the sole writer to ProducerFlags while streaming
+        //      (kernel only ReadAcquire's), clearing WAITING uses a lock-free Release store
+        //      of (prevFlags & ~WAITING) instead of a second LOCK AND bus transaction.
+        const uint32_t prevFlags    = ShmInterlockedOr32(&m_cfg.shmHeader->Producer.ProducerFlags, NUDDC_PROD_FLAG_WAITING);
+        const uint32_t clearedFlags = prevFlags & ~NUDDC_PROD_FLAG_WAITING;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+
+        const uint32_t postState = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.StreamState);
+        if (postState == NUDDC_STATE_SUSPENDED) {
+            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+            const DWORD suspendWait = WaitForSingleObject(m_cfg.hNotifyEvent, 100U);
+            if (suspendWait == WAIT_FAILED) {
+                break;
+            }
+            continue;
+        }
+        if (postState != NUDDC_STATE_RUNNING) {
+            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+            if (m_running.load(std::memory_order_acquire)) {
+                kernelAbortedUnexpectedly = true;
+            }
+            break;
+        }
+
+        // Re-sync live tuning BEFORE evaluating needNow so a concurrent URB/Queue growth
+        // cannot put the worker to sleep with a stale targetFill/NotifyThreshold.
+        syncLiveTuning();
+
+        const uint64_t postRead      = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.ReadFrameIndex);
+        const uint64_t postSubmitted = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.SubmittedFrameIndex);
+        const uint64_t postInUse     = (m_writeFrameIndex >= postRead)
+            ? (m_writeFrameIndex - postRead)
+            : 0ULL;
+        const uint64_t postFree      = (postInUse < static_cast<uint64_t>(m_cfg.ringCapacityFrames))
+            ? (static_cast<uint64_t>(m_cfg.ringCapacityFrames) - postInUse)
+            : 0ULL;
+        const uint64_t postPending   = (m_writeFrameIndex >= postSubmitted)
+            ? (m_writeFrameIndex - postSubmitted)
+            : 0ULL;
+
+        const bool needNow =
+            (postPending <= static_cast<uint64_t>(lowWaterMark)) &&
+            (postPending + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(targetFill)) &&
+            (postFree >= static_cast<uint64_t>(m_cfg.asioBufferFrames));
+        if (needNow ||
+            latencyChangedPending ||
+            (m_cfg.onCheckPrefBufChange != nullptr && tuningGenCheckPrefBuf)) {
+            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+            continue;
+        }
+
+        if (!m_running.load(std::memory_order_acquire)) {
+            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+            break;
+        }
+
+        const DWORD waitRes = WaitForSingleObject(m_cfg.hNotifyEvent, waitTimeoutMs);
+        ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+
+        if (waitRes == WAIT_FAILED || !m_running.load(std::memory_order_acquire)) {
+            break;
+        }
+    }
+
+    m_inBufferSwitch = false;
+    m_blockCommitted = true;
+    if (hAvrt != nullptr) {
+        AvRevertMmThreadCharacteristics(hAvrt);
+    }
+    processQosGuard.ReleaseNow();
+    const bool wasRunning = m_running.exchange(false, std::memory_order_acq_rel);
+    const bool shouldNotifyReset = kernelAbortedUnexpectedly && wasRunning;
+    if (shouldNotifyReset) {
+        // NEVER invoke callbacks.asioMessage(kAsioResetRequest) synchronously on the worker thread.
+        // Dispatch asynchronously on a detached notifier thread and exit ThreadEntryProc immediately.
+        if (m_cfg.onUnexpectedKernelStop != nullptr) {
+            m_cfg.onUnexpectedKernelStop(m_cfg.unexpectedStopCtx, m_cfg.callbacks.asioMessage);
+        } else if (m_cfg.callbacks.asioMessage != nullptr) {
+            LaunchStandaloneAsyncAsioMessage(m_cfg.callbacks.asioMessage, kAsioResetRequest);
+        }
+    }
+}
+
+// =========================================================================
+// User-Space Page Pinning & Playback-Scoped Process QoS (v1.1.0.15-16)
+// =========================================================================
+
+bool TryPrefetchVirtualRange(const void* addr, SIZE_T bytes) noexcept
+{
+    if (addr == nullptr || bytes == 0U) {
+        return false;
+    }
+    const FnPrefetchVirtualMemory pPrefetch = ResolvePrefetchVirtualMemory();
+    if (pPrefetch == nullptr) {
+        return false;
+    }
+    NuddcMemoryRangeEntry entry{};
+    entry.VirtualAddress = const_cast<void*>(addr);
+    entry.NumberOfBytes  = bytes;
+    return pPrefetch(GetCurrentProcess(), 1U, &entry, 0U) != FALSE;
+}
+
+bool TryExpandProcessWorkingSet(SIZE_T addBytes) noexcept
+{
+    HANDLE hProc = GetCurrentProcess();
+    const FnGetProcessWorkingSetSizeEx pGetWsEx = ResolveGetProcessWorkingSetSizeEx();
+    const FnSetProcessWorkingSetSizeEx pSetWsEx = ResolveSetProcessWorkingSetSizeEx();
+
+    SIZE_T minWs    = 0;
+    SIZE_T maxWs    = 0;
+    DWORD  curFlags = 0U;
+    bool   haveEx   = false;
+    if (pGetWsEx != nullptr && pGetWsEx(hProc, &minWs, &maxWs, &curFlags) != FALSE) {
+        haveEx = true;
+    } else if (GetProcessWorkingSetSize(hProc, &minWs, &maxWs) == FALSE) {
+        return false;
+    }
+
+    // Clear mutually-exclusive HARDWS_MIN_DISABLE before setting HARDWS_MIN_ENABLE;
+    // never set HARDWS_MAX_ENABLE so process memory growth remains unrestricted.
+    const DWORD desiredFlags = (curFlags & ~kNuddcQuotaHardWsMinDisable) | kNuddcQuotaHardWsMinEnable;
+
+    if (addBytes == 0U) {
+        if (haveEx && (curFlags & kNuddcQuotaHardWsMinEnable) != 0U) {
+            return true;
+        }
+        if (pSetWsEx != nullptr && minWs > 0U && maxWs >= minWs) {
+            return pSetWsEx(hProc, minWs, maxWs, desiredFlags) != FALSE;
+        }
+        return true;
+    }
+
+    constexpr SIZE_T kMaxSizeT = static_cast<SIZE_T>(-1);
+    if (minWs > (kMaxSizeT - addBytes) || maxWs > (kMaxSizeT - addBytes)) {
+        return false;
+    }
+    const SIZE_T newMin = minWs + addBytes;
+    SIZE_T       newMax = maxWs + addBytes;
+    if (newMax <= newMin) {
+        constexpr SIZE_T kMinSpan = static_cast<SIZE_T>(65536U);
+        newMax = (newMin <= (kMaxSizeT - kMinSpan)) ? (newMin + kMinSpan) : newMin;
+    }
+
+    if (pSetWsEx != nullptr && pSetWsEx(hProc, newMin, newMax, desiredFlags) != FALSE) {
+        return true;
+    }
+    return SetProcessWorkingSetSize(hProc, newMin, newMax) != FALSE;
+}
+
+bool TryVirtualLockRangeWithQuotaFallback(void* addr,
+                                          SIZE_T bytes,
+                                          SIZE_T expandStepBytes) noexcept
+{
+    if (addr == nullptr || bytes == 0U) {
+        return false;
+    }
+    (void)TryPrefetchVirtualRange(addr, bytes);
+    if (VirtualLock(addr, bytes) != FALSE) {
+        return true;
+    }
+    if (GetLastError() != ERROR_WORKING_SET_QUOTA) {
+        return false;
+    }
+
+    SIZE_T step = expandStepBytes;
+    if (step == 0U) {
+        constexpr SIZE_T kPageMask = static_cast<SIZE_T>(4095U);
+        constexpr SIZE_T kHeadroom = static_cast<SIZE_T>(65536U);
+        constexpr SIZE_T kMaxSizeT = static_cast<SIZE_T>(-1);
+        const SIZE_T alignedBytes  = (bytes <= (kMaxSizeT - kPageMask))
+            ? ((bytes + kPageMask) & ~kPageMask)
+            : bytes;
+        step = (alignedBytes <= (kMaxSizeT - kHeadroom))
+            ? (alignedBytes + kHeadroom)
+            : alignedBytes;
+    }
+
+    if (!TryExpandProcessWorkingSet(step)) {
+        return false;
+    }
+    return VirtualLock(addr, bytes) != FALSE;
+}
+
+bool TryVirtualLockWithWsExpand(void* addr, SIZE_T bytes) noexcept
+{
+    return TryVirtualLockRangeWithQuotaFallback(addr, bytes, 0U);
+}
+
+PersistentVaBuffer::~PersistentVaBuffer() noexcept
+{
+    ReleaseAndFree();
+}
+
+bool PersistentVaBuffer::Acquire(size_t activeBytes) noexcept
+{
+    constexpr size_t kMaxSize  = static_cast<size_t>(-1);
+    constexpr size_t kPageMask = static_cast<size_t>(4095U);
+    if (activeBytes == 0U || activeBytes > (kMaxSize - kPageMask)) {
+        return false;
+    }
+
+    // Ensure any prior VirtualLock is cleanly balanced before resizing or re-locking.
+    ReleaseActiveKeepVa();
+
+    const size_t commitBytes = (activeBytes + kPageMask) & ~kPageMask;
+    if (m_base == nullptr || m_reservedBytes < commitBytes) {
+        void* newBase = VirtualAlloc(nullptr, commitBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (newBase == nullptr) {
+            return false;
+        }
+        if (m_base != nullptr) {
+            (void)VirtualFree(m_base, 0U, MEM_RELEASE);
+        }
+        m_base          = newBase;
+        m_reservedBytes = commitBytes;
+    }
+
+    m_activeBytes = activeBytes;
+    ZeroActive();
+    m_locked = TryVirtualLockWithWsExpand(m_base, static_cast<SIZE_T>(m_activeBytes));
+    return true;
+}
+
+void PersistentVaBuffer::ZeroActive() noexcept
+{
+    if (m_base != nullptr && m_activeBytes > 0U) {
+        ZeroBytesNoSimd(m_base, m_activeBytes);
+    }
+}
+
+void PersistentVaBuffer::ReleaseActiveKeepVa() noexcept
+{
+    if (m_base != nullptr && m_locked && m_activeBytes > 0U) {
+        (void)VirtualUnlock(m_base, static_cast<SIZE_T>(m_activeBytes));
+    }
+    m_locked      = false;
+    m_activeBytes = 0U;
+}
+
+void PersistentVaBuffer::ReleaseAndFree() noexcept
+{
+    ReleaseActiveKeepVa();
+    if (m_base != nullptr) {
+        (void)VirtualFree(m_base, 0U, MEM_RELEASE);
+        m_base          = nullptr;
+        m_reservedBytes = 0U;
+    }
+}
+
+bool FindPeTextSectionFromImage(const void* imageBase,
+                                size_t maxProbeBytes,
+                                ModuleCodeSpan& outSpan) noexcept
+{
+    outSpan.base  = nullptr;
+    outSpan.bytes = 0U;
+
+    if (imageBase == nullptr) {
+        return false;
+    }
+
+    auto withinProbe = [maxProbeBytes](size_t offset, size_t size) noexcept -> bool {
+        if (maxProbeBytes == 0U) {
+            return true;
+        }
+        return (offset <= maxProbeBytes) && (size <= (maxProbeBytes - offset));
+    };
+
+    const auto* baseBytes = static_cast<const uint8_t*>(imageBase);
+    if (!withinProbe(0U, sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
+
+    IMAGE_DOS_HEADER dos{};
+    std::memcpy(&dos, baseBytes, sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        return false;
+    }
+    if (dos.e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
+        dos.e_lfanew > 0x10000L) {
+        return false;
+    }
+
+    const size_t ntOff = static_cast<size_t>(dos.e_lfanew);
+    if (!withinProbe(ntOff, sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + sizeof(WORD))) {
+        return false;
+    }
+
+    DWORD ntSig = 0U;
+    std::memcpy(&ntSig, baseBytes + ntOff, sizeof(ntSig));
+    if (ntSig != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+
+    IMAGE_FILE_HEADER fileHdr{};
+    std::memcpy(&fileHdr, baseBytes + ntOff + sizeof(DWORD), sizeof(fileHdr));
+    if (fileHdr.NumberOfSections == 0U || fileHdr.NumberOfSections > 96U) {
+        return false;
+    }
+
+    const size_t optOff  = ntOff + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
+    const size_t optSize = static_cast<size_t>(fileHdr.SizeOfOptionalHeader);
+    if (optSize < sizeof(WORD) || !withinProbe(optOff, optSize)) {
+        return false;
+    }
+
+    WORD optMagic = 0U;
+    std::memcpy(&optMagic, baseBytes + optOff, sizeof(optMagic));
+
+    size_t sizeOfImage = 0U;
+    if (optMagic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        if (optSize < sizeof(IMAGE_OPTIONAL_HEADER32)) {
+            return false;
+        }
+        IMAGE_OPTIONAL_HEADER32 opt32{};
+        std::memcpy(&opt32, baseBytes + optOff, sizeof(opt32));
+        sizeOfImage = static_cast<size_t>(opt32.SizeOfImage);
+    } else if (optMagic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        if (optSize < sizeof(IMAGE_OPTIONAL_HEADER64)) {
+            return false;
+        }
+        IMAGE_OPTIONAL_HEADER64 opt64{};
+        std::memcpy(&opt64, baseBytes + optOff, sizeof(opt64));
+        sizeOfImage = static_cast<size_t>(opt64.SizeOfImage);
+    } else {
+        return false;
+    }
+
+    if (sizeOfImage < 4096U) {
+        return false;
+    }
+    if (maxProbeBytes != 0U && sizeOfImage > maxProbeBytes) {
+        return false;
+    }
+
+    const size_t secTableOff   = optOff + optSize;
+    const size_t secTableBytes = static_cast<size_t>(fileHdr.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (secTableOff >= sizeOfImage || secTableBytes > (sizeOfImage - secTableOff)) {
+        return false;
+    }
+    if (!withinProbe(secTableOff, secTableBytes)) {
+        return false;
+    }
+
+    constexpr size_t kMaxLockableTextBytes = 16U * 1024U * 1024U;
+    for (uint16_t i = 0U; i < fileHdr.NumberOfSections; ++i) {
+        IMAGE_SECTION_HEADER sec{};
+        std::memcpy(&sec,
+                    baseBytes + secTableOff + static_cast<size_t>(i) * sizeof(IMAGE_SECTION_HEADER),
+                    sizeof(sec));
+
+        if (sec.Name[0] == '.' &&
+            sec.Name[1] == 't' &&
+            sec.Name[2] == 'e' &&
+            sec.Name[3] == 'x' &&
+            sec.Name[4] == 't' &&
+            sec.Name[5] == '\0' &&
+            (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0U) {
+            const size_t secRva  = static_cast<size_t>(sec.VirtualAddress);
+            const size_t secSize = (sec.Misc.VirtualSize != 0U)
+                ? static_cast<size_t>(sec.Misc.VirtualSize)
+                : static_cast<size_t>(sec.SizeOfRawData);
+            if (secRva == 0U ||
+                secSize == 0U ||
+                secSize > kMaxLockableTextBytes ||
+                secRva >= sizeOfImage ||
+                secSize > (sizeOfImage - secRva)) {
+                return false;
+            }
+            if (!withinProbe(secRva, secSize)) {
+                return false;
+            }
+            outSpan.base  = baseBytes + secRva;
+            outSpan.bytes = secSize;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool RefcountedCodePin::AcquireForModule(HMODULE moduleBase) noexcept
+{
+    if (moduleBase == nullptr) {
+        return false;
+    }
+
+    AcquireSRWLockExclusive(&m_lock);
+    if (m_refCount > 0U) {
+        ++m_refCount;
+        ReleaseSRWLockExclusive(&m_lock);
+        return true;
+    }
+
+    ModuleCodeSpan span{};
+    if (!FindPeTextSectionFromImage(moduleBase, 0U, span) ||
+        span.base == nullptr ||
+        span.bytes == 0U) {
+        ReleaseSRWLockExclusive(&m_lock);
+        return false;
+    }
+
+    (void)TryPrefetchVirtualRange(span.base, static_cast<SIZE_T>(span.bytes));
+    PreTouchReadOnlyPages(span.base, span.bytes);
+    if (!TryVirtualLockWithWsExpand(const_cast<void*>(span.base), static_cast<SIZE_T>(span.bytes))) {
+        ReleaseSRWLockExclusive(&m_lock);
+        return false;
+    }
+
+    m_pinnedBase = span.base;
+    m_pinnedSize = span.bytes;
+    m_refCount   = 1U;
+    ReleaseSRWLockExclusive(&m_lock);
+    return true;
+}
+
+void RefcountedCodePin::Release() noexcept
+{
+    AcquireSRWLockExclusive(&m_lock);
+    if (m_refCount > 0U) {
+        --m_refCount;
+        if (m_refCount == 0U) {
+            if (m_pinnedBase != nullptr && m_pinnedSize > 0U) {
+                (void)VirtualUnlock(const_cast<void*>(m_pinnedBase),
+                                    static_cast<SIZE_T>(m_pinnedSize));
+            }
+            m_pinnedBase = nullptr;
+            m_pinnedSize = 0U;
+        }
+    }
+    ReleaseSRWLockExclusive(&m_lock);
+}
+
+uint32_t RefcountedCodePin::GetRefCount() const noexcept
+{
+    AcquireSRWLockShared(&m_lock);
+    const uint32_t count = m_refCount;
+    ReleaseSRWLockShared(&m_lock);
+    return count;
+}
+
+bool RefcountedCodePin::IsPinned() const noexcept
+{
+    AcquireSRWLockShared(&m_lock);
+    const bool pinned = (m_refCount > 0U && m_pinnedBase != nullptr && m_pinnedSize > 0U);
+    ReleaseSRWLockShared(&m_lock);
+    return pinned;
+}
+
+size_t RefcountedCodePin::GetPinnedBytes() const noexcept
+{
+    AcquireSRWLockShared(&m_lock);
+    const size_t bytes = (m_refCount > 0U) ? m_pinnedSize : 0U;
+    ReleaseSRWLockShared(&m_lock);
+    return bytes;
+}
+
+RefcountedCodePin& GetGlobalDllCodePin() noexcept
+{
+    return g_dllCodePin;
+}
+
+bool QueryCurrentProcessMemoryPriority(ULONG& outPriority) noexcept
+{
+    outPriority = 0U;
+    const FnGetProcessInformation pGetProcInfo = ResolveGetProcessInformation();
+    if (pGetProcInfo == nullptr) {
+        return false;
+    }
+    NuddcMemoryPriorityInfo info{};
+    if (pGetProcInfo(GetCurrentProcess(),
+                     kNuddcProcessInfoClassMemoryPriority,
+                     &info,
+                     static_cast<DWORD>(sizeof(info))) == FALSE) {
+        return false;
+    }
+    outPriority = info.MemoryPriority;
+    return true;
+}
+
+void PlaybackProcessQosManager::Acquire() noexcept
+{
+    AcquireSRWLockExclusive(&m_lock);
+    if (m_refCount == 0U) {
+        m_powerThrottlingSet  = false;
+        m_memPrioritySaved    = false;
+        m_memPriorityModified = false;
+        m_savedMemPriority    = kNuddcMemoryPriorityNormal;
+
+        HANDLE hProc = GetCurrentProcess();
+        const FnGetProcessInformation pGetProcInfo = ResolveGetProcessInformation();
+        const FnSetProcessInformation pSetProcInfo = ResolveSetProcessInformation();
+
+        if (pSetProcInfo != nullptr) {
+            NuddcProcessPowerThrottlingState pt{};
+            pt.Version     = kNuddcProcessPowerThrottlingCurVersion;
+            pt.ControlMask = kNuddcProcessPowerThrottlingExecSpeed;
+            pt.StateMask   = 0U; // HighQoS: prevent EcoQoS / E-Core throttling during playback
+            if (pSetProcInfo(hProc,
+                             kNuddcProcessInfoClassPowerThrottling,
+                             &pt,
+                             static_cast<DWORD>(sizeof(pt))) != FALSE) {
+                m_powerThrottlingSet = true;
+            }
+
+            if (pGetProcInfo != nullptr) {
+                NuddcMemoryPriorityInfo prevMem{};
+                if (pGetProcInfo(hProc,
+                                 kNuddcProcessInfoClassMemoryPriority,
+                                 &prevMem,
+                                 static_cast<DWORD>(sizeof(prevMem))) != FALSE) {
+                    m_savedMemPriority = prevMem.MemoryPriority;
+                    m_memPrioritySaved = true;
+                }
+            }
+            if (!m_memPrioritySaved || m_savedMemPriority != kNuddcMemoryPriorityNormal) {
+                NuddcMemoryPriorityInfo normalMem{};
+                normalMem.MemoryPriority = kNuddcMemoryPriorityNormal;
+                if (pSetProcInfo(hProc,
+                                 kNuddcProcessInfoClassMemoryPriority,
+                                 &normalMem,
+                                 static_cast<DWORD>(sizeof(normalMem))) != FALSE) {
+                    m_memPriorityModified = true;
+                }
+            }
+        }
+    }
+    ++m_refCount;
+    ReleaseSRWLockExclusive(&m_lock);
+}
+
+void PlaybackProcessQosManager::Release() noexcept
+{
+    AcquireSRWLockExclusive(&m_lock);
+    if (m_refCount > 0U) {
+        --m_refCount;
+        if (m_refCount == 0U) {
+            HANDLE hProc = GetCurrentProcess();
+            const FnSetProcessInformation pSetProcInfo = ResolveSetProcessInformation();
+            if (pSetProcInfo != nullptr) {
+                if (m_memPriorityModified && m_memPrioritySaved) {
+                    NuddcMemoryPriorityInfo restoreMem{};
+                    restoreMem.MemoryPriority = m_savedMemPriority;
+                    (void)pSetProcInfo(hProc,
+                                       kNuddcProcessInfoClassMemoryPriority,
+                                       &restoreMem,
+                                       static_cast<DWORD>(sizeof(restoreMem)));
+                }
+                if (m_powerThrottlingSet) {
+                    NuddcProcessPowerThrottlingState resetPt{};
+                    resetPt.Version     = kNuddcProcessPowerThrottlingCurVersion;
+                    resetPt.ControlMask = 0U;
+                    resetPt.StateMask   = 0U; // Return power throttling policy to OS default
+                    (void)pSetProcInfo(hProc,
+                                       kNuddcProcessInfoClassPowerThrottling,
+                                       &resetPt,
+                                       static_cast<DWORD>(sizeof(resetPt)));
+                }
+            }
+            m_powerThrottlingSet  = false;
+            m_memPrioritySaved    = false;
+            m_memPriorityModified = false;
+            m_savedMemPriority    = kNuddcMemoryPriorityNormal;
+        }
+    }
+    ReleaseSRWLockExclusive(&m_lock);
+}
+
+uint32_t PlaybackProcessQosManager::GetRefCount() const noexcept
+{
+    AcquireSRWLockShared(&m_lock);
+    const uint32_t count = m_refCount;
+    ReleaseSRWLockShared(&m_lock);
+    return count;
+}
+
+PlaybackProcessQosManager& GetGlobalPlaybackProcessQos() noexcept
+{
+    return g_playbackProcessQos;
+}
+
+} // namespace nuddc::asio

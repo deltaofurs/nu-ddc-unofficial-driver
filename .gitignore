@@ -1,0 +1,76 @@
+# =============================================================================
+# WATERFALL NU-DDC Custom KMDF 1.31 Driver + Minimal ASIO 2.2 DLL
+# =============================================================================
+
+# --- Build & release outputs ---
+build/
+release/
+out/
+x64/
+x86/
+Win32/
+ARM64/
+Debug/
+Release/
+*.exe
+*.dll
+*.zip
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+install_manifest.txt
+
+# --- Visual Studio / MSBuild intermediates ---
+.vs/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.idb
+*.tlog
+*.log
+*.res
+*.pch
+*.sbr
+*.bsc
+*.ipch
+*.suo
+*.user
+*.vcxproj.user
+*.aps
+*.sdf
+*.opensdf
+*.lastbuildstate
+*.unsuccessfulbuild
+*.RecipeFileList
+
+# --- Driver binaries, catalogs, certificates, WPP/ETW traces, dumps ---
+*.sys
+*.cat
+*.cer
+*.pfx
+*.pvk
+*.spc
+*.tmh
+*.tmf
+*.etl
+*.dmp
+*.pcap
+*.pcapng
+
+# --- Third-party Steinberg ASIO SDK (downloaded locally under GPLv3) ---
+asio/third_party/asiosdk/
+
+# --- Local backups, measurements, temporary files ---
+backup/
+measurements/
+tools/bench/out/
+tools/installers/
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store

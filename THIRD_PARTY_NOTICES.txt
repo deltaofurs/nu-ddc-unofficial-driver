@@ -1,0 +1,40 @@
+THIRD-PARTY NOTICES AND TRADEMARK INFORMATION
+=============================================
+
+This project ("NU-DDC Unofficial Minimal Driver") is an independent,
+unofficial community driver project for the WATERFALL NU-DDC USB audio
+device (USB\VID_20B1&PID_3066). It is NOT affiliated with, endorsed by,
+or supported by Ause Audio (WATERFALL), XMOS Ltd., JLsounds, Thesycon,
+or Steinberg Media Technologies GmbH.
+
+1. Project License (GNU GPL v3.0)
+---------------------------------
+All original source files in this distribution are licensed under the
+GNU General Public License, Version 3.0 (GPL-3.0-only). See LICENSE for
+the complete license text.
+
+2. Steinberg ASIO SDK
+---------------------
+- The ASIO driver component (asio/) compiles against the Steinberg ASIO
+  SDK headers (common/asio.h, common/asiosys.h, common/iasiodrv.h) under
+  the GNU General Public License Version 3 (GPLv3) dual-license option
+  provided by Steinberg Media Technologies GmbH.
+- To respect Steinberg SDK distribution guidelines, the Steinberg ASIO
+  SDK package itself is NOT bundled in the source archive. Please download
+  the official ASIO SDK directly from Steinberg (https://www.steinberg.net/asiosdk)
+  when building from source (see BUILDING.md).
+- Trademark Attribution:
+  ASIO is a registered trademark of Steinberg Media Technologies GmbH.
+
+3. Windows Driver Kit (WDK) & Windows SDK
+-----------------------------------------
+- Kernel-mode components (driver/, driver_ks/) build against Microsoft
+  Windows Driver Kit (WDK) 10 and link against standard Windows kernel
+  libraries (ntoskrnl.exe, HAL.dll, WDFLDR.SYS, portcls.sys).
+- Windows and Microsoft are registered trademarks of Microsoft Corporation.
+
+4. Disclaimer / No Warranty
+---------------------------
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED. USE AT YOUR OWN RISK. DO NOT CONTACT THE HARDWARE MANUFACTURER
+FOR SUPPORT REGARDING THIS UNOFFICIAL DRIVER.

@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * ks_bus.h - Parent KMDF static child PDO enumeration (EnableWasapiChild) and
+ * direct kernel-mode bus interface (GUID_NUDDC_KS_BUS_INTERFACE) for nuddc_ks.sys.
+ */
+#pragma once
+
+#include "driver.h"
+
+/*
+ * Read EnableWasapiChild (REG_DWORD, default 0) from the device hardware key.
+ * When non-zero, enumerate static child PDO NUDDC_ENUM\VID_20B1&PID_3066&KS
+ * and expose GUID_NUDDC_KS_BUS_INTERFACE.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+NuddcKsBusInitInDeviceAdd(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+);
+
+/*
+ * Signal all registered WaveRT notification events safely outside Engine.SpinLock
+ * (used on SurpriseRemoval / StopAndDrain error wakeups).
+ */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void
+NuddcKsSignalAllNotifyEvents(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+);
+
+/*
+ * Helper to refresh WASAPI feature flags inside NUDDC_CAPS_OUT.
+ */
+static __inline void
+NuddcKsRefreshCapsFeatureFlags(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _Inout_ NUDDC_CAPS_OUT* Caps
+)
+{
+    Caps->FeaturesFlags &= ~(NUDDC_FEAT_WASAPI_CHILD_ENABLED | NUDDC_FEAT_WASAPI_KS_CONNECTED);
+    if (DevCtx->Ks.WasapiChildEnabled) {
+        Caps->FeaturesFlags |= NUDDC_FEAT_WASAPI_CHILD_ENABLED;
+    }
+    if (ReadAcquire(&DevCtx->Ks.KsChildConnected) != 0) {
+        Caps->FeaturesFlags |= NUDDC_FEAT_WASAPI_KS_CONNECTED;
+    }
+}

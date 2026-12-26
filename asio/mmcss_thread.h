@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// WATERFALL NU-DDC Minimal ASIO 2.2 Driver
+// Pro Audio MMCSS real-time worker thread, lock-free SHM sync, and live CPU affinity switching.
+
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <emmintrin.h>
+#include <intrin.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+#include "nuddc_abi.h"
+#include "interleave_simd.h"
+
+#pragma warning(push)
+#pragma warning(disable : 4100 4201 4996)
+#include "asiosys.h"
+#include "asio.h"
+#pragma warning(pop)
+
+namespace nuddc::asio {
+
+// =========================================================================
+// Tear-free 32-bit & 64-bit Acquire/Release Shared-Memory Access Helpers
+// (Safe on both x64 and WoW64 32-bit x86 without 64-bit torn reads/writes)
+// =========================================================================
+
+inline uint32_t ShmLoadAcquire32(volatile uint32_t* ptr) noexcept
+{
+    const uint32_t val = *ptr;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return val;
+}
+
+inline void ShmStoreRelease32(volatile uint32_t* ptr, uint32_t val) noexcept
+{
+    std::atomic_thread_fence(std::memory_order_release);
+    *ptr = val;
+}
+
+inline uint32_t ShmInterlockedOr32(volatile uint32_t* ptr, uint32_t mask) noexcept
+{
+    return static_cast<uint32_t>(
+        _InterlockedOr(reinterpret_cast<volatile long*>(ptr), static_cast<long>(mask)));
+}
+
+inline uint64_t ShmLoadAcquire64(volatile uint64_t* ptr) noexcept
+{
+#if defined(_M_X64)
+    const uint64_t val = *ptr;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return val;
+#else
+    // Aligned 64-bit SSE2 load (movq) is guaranteed atomic on x86 (Intel SDM Vol. 3A 8.1.1)
+    // and keeps the kernel-owned Consumer cache line in Shared state (no MESI invalidation
+    // unlike lock cmpxchg8b). Signal + acquire fences prevent compiler hoisting/CSE cleanly.
+    std::atomic_signal_fence(std::memory_order_acquire);
+    alignas(8) uint64_t tmp = 0ULL;
+    const __m128i vec = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(const_cast<const uint64_t*>(ptr)));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(&tmp), vec);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return tmp;
+#endif
+}
+
+inline void ShmStoreRelaxed64(volatile uint64_t* ptr, uint64_t val) noexcept
+{
+#if defined(_M_X64)
+    *ptr = val;
+#else
+    alignas(8) const uint64_t tmp = val;
+    const __m128i vec = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&tmp));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(const_cast<uint64_t*>(ptr)), vec);
+    std::atomic_signal_fence(std::memory_order_release);
+#endif
+}
+
+inline void ShmStoreRelease64(volatile uint64_t* ptr, uint64_t val) noexcept
+{
+#if defined(_M_X64)
+    std::atomic_thread_fence(std::memory_order_release);
+    *ptr = val;
+#else
+    // On 32-bit x86 (SSE2 baseline, single-producer 8B-aligned WriteBack SHM),
+    // an aligned 64-bit SSE2 store (movq) is guaranteed atomic (Intel SDM Vol. 3A 8.1.1)
+    // and obeys x86-TSO store-store release ordering, eliminating two LOCK CMPXCHG8B
+    // bus locks per ASIO buffer commit on 32-bit WoW64 hosts.
+    std::atomic_thread_fence(std::memory_order_release);
+    alignas(8) const uint64_t tmp = val;
+    const __m128i vec = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&tmp));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(const_cast<uint64_t*>(ptr)), vec);
+    std::atomic_signal_fence(std::memory_order_release);
+#endif
+}
+
+// =========================================================================
+// High-Precision Timing / Sample Position Helpers
+// =========================================================================
+
+struct TimingSnapshot {
+    uint64_t samplePosition = 0;
+    uint64_t systemTimeNs   = 0;
+};
+
+// Cached QueryPerformanceFrequency() result (queried once per process).
+uint64_t GetCachedQpcFrequencyHz() noexcept;
+
+// Overflow-safe QPC ticks -> nanoseconds conversion (safe for any qpcFrequencyHz).
+uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexcept;
+
+// Assigns a 64-bit unsigned value to ASIO's ASIOSamples / ASIOTimeStamp representation.
+inline void AssignAsioSamples(ASIOSamples& dst, uint64_t value) noexcept
+{
+#if NATIVE_INT64
+    dst = static_cast<ASIOSamples>(value);
+#else
+    dst.hi = static_cast<ASIOUInt32>(value >> 32);
+    dst.lo = static_cast<ASIOUInt32>(value & 0xFFFFFFFFULL);
+#endif
+}
+
+inline void AssignAsioTimeStamp(ASIOTimeStamp& dst, uint64_t value) noexcept
+{
+#if NATIVE_INT64
+    dst = static_cast<ASIOTimeStamp>(value);
+#else
+    dst.hi = static_cast<ASIOUInt32>(value >> 32);
+    dst.lo = static_cast<ASIOUInt32>(value & 0xFFFFFFFFULL);
+#endif
+}
+
+// =========================================================================
+// Harmonic Sync Buffer Size Mapping & Batch Refill Hysteresis Helpers
+// =========================================================================
+
+constexpr uint32_t GetAutoPreferredBufferSizeForRate(uint32_t rateHz) noexcept
+{
+    // <= 48 kHz:      1024 frames (~21-23 ms, ~43-47 Hz worker wakeup, fits in 48 KB L1d).
+    // 88.2..96 kHz:   2048 frames (~21-23 ms, ~43-47 Hz worker wakeup).
+    // 176.4..384 kHz: 4096 frames (~23..10.7 ms, halves worker wakeups/IPIs at high rates).
+    if (rateHz <= 48000U) {
+        return 1024U;
+    }
+    if (rateHz <= 96000U) {
+        return 2048U;
+    }
+    return 4096U;
+}
+
+constexpr uint32_t GetHarmonicPreferredBufferSizeForRate(uint32_t rateHz) noexcept
+{
+    // Exact integer multiples of USB HS 16ms/8ms/4ms OUT URBs AND multiples of 8 frames:
+    //   44.1 kHz               -> 3528 (80 ms = 5 x 16 ms URB)
+    //   88.2 / 176.4 / 352.8 k -> 7056 (80 / 40 / 20 ms = 5 x 16 / 8 / 4 ms URB)
+    //   48 / 96 / 192 / 384 k  -> 3072 (64 / 32 / 16 / 8 ms = 4 / 2 / 1 / 2 x URB)
+    if (rateHz == 44100U) {
+        return 3528U;
+    }
+    if (rateHz == 88200U || rateHz == 176400U || rateHz == 352800U || rateHz == 705600U) {
+        return 7056U;
+    }
+    return 3072U;
+}
+
+constexpr uint32_t GetHarmonicLongPreferredBufferSizeForRate(uint32_t rateHz) noexcept
+{
+    // Extended harmonic sync buffers (minimum worker wakeups with zero ASIO x URB beat):
+    //   44.1 / 88.2 / 176.4 / 352.8 k -> 7056 (160 / 80 / 40 / 20 ms)
+    //   48 / 96 / 192 / 384 k         -> 6144 (128 / 64 / 32 / 16 ms)
+    if (rateHz == 44100U || rateHz == 88200U || rateHz == 176400U ||
+        rateHz == 352800U || rateHz == 705600U) {
+        return 7056U;
+    }
+    return 6144U;
+}
+
+constexpr bool IsRateAdaptivePreferredBufferRegValue(uint32_t regValue) noexcept
+{
+    // Valid fixed multiples of 8 in [64..8192] are rate-independent; sentinels
+    // (0=Auto, 1=Harmonic, 2=Harmonic-Long) and invalid fallback values are rate-adaptive.
+    if (regValue >= NUDDC_ASIO_MIN_BUFFER_FRAMES &&
+        regValue <= NUDDC_ASIO_MAX_BUFFER_FRAMES &&
+        (regValue % NUDDC_ASIO_BUFFER_GRANULARITY) == 0U) {
+        return false;
+    }
+    return true;
+}
+
+constexpr uint32_t ResolvePreferredBufferFramesForRate(uint32_t regValue, uint32_t rateHz) noexcept
+{
+    if (regValue == NUDDC_PREF_BUF_HARMONIC) {
+        return GetHarmonicPreferredBufferSizeForRate(rateHz);
+    }
+    if (regValue == NUDDC_PREF_BUF_HARMONIC_LONG) {
+        return GetHarmonicLongPreferredBufferSizeForRate(rateHz);
+    }
+    if (!IsRateAdaptivePreferredBufferRegValue(regValue)) {
+        return regValue;
+    }
+    return GetAutoPreferredBufferSizeForRate(rateHz);
+}
+
+// Pure M6 decision helper: returns true iff setSampleRate() changed rates while a
+// rate-adaptive preferred buffer mode is active, the host previously respected our
+// preferred size (avoiding reset loops on hosts forcing explicit custom block sizes),
+// and the new rate's recommended size differs from currentBufFrames.
+constexpr bool ShouldRequestResetOnRateChange(uint32_t regValue,
+                                              uint32_t oldRateHz,
+                                              uint32_t newRateHz,
+                                              uint32_t currentBufFrames,
+                                              bool hostFollowedPreferred,
+                                              uint32_t& outNewRecommended) noexcept
+{
+    outNewRecommended = ResolvePreferredBufferFramesForRate(regValue, newRateHz);
+    if (!hostFollowedPreferred ||
+        oldRateHz == 0U ||
+        newRateHz == 0U ||
+        oldRateHz == newRateHz ||
+        currentBufFrames == 0U ||
+        !IsRateAdaptivePreferredBufferRegValue(regValue)) {
+        return false;
+    }
+    return outNewRecommended != currentBufFrames;
+}
+
+// Pure M6 decision helper: returns true iff HKCU\Software\NuddcUnofficial\PreferredBufferFrames
+// changed from prevRegValue -> curRegValue and resolves to a different buffer size than
+// currentBufFrames for currentRateHz.
+constexpr bool ShouldRequestResetOnPrefBufRegChange(uint32_t prevRegValue,
+                                                    uint32_t curRegValue,
+                                                    uint32_t currentRateHz,
+                                                    uint32_t currentBufFrames,
+                                                    uint32_t& outNewRecommended) noexcept
+{
+    outNewRecommended = ResolvePreferredBufferFramesForRate(curRegValue, currentRateHz);
+    if (prevRegValue == curRegValue ||
+        currentRateHz == 0U ||
+        currentBufFrames == 0U) {
+        return false;
+    }
+    return outNewRecommended != currentBufFrames;
+}
+
+constexpr uint32_t NormalizeAsioBatchMultiplier(uint32_t batchMultiplier) noexcept
+{
+    if (batchMultiplier >= 8U) {
+        return 8U;
+    }
+    if (batchMultiplier >= 4U) {
+        return 4U;
+    }
+    if (batchMultiplier >= 2U) {
+        return 2U;
+    }
+    return 1U;
+}
+
+// Minimum USB in-flight safety floor (max(inFlightFrames, 2*urbFrames)) that
+// NotifyThreshold / lowWaterMark must NEVER drop below regardless of batch multiplier.
+inline uint32_t ComputeUsbSafetyFloorFrames(uint32_t activeUrbMs,
+                                            uint32_t sampleRateHz,
+                                            uint32_t activeQueueCount = 3U) noexcept
+{
+    const uint32_t effectiveQueue =
+        (activeQueueCount == 0U)
+            ? 3U
+            : (std::min)((std::max)(activeQueueCount, static_cast<uint32_t>(NUDDC_MIN_QUEUE_COUNT)),
+                         static_cast<uint32_t>(NUDDC_MAX_QUEUE_COUNT));
+    const uint64_t urbFrames64 =
+        (static_cast<uint64_t>(activeUrbMs) * static_cast<uint64_t>(sampleRateHz) + 999ULL) / 1000ULL + 8ULL;
+    const uint64_t inFlightFrames64 =
+        (static_cast<uint64_t>(activeUrbMs) *
+         static_cast<uint64_t>(effectiveQueue) *
+         static_cast<uint64_t>(sampleRateHz) + 999ULL) / 1000ULL + 16ULL;
+    return static_cast<uint32_t>((std::max)(inFlightFrames64, urbFrames64 * 2ULL));
+}
+
+// Returns the largest power-of-2 batch multiplier in {1, 2, 4, 8} <= requestedBatch
+// that fits cleanly within [baseLow, maxSafeFill] (i.e. baseLow + m * asioBufferFrames <= maxSafeFill).
+// Ensures clean power-of-2 refill spans (e.g. 176.4 kHz / 7056 with requested 4x/8x snaps
+// cleanly to 2x -> exact [5..5] zero-beat 80 ms refill instead of awkward odd 3x [7..8] beat).
+inline uint32_t ComputeEffectiveAsioBatchMultiplier(uint32_t asioBufferFrames,
+                                                    uint32_t activeUrbMs,
+                                                    uint32_t sampleRateHz,
+                                                    uint32_t ringCapacityFrames,
+                                                    uint32_t activeQueueCount = 3U,
+                                                    uint32_t requestedBatch   = 1U) noexcept
+{
+    const uint32_t reqBatch = NormalizeAsioBatchMultiplier(requestedBatch);
+    if (ringCapacityFrames == 0U || asioBufferFrames == 0U || reqBatch <= 1U) {
+        return 1U;
+    }
+    const uint64_t usbFloor64 = static_cast<uint64_t>(
+        ComputeUsbSafetyFloorFrames(activeUrbMs, sampleRateHz, activeQueueCount));
+
+    const uint32_t halfCap = (ringCapacityFrames / 2U) & ~7U;
+    const uint32_t capMinusBuf =
+        (ringCapacityFrames > asioBufferFrames)
+            ? ((ringCapacityFrames - asioBufferFrames) & ~7U)
+            : (ringCapacityFrames & ~7U);
+    const uint32_t maxSafeFill =
+        (halfCap > 0U) ? (std::min)(capMinusBuf, halfCap) : capMinusBuf;
+    if (maxSafeFill == 0U) {
+        return 1U;
+    }
+
+    const uint64_t buf64     = static_cast<uint64_t>(asioBufferFrames);
+    const uint64_t baseLow64 = (std::max)(buf64, usbFloor64);
+    for (uint32_t m = reqBatch; m > 1U; m >>= 1) {
+        if (baseLow64 + buf64 * static_cast<uint64_t>(m) <= static_cast<uint64_t>(maxSafeFill)) {
+            return m;
+        }
+    }
+    return 1U;
+}
+
+// Computes target ring fill level and low-watermark NotifyThreshold shared between
+// NuddcAsioDriver::start(), getLatencies(), and MmcssAudioThread::RunLoop().
+// Kernel DPC fires NotifyEvent only when ringFill <= lowWaterMark, eliminating
+// unnecessary per-URB wakeups on CPU #2 while keeping enough headroom for activeUrbMs,
+// activeQueueCount, and snapped power-of-2 effective batchMultiplier (1/2/4/8).
+inline uint32_t ComputeTargetRingFill(uint32_t asioBufferFrames,
+                                      uint32_t activeUrbMs,
+                                      uint32_t sampleRateHz,
+                                      uint32_t ringCapacityFrames,
+                                      uint32_t activeQueueCount = 3U,
+                                      uint32_t batchMultiplier  = 1U) noexcept
+{
+    if (ringCapacityFrames == 0U || asioBufferFrames == 0U) {
+        return 0U;
+    }
+    const uint32_t effBatch = ComputeEffectiveAsioBatchMultiplier(
+        asioBufferFrames, activeUrbMs, sampleRateHz,
+        ringCapacityFrames, activeQueueCount, batchMultiplier);
+    const uint64_t usbFloor64 = static_cast<uint64_t>(
+        ComputeUsbSafetyFloorFrames(activeUrbMs, sampleRateHz, activeQueueCount));
+
+    const uint32_t halfCap = (ringCapacityFrames / 2U) & ~7U;
+    const uint32_t capMinusBuf =
+        (ringCapacityFrames > asioBufferFrames)
+            ? ((ringCapacityFrames - asioBufferFrames) & ~7U)
+            : (ringCapacityFrames & ~7U);
+    const uint32_t maxSafeFill =
+        (halfCap > 0U) ? (std::min)(capMinusBuf, halfCap) : capMinusBuf;
+    if (maxSafeFill == 0U) {
+        return (std::min)(asioBufferFrames, ringCapacityFrames);
+    }
+
+    // Base low-water floor covers max(asioBufferFrames, inFlightFrames, 2*urbFrames);
+    // add snapped power-of-2 effBatch * asioBufferFrames of refill hysteresis, capped to ringCapacity / 2.
+    const uint64_t buf64         = static_cast<uint64_t>(asioBufferFrames);
+    const uint64_t baseLow64     = (std::max)(buf64, usbFloor64);
+    const uint64_t rawDesired64  = baseLow64 + buf64 * static_cast<uint64_t>(effBatch);
+    const uint64_t desiredFill64 = (rawDesired64 + 7ULL) & ~7ULL;
+    return static_cast<uint32_t>((std::min)(desiredFill64, static_cast<uint64_t>(maxSafeFill)));
+}
+
+inline uint32_t ComputeNotifyLowWaterMark(uint32_t targetRingFill,
+                                          uint32_t asioBufferFrames,
+                                          uint32_t batchMultiplier      = 1U,
+                                          uint32_t minSafetyFloorFrames = 0U) noexcept
+{
+    if (targetRingFill == 0U) {
+        return 0U;
+    }
+    if (asioBufferFrames == 0U) {
+        return targetRingFill - 1U;
+    }
+    uint32_t effBatch = NormalizeAsioBatchMultiplier(batchMultiplier);
+    const uint32_t maxLow = (targetRingFill > asioBufferFrames)
+        ? (targetRingFill - asioBufferFrames)
+        : (targetRingFill - 1U);
+    const uint32_t floorFrames = (std::max)(asioBufferFrames, minSafetyFloorFrames);
+    while (effBatch > 1U) {
+        const uint64_t span64 =
+            static_cast<uint64_t>(asioBufferFrames) * static_cast<uint64_t>(effBatch);
+        if (static_cast<uint64_t>(floorFrames) + span64 <= static_cast<uint64_t>(targetRingFill)) {
+            break;
+        }
+        effBatch >>= 1;
+    }
+    if (effBatch == 1U) {
+        return maxLow;
+    }
+
+    const uint64_t batchSpan64 =
+        static_cast<uint64_t>(asioBufferFrames) * static_cast<uint64_t>(effBatch);
+    uint32_t low = static_cast<uint32_t>(static_cast<uint64_t>(targetRingFill) - batchSpan64);
+    if (low < floorFrames) {
+        low = floorFrames;
+    }
+    if (low > maxLow) {
+        low = maxLow;
+    }
+    return low;
+}
+
+enum class CpuAffinityPlan : uint32_t {
+    UnpinRestoreProcessMask = 0,
+    HardPinAndCpuSet        = 1,
+    CpuSetOnly              = 2,
+    DisallowedByProcessMask = 3,
+    OutOfRange              = 4,
+};
+
+struct CpuAffinityDecision {
+    CpuAffinityPlan plan        = CpuAffinityPlan::OutOfRange;
+    uint32_t        fallbackCpu = 0U;
+};
+
+inline uint32_t LowestAllowedCpuInMask(uint64_t procMask) noexcept
+{
+    if (procMask == 0ULL) {
+        return 0U;
+    }
+#if defined(_M_X64)
+    unsigned long idx = 0;
+    if (_BitScanForward64(&idx, static_cast<unsigned __int64>(procMask)) != 0) {
+        return static_cast<uint32_t>(idx);
+    }
+    return 0U;
+#else
+    unsigned long idx = 0;
+    const unsigned long lo = static_cast<unsigned long>(procMask & 0xFFFFFFFFULL);
+    if (lo != 0UL && _BitScanForward(&idx, lo) != 0) {
+        return static_cast<uint32_t>(idx);
+    }
+    const unsigned long hi = static_cast<unsigned long>(procMask >> 32);
+    if (hi != 0UL && _BitScanForward(&idx, hi) != 0) {
+        return static_cast<uint32_t>(idx) + 32U;
+    }
+    return 0U;
+#endif
+}
+
+// Pure decision helper for ApplyThreadCpuAffinity (testable without mutating real process
+// affinity). Enforces honest reporting: when procMask is known and targetLogicalCpu < maskBits
+// has (targetMask & procMask) == 0, NEVER fall through to SetThreadSelectedCpuSets (Windows 10
+// intersects {target} with hard ProcessAffinityMask = empty and silently stays on procMask).
+// Instead returns DisallowedByProcessMask with fallbackCpu set to currentCpu (if allowed in
+// procMask on current thread) or the lowest set CPU bit in procMask.
+inline CpuAffinityDecision ResolveThreadCpuAffinityDecision(
+    uint32_t targetLogicalCpu,
+    uint32_t cpuCount,
+    bool hasProcMask,
+    uint64_t procMask,
+    uint32_t maskBits,
+    bool isCurrentThread,
+    uint32_t currentCpu) noexcept
+{
+    CpuAffinityDecision d{};
+    const uint32_t cappedMaskBits = (maskBits > 64U) ? 64U : maskBits;
+
+    if (targetLogicalCpu == NUDDC_CPU_UNCHANGED) {
+        d.plan        = CpuAffinityPlan::UnpinRestoreProcessMask;
+        d.fallbackCpu = currentCpu;
+        return d;
+    }
+
+    if (targetLogicalCpu >= cpuCount) {
+        d.plan        = CpuAffinityPlan::OutOfRange;
+        d.fallbackCpu = currentCpu;
+        return d;
+    }
+
+    if (hasProcMask && procMask != 0ULL && targetLogicalCpu < cappedMaskBits) {
+        const uint64_t targetBit = (1ULL << targetLogicalCpu);
+        if ((targetBit & procMask) == 0ULL) {
+            d.plan = CpuAffinityPlan::DisallowedByProcessMask;
+            if (isCurrentThread &&
+                currentCpu < cappedMaskBits &&
+                ((procMask & (1ULL << currentCpu)) != 0ULL)) {
+                d.fallbackCpu = currentCpu;
+            } else {
+                d.fallbackCpu = LowestAllowedCpuInMask(procMask);
+            }
+            return d;
+        }
+        d.plan        = CpuAffinityPlan::HardPinAndCpuSet;
+        d.fallbackCpu = targetLogicalCpu;
+        return d;
+    }
+
+    // Use CPU Sets alone ONLY when targetLogicalCpu >= maskBits (e.g. >= 64 on x64)
+    // or when GetProcessAffinityMask failed / returned 0 (e.g. multi-group process).
+    d.plan        = CpuAffinityPlan::CpuSetOnly;
+    d.fallbackCpu = targetLogicalCpu;
+    return d;
+}
+
+// Applies hard SetThreadAffinityMask (process-mask-checked) paired with
+// SetThreadSelectedCpuSets + SetThreadIdealProcessor. If procMask is known and
+// targetLogicalCpu is explicitly excluded by procMask, refuses the silent-lie CPU Sets
+// fallback, leaves thread affinity inside procMask, reports the actual allowed/current CPU
+// in outAppliedCpu, and returns false. Falls back to CPU Sets alone only when
+// targetLogicalCpu >= pointer-bit width (e.g. >= 64) or procMask is unavailable.
+// Pass NUDDC_CPU_UNCHANGED to clear CPU Sets and restore the full process affinity mask.
+bool ApplyThreadCpuAffinity(HANDLE thread,
+                            uint32_t targetLogicalCpu,
+                            uint32_t& outAppliedCpu) noexcept;
+
+// =========================================================================
+// User-Space Page Pinning & Playback-Scoped Process QoS Helpers (v1.1.0.15-16)
+// =========================================================================
+
+// Best-effort kernel32!PrefetchVirtualMemory wrapper (dynamic lookup, never fatal).
+bool TryPrefetchVirtualRange(const void* addr, SIZE_T bytes) noexcept;
+
+// Expands the current process working-set quota by addBytes and enables
+// QUOTA_LIMITS_HARDWS_MIN_ENABLE via SetProcessWorkingSetSizeEx (soft max preserved,
+// safe fallback to legacy SetProcessWorkingSetSize if Ex is unsupported/denied).
+// Pass addBytes == 0 to enforce HARDWS_MIN on the current working-set floor without growing.
+bool TryExpandProcessWorkingSet(SIZE_T addBytes) noexcept;
+
+// Best-effort PrefetchVirtualMemory + VirtualLock with one automatic working-set expansion
+// retry ONLY if VirtualLock fails with ERROR_WORKING_SET_QUOTA (never mutates host working-set
+// policy or sets HARDWS_MIN_ENABLE when VirtualLock already succeeds within existing quota).
+bool TryVirtualLockRangeWithQuotaFallback(void* addr,
+                                          SIZE_T bytes,
+                                          SIZE_T expandStepBytes) noexcept;
+
+// Best-effort PrefetchVirtualMemory + VirtualLock with one automatic working-set expansion
+// retry on ERROR_WORKING_SET_QUOTA. Never fails playback or modifies OS pagefile settings.
+bool TryVirtualLockWithWsExpand(void* addr, SIZE_T bytes) noexcept;
+
+// Persistent OS-page VirtualAlloc buffer that retains its committed virtual address across
+// disposeBuffers() -> createBuffers() rate switches (eliminating cross-core VirtualFree TLB
+// Shootdown IPIs) while releasing VirtualLock on dispose and VirtualFree'ing on Shutdown().
+class PersistentVaBuffer final {
+public:
+    constexpr PersistentVaBuffer() noexcept = default;
+    ~PersistentVaBuffer() noexcept;
+
+    PersistentVaBuffer(const PersistentVaBuffer&) = delete;
+    PersistentVaBuffer& operator=(const PersistentVaBuffer&) = delete;
+
+    // Ensures at least activeBytes of committed, zeroed, best-effort VirtualLock'd memory.
+    // Reuses the existing committed VA without VirtualFree/VirtualAlloc whenever
+    // activeBytes <= m_reservedBytes.
+    bool Acquire(size_t activeBytes) noexcept;
+
+    // Zeroes the active slice [0..m_activeBytes) using pure-integer stores (0-SIMD safe).
+    void ZeroActive() noexcept;
+
+    // Releases VirtualLock on the active slice and clears activeBytes while retaining
+    // the committed backing VA (m_base, m_reservedBytes) for zero-TLB-shootdown reuse.
+    void ReleaseActiveKeepVa() noexcept;
+
+    // Releases VirtualLock and calls VirtualFree(MEM_RELEASE) on the backing VA.
+    void ReleaseAndFree() noexcept;
+
+    void*  Data() const noexcept          { return m_base; }
+    size_t ActiveBytes() const noexcept   { return m_activeBytes; }
+    size_t ReservedBytes() const noexcept { return m_reservedBytes; }
+    bool   IsLocked() const noexcept      { return m_locked; }
+
+private:
+    void*  m_base          = nullptr;
+    size_t m_reservedBytes = 0U;
+    size_t m_activeBytes   = 0U;
+    bool   m_locked        = false;
+};
+
+struct ModuleCodeSpan {
+    const void* base  = nullptr;
+    size_t      bytes = 0U;
+};
+
+// Pure PE32/PE32+ image parser: locates the executable .text section of an in-memory image.
+// Pass maxProbeBytes == 0 for a live Windows-mapped HMODULE, or the buffer size for bounded tests.
+bool FindPeTextSectionFromImage(const void* imageBase,
+                                size_t maxProbeBytes,
+                                ModuleCodeSpan& outSpan) noexcept;
+
+// Refcounted page-pin manager for a shared read-only module .text span.
+// Windows VirtualLock/VirtualUnlock is NOT reference-counted per page; this guard serializes
+// 0->1 read-only pre-touch + VirtualLock and 1->0 VirtualUnlock under an SRWLOCK.
+class RefcountedCodePin final {
+public:
+    constexpr RefcountedCodePin() noexcept = default;
+    RefcountedCodePin(const RefcountedCodePin&) = delete;
+    RefcountedCodePin& operator=(const RefcountedCodePin&) = delete;
+
+    // Acquires a pin reference for moduleBase's PE .text section.
+    // Returns true iff a pin reference was acquired (caller must pair with Release()).
+    bool AcquireForModule(HMODULE moduleBase) noexcept;
+
+    // Releases one pin reference previously acquired via AcquireForModule().
+    void Release() noexcept;
+
+    uint32_t GetRefCount() const noexcept;
+    bool     IsPinned() const noexcept;
+    size_t   GetPinnedBytes() const noexcept;
+
+private:
+    mutable SRWLOCK m_lock       = SRWLOCK_INIT;
+    const void*     m_pinnedBase = nullptr;
+    size_t          m_pinnedSize = 0U;
+    uint32_t        m_refCount   = 0U;
+};
+
+// Process-global refcounted .text pin shared by all NuddcAsioDriver instances in this DLL.
+RefcountedCodePin& GetGlobalDllCodePin() noexcept;
+
+// Queries current process ProcessMemoryPriority (MEMORY_PRIORITY_*) via kernel32 dynamic lookup.
+bool QueryCurrentProcessMemoryPriority(ULONG& outPriority) noexcept;
+
+// Refcounted playback-scoped Process Power Throttling (HighQoS) & Memory Priority (NORMAL)
+// manager with exact save-and-restore on stop (refCount 1 -> 0).
+class PlaybackProcessQosManager final {
+public:
+    constexpr PlaybackProcessQosManager() noexcept = default;
+    PlaybackProcessQosManager(const PlaybackProcessQosManager&) = delete;
+    PlaybackProcessQosManager& operator=(const PlaybackProcessQosManager&) = delete;
+
+    void     Acquire() noexcept;
+    void     Release() noexcept;
+    uint32_t GetRefCount() const noexcept;
+
+private:
+    mutable SRWLOCK m_lock                = SRWLOCK_INIT;
+    uint32_t        m_refCount            = 0U;
+    bool            m_powerThrottlingSet  = false;
+    bool            m_memPrioritySaved    = false;
+    bool            m_memPriorityModified = false;
+    ULONG           m_savedMemPriority    = 5U; // MEMORY_PRIORITY_NORMAL
+};
+
+// Process-global playback-scoped QoS manager used by MmcssAudioThread::RunLoop().
+PlaybackProcessQosManager& GetGlobalPlaybackProcessQos() noexcept;
+
+// =========================================================================
+// MMCSS Real-Time Audio Worker Thread
+// =========================================================================
+
+struct MmcssThreadConfig {
+    using AsioMessageFn      = decltype(ASIOCallbacks::asioMessage);
+    using UnexpectedStopFn   = void(*)(void* ctx, AsioMessageFn asioMessage) noexcept;
+    using LatenciesChangedFn = void(*)(void* ctx, AsioMessageFn asioMessage) noexcept;
+    using PrefBufCheckFn     = bool(*)(void* ctx) noexcept;
+    using WorkerExitFinalFn  = void(*)(void* ctx) noexcept;
+
+    NUDDC_SHM_HEADER*  shmHeader              = nullptr;
+    int32_t*           ringBase               = nullptr;
+    uint32_t           ringCapacityFrames     = 0;
+    uint32_t           asioBufferFrames       = 0;
+    uint32_t           sampleRateHz           = 44100;
+    uint32_t           initialUrbMs           = 8;
+    uint32_t           initialQueueCount      = 3;
+    HANDLE             hNotifyEvent           = nullptr;
+    const int32_t*     channelBuffers[2][2]   = { {nullptr, nullptr}, {nullptr, nullptr} };
+    ASIOCallbacks      callbacks              = {};
+    bool               useTimeInfo            = false;
+    bool               notifyLatenciesChanged = false;
+    StereoInterleaveFn interleaveFn           = nullptr;
+    uint64_t           initialWriteFrameIndex = 0;
+
+    // Optional owner-provided hooks:
+    // - onUnexpectedKernelStop: invoked when kernel leaves RUNNING unexpectedly while
+    //   m_running was true; MUST dispatch kAsioResetRequest asynchronously and return immediately.
+    // - onLatenciesChanged: invoked after live tuning alters effective URB/Queue/Batch latency
+    //   when notifyLatenciesChanged is true; MUST dispatch kAsioLatenciesChanged asynchronously.
+    // - onCheckPrefBufChange: invoked when ActiveTuningGen bumps or periodically (1 Hz) after
+    //   refill completes so HKCU PreferredBufferFrames updates can trigger async kAsioResetRequest.
+    // - onWorkerExitFinal: invoked at the very end of ThreadEntryProc AFTER m_workerThreadId
+    //   is cleared to 0 and AFTER every member access (safe point for deferred owner destroy).
+    UnexpectedStopFn   onUnexpectedKernelStop = nullptr;
+    void*              unexpectedStopCtx      = nullptr;
+    LatenciesChangedFn onLatenciesChanged     = nullptr;
+    void*              latenciesChangedCtx    = nullptr;
+    PrefBufCheckFn     onCheckPrefBufChange   = nullptr;
+    void*              prefBufCheckCtx        = nullptr;
+    WorkerExitFinalFn  onWorkerExitFinal      = nullptr;
+    void*              workerExitCtx          = nullptr;
+};
+
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(64) cache-line isolation
+class MmcssAudioThread final {
+public:
+    MmcssAudioThread() noexcept = default;
+    ~MmcssAudioThread() noexcept;
+
+    MmcssAudioThread(const MmcssAudioThread&) = delete;
+    MmcssAudioThread& operator=(const MmcssAudioThread&) = delete;
+
+    bool Start(const MmcssThreadConfig& config) noexcept;
+    void Stop() noexcept;
+    void RequestAsyncStop() noexcept;
+    void DetachCurrentThreadHandle() noexcept;
+    bool IsRunning() const noexcept;
+    bool IsOnWorkerThread() const noexcept;
+    bool HasThreadHandle() const noexcept;
+    bool HasActiveWorkerId() const noexcept;
+
+    // Called from IASIO::outputReady(). When invoked on the audio callback thread during
+    // bufferSwitch/bufferSwitchTimeInfo, immediately commits the active output block via
+    // SIMD direct write + Release WriteFrameIndex store.
+    void OnHostOutputReady() noexcept;
+
+    // Reads Consumer.PresentedFrames + Consumer.LastDpcQpcTicks with QPC interpolation.
+    // Thread-safe and monotonic (never jumps backward). Caller ensures shmHeader stays mapped.
+    TimingSnapshot ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmHeader,
+                                            uint32_t sampleRateHz) const noexcept;
+
+    void ResetPositionTracking() noexcept;
+
+    struct CacheLineOffsets {
+        size_t running;
+        size_t workerThreadId;
+        size_t inBufferSwitch;
+        size_t blocksDone;
+        size_t lastReportedSamplePos;
+    };
+    static constexpr CacheLineOffsets GetCacheLineOffsets() noexcept;
+
+private:
+    static DWORD WINAPI ThreadEntryProc(LPVOID param) noexcept;
+    void RunLoop() noexcept;
+    void CommitBufferBlock(int32_t doubleBufferIndex) noexcept;
+    void ApplyRequestedAffinity(uint32_t requestedCpu,
+                                uint32_t& lastRequestedCpu,
+                                uint32_t& currentAppliedCpu) noexcept;
+
+    MmcssThreadConfig           m_cfg{};
+    HANDLE                      m_hThread = nullptr;
+    std::atomic<bool>           m_running{false};
+    std::atomic<DWORD>          m_workerThreadId{0};
+
+    // Active bufferSwitch commit coordination (accessed exclusively on worker thread
+    // after GetCurrentThreadId() == m_workerThreadId guard; plain bool avoids LOCK XCHG).
+    // Isolated on its own 64B cache line so UI-polled m_running/m_workerThreadId never
+    // false-share with CPU #2 worker writes on either x86 or x64.
+    alignas(64) bool            m_inBufferSwitch     = false;
+    bool                        m_blockCommitted     = true;
+    int32_t                     m_pendingBufferIndex = 0;
+
+    // Producer-side state owned exclusively by the worker thread while running
+    StereoInterleaveFn          m_activeInterleaveFn  = nullptr;
+    uint64_t                    m_writeFrameIndex     = 0;
+    uint64_t                    m_blocksDone          = 0;
+    uint32_t                    m_activeSimdMode      = NUDDC_SIMD_SSE2;
+
+    // Monotonic sample position tracking (shared with getSamplePosition; isolated on its
+    // own 64B cache line so host UI queries never false-share with CPU #2 worker state).
+    alignas(64) mutable std::atomic<uint64_t> m_lastReportedSamplePos{0};
+    std::atomic<uint64_t>                     m_cachedQpcFreqHz{0};
+};
+#pragma warning(pop)
+
+inline constexpr MmcssAudioThread::CacheLineOffsets
+MmcssAudioThread::GetCacheLineOffsets() noexcept
+{
+    return CacheLineOffsets{
+        offsetof(MmcssAudioThread, m_running),
+        offsetof(MmcssAudioThread, m_workerThreadId),
+        offsetof(MmcssAudioThread, m_inBufferSwitch),
+        offsetof(MmcssAudioThread, m_blocksDone),
+        offsetof(MmcssAudioThread, m_lastReportedSamplePos),
+    };
+}
+
+static_assert(alignof(MmcssAudioThread) == 64U,
+              "MmcssAudioThread must be 64B-aligned");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch % 64U) == 0U,
+              "MmcssAudioThread::m_inBufferSwitch must be 64B cache-line aligned");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().running / 64U) !=
+              (MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch / 64U),
+              "MmcssAudioThread::m_running and m_inBufferSwitch must be on distinct 64B cache lines");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().workerThreadId / 64U) !=
+              (MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch / 64U),
+              "MmcssAudioThread::m_workerThreadId and m_inBufferSwitch must be on distinct 64B cache lines");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch / 64U) ==
+              (MmcssAudioThread::GetCacheLineOffsets().blocksDone / 64U),
+              "MmcssAudioThread worker-owned state must share one 64B cache line");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().blocksDone / 64U) !=
+              (MmcssAudioThread::GetCacheLineOffsets().lastReportedSamplePos / 64U),
+              "MmcssAudioThread worker state and m_lastReportedSamplePos must be on distinct 64B cache lines");
+
+} // namespace nuddc::asio

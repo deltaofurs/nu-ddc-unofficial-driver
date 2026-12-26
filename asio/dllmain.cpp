@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// WATERFALL NU-DDC Minimal ASIO 2.2 Driver
+// COM DLL entry point and self-registration (64-bit native & 32-bit WoW64).
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <olectl.h>
+
+#include "class_factory.h"
+#include "nuddc_abi.h"
+
+#include <atomic>
+#include <cstdlib>
+#include <cwchar>
+#include <new>
+
+namespace nuddc::asio {
+
+namespace {
+
+std::atomic<LONG> g_dllRefCount{0};
+HMODULE           g_hModule = nullptr;
+
+// Compile-time constant registry paths (zero heap allocations, zero std::wstring / MSVCP140).
+constexpr wchar_t kClsidRegSubKey[]       = L"SOFTWARE\\Classes\\CLSID\\" NUDDC_ASIO_CLSID_STR;
+constexpr wchar_t kInprocServer32SubKey[] = L"SOFTWARE\\Classes\\CLSID\\" NUDDC_ASIO_CLSID_STR L"\\InprocServer32";
+constexpr wchar_t kAsioRegSubKey[]        = L"SOFTWARE\\ASIO\\NU-DDC Unofficial Minimal";
+
+constexpr bool WideStrEqual(const wchar_t* a, const wchar_t* b) noexcept
+{
+    while (*a != L'\0' && *b != L'\0') {
+        if (*a != *b) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+static_assert(WideStrEqual(kAsioClsidString, NUDDC_ASIO_CLSID_STR),
+              "ASIO CLSID string mismatch with nuddc_abi.h");
+static_assert(WideStrEqual(kAsioRegSubKey + 14, kAsioRegDriverNameW),
+              "kAsioRegSubKey must match kAsioRegDriverNameW");
+
+LONG SetRegStringValue(HKEY hKey, const wchar_t* valueName, const wchar_t* data) noexcept
+{
+    const DWORD byteSize = static_cast<DWORD>((std::wcslen(data) + 1U) * sizeof(wchar_t));
+    return RegSetValueExW(hKey,
+                          valueName,
+                          0,
+                          REG_SZ,
+                          reinterpret_cast<const BYTE*>(data),
+                          byteSize);
+}
+
+LONG DeleteRegTreeIfPresent(HKEY hRoot, const wchar_t* subKey) noexcept
+{
+    const LONG status = RegDeleteTreeW(hRoot, subKey);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
+        return ERROR_SUCCESS;
+    }
+    return status;
+}
+
+HRESULT UnregisterComAndAsioKeys() noexcept
+{
+    const LONG errAsio  = DeleteRegTreeIfPresent(HKEY_LOCAL_MACHINE, kAsioRegSubKey);
+    const LONG errClsid = DeleteRegTreeIfPresent(HKEY_LOCAL_MACHINE, kClsidRegSubKey);
+
+    if (errAsio != ERROR_SUCCESS) {
+        return HRESULT_FROM_WIN32(errAsio);
+    }
+    if (errClsid != ERROR_SUCCESS) {
+        return HRESULT_FROM_WIN32(errClsid);
+    }
+    return S_OK;
+}
+
+} // namespace
+
+void DllAddRef() noexcept
+{
+    g_dllRefCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void DllRelease() noexcept
+{
+    g_dllRefCount.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+LONG DllGetRefCount() noexcept
+{
+    return g_dllRefCount.load(std::memory_order_acquire);
+}
+
+HMODULE DllGetModuleHandle() noexcept
+{
+    return g_hModule;
+}
+
+} // namespace nuddc::asio
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
+{
+    (void)lpReserved;
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        nuddc::asio::g_hModule = hinstDLL;
+        // Eliminate loader-lock DllMain notifications on every host UI/decoder thread create/exit.
+        DisableThreadLibraryCalls(hinstDLL);
+    }
+    return TRUE;
+}
+
+STDAPI DllCanUnloadNow(void)
+{
+    return (nuddc::asio::DllGetRefCount() <= 0) ? S_OK : S_FALSE;
+}
+
+STDAPI DllGetClassObject(_In_ REFCLSID rclsid, _In_ REFIID riid, _Outptr_ LPVOID* ppv)
+{
+    if (ppv == nullptr) {
+        return E_POINTER;
+    }
+    *ppv = nullptr;
+
+    if (!IsEqualCLSID(rclsid, nuddc::asio::CLSID_NuddcAsio)) {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+
+    void* mem = HeapAlloc(GetProcessHeap(), 0, sizeof(nuddc::asio::NuddcClassFactory));
+    if (mem == nullptr) {
+        return E_OUTOFMEMORY;
+    }
+    nuddc::asio::NuddcClassFactory* factory = new (mem) nuddc::asio::NuddcClassFactory();
+
+    const HRESULT hr = factory->QueryInterface(riid, ppv);
+    factory->Release();
+    return hr;
+}
+
+STDAPI DllRegisterServer(void)
+{
+    using namespace nuddc::asio;
+
+    wchar_t modulePath[MAX_PATH * 4] = {};
+    const DWORD pathLen = GetModuleFileNameW(DllGetModuleHandle(),
+                                             modulePath,
+                                             static_cast<DWORD>(_countof(modulePath)));
+    if (pathLen == 0U || pathLen >= _countof(modulePath)) {
+        const DWORD lastErr = GetLastError();
+        return HRESULT_FROM_WIN32((lastErr != ERROR_SUCCESS) ? lastErr : ERROR_INSUFFICIENT_BUFFER);
+    }
+
+    // Note on WoW64:
+    // - 64-bit nuddc_asio64.dll registered via System32\regsvr32 writes to native 64-bit
+    //   HKLM\SOFTWARE\Classes\CLSID\... and HKLM\SOFTWARE\ASIO\...
+    // - 32-bit nuddc_asio32.dll registered via SysWOW64\regsvr32 is automatically redirected
+    //   by Windows WoW64 to HKLM\SOFTWARE\Classes\WOW6432Node\CLSID\... and
+    //   HKLM\SOFTWARE\WOW6432Node\ASIO\...
+    HKEY hKey = nullptr;
+    LONG err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                               kClsidRegSubKey,
+                               0,
+                               nullptr,
+                               REG_OPTION_NON_VOLATILE,
+                               KEY_WRITE,
+                               nullptr,
+                               &hKey,
+                               nullptr);
+    if (err != ERROR_SUCCESS) {
+        return HRESULT_FROM_WIN32(err);
+    }
+    err = SetRegStringValue(hKey, nullptr, kAsioRegDriverNameW);
+    RegCloseKey(hKey);
+    if (err != ERROR_SUCCESS) {
+        (void)UnregisterComAndAsioKeys();
+        return HRESULT_FROM_WIN32(err);
+    }
+
+    hKey = nullptr;
+    err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                          kInprocServer32SubKey,
+                          0,
+                          nullptr,
+                          REG_OPTION_NON_VOLATILE,
+                          KEY_WRITE,
+                          nullptr,
+                          &hKey,
+                          nullptr);
+    if (err != ERROR_SUCCESS) {
+        (void)UnregisterComAndAsioKeys();
+        return HRESULT_FROM_WIN32(err);
+    }
+    err = SetRegStringValue(hKey, nullptr, modulePath);
+    if (err == ERROR_SUCCESS) {
+        err = SetRegStringValue(hKey, L"ThreadingModel", L"Both");
+    }
+    RegCloseKey(hKey);
+    if (err != ERROR_SUCCESS) {
+        (void)UnregisterComAndAsioKeys();
+        return HRESULT_FROM_WIN32(err);
+    }
+
+    hKey = nullptr;
+    err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                          kAsioRegSubKey,
+                          0,
+                          nullptr,
+                          REG_OPTION_NON_VOLATILE,
+                          KEY_WRITE,
+                          nullptr,
+                          &hKey,
+                          nullptr);
+    if (err != ERROR_SUCCESS) {
+        (void)UnregisterComAndAsioKeys();
+        return HRESULT_FROM_WIN32(err);
+    }
+    err = SetRegStringValue(hKey, L"CLSID", kAsioClsidString);
+    if (err == ERROR_SUCCESS) {
+        err = SetRegStringValue(hKey, L"Description", kAsioRegDriverNameW);
+    }
+    RegCloseKey(hKey);
+    if (err != ERROR_SUCCESS) {
+        (void)UnregisterComAndAsioKeys();
+        return HRESULT_FROM_WIN32(err);
+    }
+
+    return S_OK;
+}
+
+STDAPI DllUnregisterServer(void)
+{
+    return nuddc::asio::UnregisterComAndAsioKeys();
+}

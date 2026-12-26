@@ -1,0 +1,86 @@
+;=============================================================================
+; nuddc_hybrid.inf - Edition B: Hybrid (Direct + WASAPI) Parent KMDF 1.31 Driver
+; Target Hardware: WATERFALL NU-DDC (XMOS XU208, USB\VID_20B1&PID_3066)
+; Target OS:       Windows 10 2004+ / Windows 11 x64 (Build 19041+), KMDF 1.31
+; Architecture:    EnableWasapiChild = 1 (Enumerates NUDDC_ENUM\VID_20B1&PID_3066&KS)
+; License:         GNU General Public License v3.0 (GPL-3.0-only)
+;=============================================================================
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = NuddcMinimalUsb
+ClassGuid   = {6E3D7A41-9B12-4F8C-A310-20B130660010}
+Provider    = %ManufacturerName%
+CatalogFile = nuddc_hybrid.cat
+DriverVer   = 12/26/2026,1.2.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+; Custom non-MEDIA parent setup class (child PDO binds nuddc_ks.inf under MEDIA)
+[ClassInstall32]
+AddReg = NuddcClass_AddReg
+
+[NuddcClass_AddReg]
+HKR,,,,%ClassName%
+HKR,,IconPath,%REG_MULTI_SZ%,"%%SystemRoot%%\System32\setupapi.dll,-20"
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+nuddc_drv.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64.10.0...19041
+
+; Match VID_20B1 & PID_3066 (whole composite device; resilient to REV_ updates)
+[Standard.NTamd64.10.0...19041]
+%Nuddc.DeviceDesc% = Nuddc_Device, USB\VID_20B1&PID_3066
+
+[Nuddc_Device.NT]
+CopyFiles = File_Copy
+
+[File_Copy]
+nuddc_drv.sys
+
+; Disable USB Selective Suspend / D3 Idle AND explicitly enable static WASAPI child PDO
+[Nuddc_Device.NT.HW]
+AddReg = Nuddc_Device_HW_AddReg
+
+[Nuddc_Device_HW_AddReg]
+HKR,,EnhancedPowerManagementEnabled,%REG_DWORD%,0
+HKR,,DeviceSelectiveSuspended,%REG_DWORD%,0
+HKR,,AllowIdleIrpInD3,%REG_DWORD%,0
+HKR,,"SelectiveSuspendEnabled",%REG_DWORD%,0
+HKR,"WDF","WdfDirectedPowerTransitionEnable",%REG_DWORD%,0
+HKR,,EnableWasapiChild,%REG_DWORD%,1
+
+;-------------- Service installation (StartType = 3 Demand Start for safe recovery)
+[Nuddc_Device.NT.Services]
+AddService = nuddc_drv,%SPSVCINST_ASSOCSERVICE%,nuddc_drv_Service_Inst
+
+[nuddc_drv_Service_Inst]
+DisplayName    = %Nuddc.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START (unplug USB recovers any boot issue)
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\nuddc_drv.sys
+
+;-------------- KMDF 1.31 Inbox Binding (no co-installer required on Win10 2004+ / Win11)
+[Nuddc_Device.NT.Wdf]
+KmdfService = nuddc_drv, nuddc_drv_wdfsect
+
+[nuddc_drv_wdfsect]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+REG_DWORD              = 0x00010001
+REG_MULTI_SZ           = 0x00010000
+ManufacturerName       = "NU-DDC Unofficial Driver Project"
+ClassName              = "NU-DDC Unofficial USB Audio"
+DiskName               = "NU-DDC Unofficial Minimal Driver (Hybrid Mode) Installation Disk"
+Nuddc.DeviceDesc       = "NU-DDC Unofficial Minimal Driver (Hybrid Mode)"
+Nuddc.SVCDESC          = "NU-DDC Unofficial Minimal KMDF Driver"

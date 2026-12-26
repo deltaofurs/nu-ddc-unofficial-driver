@@ -1,0 +1,647 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * test_ctl_core.cpp - Directly exercises production ctl/ctl_core.cpp:
+ *   1. Tuning preset parsing & rate-adaptive BuildPresetTuning bounds
+ *   2. Production ParseTuneArgs option coverage & validation
+ *   3. Formatting helpers (clamps, contiguous DMA, ExtFlags, supported rates, fixed-point, PPM)
+ *   4. Win32 device disconnect error classification
+ *   5. Cooperative console-close cleanup guard
+ */
+
+#include "ctl_core.h"
+#include "test_framework.h"
+
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <thread>
+
+using namespace nuddc;
+
+NUDDC_TEST(PresetParsingAndBuildBounds) {
+    TuningPreset preset = TuningPreset::UltraQuiet;
+
+    NUDDC_EXPECT_TRUE(ParseTuningPreset("ultra-quiet", preset));
+    NUDDC_EXPECT_EQ(preset, TuningPreset::UltraQuiet);
+    NUDDC_EXPECT_EQ(std::string(TuningPresetToString(preset)), std::string("ultra-quiet"));
+
+    NUDDC_EXPECT_TRUE(ParseTuningPreset("balanced", preset));
+    NUDDC_EXPECT_EQ(preset, TuningPreset::Balanced);
+    NUDDC_EXPECT_EQ(std::string(TuningPresetToString(preset)), std::string("balanced"));
+
+    NUDDC_EXPECT_TRUE(ParseTuningPreset("low-latency", preset));
+    NUDDC_EXPECT_EQ(preset, TuningPreset::LowLatency);
+    NUDDC_EXPECT_EQ(std::string(TuningPresetToString(preset)), std::string("low-latency"));
+
+    NUDDC_EXPECT_TRUE(ParseTuningPreset("v334-like", preset));
+    NUDDC_EXPECT_EQ(preset, TuningPreset::V334Like);
+    NUDDC_EXPECT_EQ(std::string(TuningPresetToString(preset)), std::string("v334-like"));
+
+    NUDDC_EXPECT_TRUE(ParseTuningPreset("compat", preset));
+    NUDDC_EXPECT_EQ(preset, TuningPreset::V334Like);
+    NUDDC_EXPECT_TRUE(ParseTuningPreset("reference", preset));
+    NUDDC_EXPECT_EQ(preset, TuningPreset::V334Like);
+
+    NUDDC_EXPECT_FALSE(ParseTuningPreset("unknown-preset", preset));
+
+    NUDDC_TUNING_PARAMS uq48{};
+    BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, uq48);
+    NUDDC_EXPECT_EQ(uq48.UrbMs, 16U);
+    NUDDC_EXPECT_EQ(uq48.UrbQueueCount, 3U);
+    NUDDC_EXPECT_EQ(uq48.FeedbackIirShiftK, 6U);
+    NUDDC_EXPECT_EQ(uq48.DebugEp0PollMs, 0U);
+    NUDDC_EXPECT_EQ(uq48.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+    NUDDC_EXPECT_EQ(uq48.ZeroCopyMode, 1U);
+    NUDDC_EXPECT_EQ(uq48.FbPhaseAlign, 1U);
+    NUDDC_EXPECT_EQ(uq48.FeedbackFilterMode, static_cast<uint32_t>(NUDDC_FB_FILTER_ULTRAPURE_2));
+    NUDDC_EXPECT_EQ(uq48.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2));
+    NUDDC_EXPECT_EQ(uq48.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
+    NUDDC_EXPECT_EQ(uq48.RateChangePrerollMs, static_cast<uint16_t>(NUDDC_DEFAULT_PREROLL_MS));
+    NUDDC_EXPECT_EQ(uq48.ExtFlags, static_cast<uint16_t>(NUDDC_EXT_REQ_DEFAULT_MASK));
+
+    /* H7: UltraQuiet keeps requested 16ms / k=6 even when invoked at 384 kHz (kernel clamps Effective*) */
+    NUDDC_TUNING_PARAMS uq384{};
+    BuildPresetTuning(TuningPreset::UltraQuiet, 384000U, uq384);
+    NUDDC_EXPECT_EQ(uq384.UrbMs, 16U);
+    NUDDC_EXPECT_EQ(uq384.FeedbackIirShiftK, 6U);
+    NUDDC_EXPECT_EQ(uq384.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+
+    NUDDC_TUNING_PARAMS bal{}, ll{}, v334{};
+    BuildPresetTuning(TuningPreset::Balanced, 48000U, bal);
+    BuildPresetTuning(TuningPreset::LowLatency, 48000U, ll);
+    BuildPresetTuning(TuningPreset::V334Like, 48000U, v334);
+    NUDDC_EXPECT_EQ(bal.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+    NUDDC_EXPECT_EQ(ll.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+    NUDDC_EXPECT_EQ(v334.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+    NUDDC_EXPECT_EQ(v334.StartMode, static_cast<uint32_t>(NUDDC_START_ASAP));
+    NUDDC_EXPECT_EQ(v334.ZeroCopyMode, 0U);
+    NUDDC_EXPECT_EQ(v334.ExtFlags, 0U);
+    NUDDC_EXPECT_EQ(v334.RateChangePrerollMs, 0U);
+
+    NUDDC_EXPECT_EQ(PresetRecommendedBufferFrames(TuningPreset::UltraQuiet), 0U);
+    NUDDC_EXPECT_EQ(PresetRecommendedBufferFrames(TuningPreset::LowLatency), 256U);
+    NUDDC_EXPECT_EQ(PresetRecommendedBufferFrames(TuningPreset::V334Like), 1024U);
+}
+
+NUDDC_TEST(ParseTuneArgsFullCoverageAndGuards) {
+    NUDDC_TUNING_PARAMS p{};
+    BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, p);
+    bool modified = false;
+    bool asioOnly = false;
+    std::string err;
+
+    const char* validArgs[] = {
+        "--urb", "16",
+        "--queue", "4",
+        "--zerocopy", "1",
+        "--fb-urb", "auto",
+        "--fb-align", "1",
+        "--fb-filter", "ultra-pure",
+        "--fb-sparse", "1",
+        "--chained-mdl", "1",
+        "--ppm-cache", "0",
+        "--preroll", "80",
+        "--pacing", "ds",
+        "--capture", "6",
+        "--k", "7",
+        "--start", "explicit",
+        "--margin", "8",
+        "--asio-cpu", "default",
+        "--simd", "sse2-nt",
+        "--telem", "0"
+    };
+    NUDDC_EXPECT_TRUE(ParseTuneArgs(
+        static_cast<int>(sizeof(validArgs) / sizeof(validArgs[0])),
+        validArgs, p, modified, asioOnly, err));
+    NUDDC_EXPECT_TRUE(modified);
+    NUDDC_EXPECT_TRUE(asioOnly);
+    NUDDC_EXPECT_EQ(p.UrbMs, 16U);
+    NUDDC_EXPECT_EQ(p.UrbQueueCount, 4U);
+    NUDDC_EXPECT_EQ(p.FbUrbMs, NUDDC_FB_URB_MS_AUTO);
+    NUDDC_EXPECT_EQ(p.FeedbackCaptureFrames, 6U);
+    NUDDC_EXPECT_EQ(p.FeedbackIirShiftK, 7U);
+    NUDDC_EXPECT_EQ(p.StartMarginFrames, 8U);
+    NUDDC_EXPECT_EQ(p.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT));
+    NUDDC_EXPECT_EQ(p.RateChangePrerollMs, static_cast<uint16_t>(80U));
+    NUDDC_EXPECT_NE((p.ExtFlags & NUDDC_EXT_REQ_PREROLL_EXPLICIT), 0U);
+    NUDDC_EXPECT_EQ((p.ExtFlags & NUDDC_EXT_REQ_PPM_CACHE), 0U);
+    NUDDC_EXPECT_EQ(p.TargetAsioCpuIndex, NUDDC_CPU_UNCHANGED);
+
+    /* H1(b): --asio-cpu keep / unchanged preserve existing pin; auto / default reset to NUDDC_CPU_UNCHANGED */
+    {
+        const uint32_t pinnedCpu = (GetMaxAsioCpuIndex() >= 4U) ? 4U : GetMaxAsioCpuIndex();
+        const std::string pinnedStr = std::to_string(pinnedCpu);
+        const char* pinArgs[] = { "--asio-cpu", pinnedStr.c_str() };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, pinArgs, p, modified, asioOnly, err));
+        NUDDC_EXPECT_EQ(p.TargetAsioCpuIndex, pinnedCpu);
+
+        const char* keepArgs[] = { "--asio-cpu", "keep" };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, keepArgs, p, modified, asioOnly, err));
+        NUDDC_EXPECT_TRUE(asioOnly);
+        NUDDC_EXPECT_EQ(p.TargetAsioCpuIndex, pinnedCpu);
+
+        const char* unchangedArgs[] = { "--asio-cpu", "unchanged" };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, unchangedArgs, p, modified, asioOnly, err));
+        NUDDC_EXPECT_EQ(p.TargetAsioCpuIndex, pinnedCpu);
+
+        const char* autoArgs[] = { "--asio-cpu", "auto" };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, autoArgs, p, modified, asioOnly, err));
+        NUDDC_EXPECT_TRUE(asioOnly);
+        NUDDC_EXPECT_EQ(p.TargetAsioCpuIndex, NUDDC_CPU_UNCHANGED);
+
+        p.TargetAsioCpuIndex = pinnedCpu;
+        const char* defArgs[] = { "--asio-cpu", "default" };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, defArgs, p, modified, asioOnly, err));
+        NUDDC_EXPECT_EQ(p.TargetAsioCpuIndex, NUDDC_CPU_UNCHANGED);
+    }
+
+    /* --simd no-simd / scalar / 3 aliases resolve to NUDDC_SIMD_NOSIMD (ASIO-only) */
+    const char* noSimdArgs[] = { "--simd", "no-simd" };
+    NUDDC_EXPECT_TRUE(ParseTuneArgs(2, noSimdArgs, p, modified, asioOnly, err));
+    NUDDC_EXPECT_TRUE(asioOnly);
+    NUDDC_EXPECT_EQ(p.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_NOSIMD));
+    const char* scalarArgs[] = { "--simd", "scalar" };
+    NUDDC_EXPECT_TRUE(ParseTuneArgs(2, scalarArgs, p, modified, asioOnly, err));
+    NUDDC_EXPECT_EQ(p.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_NOSIMD));
+
+    /* Non-preroll invocation clears transient NUDDC_EXT_REQ_PREROLL_EXPLICIT bit */
+    const char* nonPrerollArgs[] = { "--urb", "8" };
+    NUDDC_EXPECT_TRUE(ParseTuneArgs(2, nonPrerollArgs, p, modified, asioOnly, err));
+    NUDDC_EXPECT_FALSE(asioOnly);
+    NUDDC_EXPECT_EQ((p.ExtFlags & NUDDC_EXT_REQ_PREROLL_EXPLICIT), 0U);
+
+    /* --ep0-poll 0 remains benign no-op, while non-zero is cleanly rejected */
+    const char* ep0Zero[] = { "--ep0-poll", "0" };
+    NUDDC_EXPECT_TRUE(ParseTuneArgs(2, ep0Zero, p, modified, asioOnly, err));
+    NUDDC_EXPECT_EQ(p.DebugEp0PollMs, 0U);
+
+    const char* ep0Bad[] = { "--ep0-poll", "100" };
+    NUDDC_EXPECT_FALSE(ParseTuneArgs(2, ep0Bad, p, modified, asioOnly, err));
+
+    const char* badUrb[] = { "--urb", "32" };
+    NUDDC_EXPECT_FALSE(ParseTuneArgs(2, badUrb, p, modified, asioOnly, err));
+
+    const char* badOpt[] = { "--nonexistent", "1" };
+    NUDDC_EXPECT_FALSE(ParseTuneArgs(2, badOpt, p, modified, asioOnly, err));
+}
+
+NUDDC_TEST(FormattingHelpersAndDisconnectClassification) {
+    NUDDC_EXPECT_EQ(std::string(StreamStateToString(NUDDC_STATE_RUNNING)), std::string("RUNNING"));
+    NUDDC_EXPECT_EQ(std::string(StreamOwnerToString(NUDDC_OWNER_ASIO)), std::string("ASIO"));
+    NUDDC_EXPECT_EQ(std::string(StreamOwnerToString(NUDDC_OWNER_WASAPI)), std::string("WASAPI"));
+    NUDDC_EXPECT_EQ(std::string(FormatTagToString(NUDDC_FMT_PCM_S32LE)), std::string("PCM_S32LE"));
+    NUDDC_EXPECT_EQ(std::string(SimdModeToString(NUDDC_SIMD_SSE2_NT)), std::string("sse2-nt"));
+    NUDDC_EXPECT_EQ(std::string(SimdModeToString(NUDDC_SIMD_NOSIMD)), std::string("no-simd"));
+    NUDDC_EXPECT_EQ(std::string(TelemetryModeToString(NUDDC_TELEM_SILENT)), std::string("0 (Silent)"));
+
+    NUDDC_EXPECT_EQ(ClampedFlagsToString(0U), std::string("none"));
+    NUDDC_EXPECT_EQ(
+        ClampedFlagsToString(NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_PREROLL_MS),
+        std::string("UrbMs|PrerollMs"));
+    NUDDC_EXPECT_EQ(
+        ClampedFlagsToString(NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY),
+        std::string("PACING|ZERO_COPY"));
+
+    NUDDC_EXPECT_EQ(
+        ContiguousDmaFlagsToString(NUDDC_DMA_FLAG_OUT_BELOW_4GB | NUDDC_DMA_FLAG_FB_BELOW_4GB),
+        std::string("Out<4GB|Fb<4GB"));
+
+    const uint16_t extAll = static_cast<uint16_t>(
+        NUDDC_EXT_REQ_DEFAULT_MASK |
+        NUDDC_EXT_STAT_FB_SPARSE_ACTIVE |
+        NUDDC_EXT_STAT_CHAINED_MDL_ACTIVE |
+        NUDDC_EXT_STAT_PPM_CACHE_HIT);
+    NUDDC_EXPECT_EQ(
+        ExtFlagsToString(extAll),
+        std::string("FbSparse=ON, ChainedMdl=ON, PpmCache=HIT"));
+
+    NUDDC_EXPECT_EQ(SupportedRatesToString(NUDDC_RATE_BIT_44100 | NUDDC_RATE_BIT_48000),
+                    std::string("44.1k, 48k"));
+    NUDDC_EXPECT_NEAR(Fixed16_16ToDouble(6U << 16), 6.0, 1e-12);
+    NUDDC_EXPECT_NEAR(Fixed32_32ToDouble(6ULL << 32), 6.0, 1e-12);
+    NUDDC_EXPECT_EQ(FormatPpmTag(6.0, 48000U), std::string("(0.0 ppm)"));
+    NUDDC_EXPECT_EQ(FormatPpmTag(0.0, 0U), std::string("(N/A)"));
+
+    NUDDC_EXPECT_TRUE(NuddcClient::IsDeviceDisconnectError(ERROR_DEVICE_NOT_CONNECTED));
+    NUDDC_EXPECT_TRUE(NuddcClient::IsDeviceDisconnectError(ERROR_GEN_FAILURE));
+    NUDDC_EXPECT_FALSE(NuddcClient::IsDeviceDisconnectError(ERROR_ACCESS_DENIED));
+}
+
+NUDDC_TEST(CooperativeCleanupGuardBlocksCloseUntilLeave) {
+    ResetCancelStateForTest();
+    std::atomic<bool> waiterDone{false};
+
+    EnterCleanupGuard();
+    std::thread closeWaiter([&]() {
+        WaitForCleanupGuard(2000U);
+        waiterDone.store(true, std::memory_order_release);
+    });
+
+    Sleep(30U);
+    NUDDC_EXPECT_FALSE(waiterDone.load(std::memory_order_acquire));
+    LeaveCleanupGuard();
+
+    closeWaiter.join();
+    NUDDC_EXPECT_TRUE(waiterDone.load(std::memory_order_acquire));
+    NUDDC_EXPECT_TRUE(GetMaxAsioCpuIndex() < 64U);
+}
+
+NUDDC_TEST(ParsePresetArgsAndKeepTelemetryFlag) {
+    TuningPreset preset = TuningPreset::Balanced;
+    bool saveBuffer = true;
+    bool keepTelemetry = true;
+    std::string err;
+
+    /* 1. Default invocation without --keep-telemetry stays backward-compatible */
+    {
+        const char* args[] = { "ultra-quiet" };
+        NUDDC_EXPECT_TRUE(ParsePresetArgs(1, args, preset, saveBuffer, keepTelemetry, err));
+        NUDDC_EXPECT_EQ(preset, TuningPreset::UltraQuiet);
+        NUDDC_EXPECT_FALSE(saveBuffer);
+        NUDDC_EXPECT_FALSE(keepTelemetry);
+
+        NUDDC_TUNING_PARAMS req{};
+        BuildPresetTuning(preset, 48000U, req);
+        NUDDC_EXPECT_EQ(req.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
+    }
+
+    /* 2. --keep-telemetry alone preserves current kernel TelemetryMode */
+    {
+        const char* args[] = { "balanced", "--keep-telemetry" };
+        NUDDC_EXPECT_TRUE(ParsePresetArgs(2, args, preset, saveBuffer, keepTelemetry, err));
+        NUDDC_EXPECT_EQ(preset, TuningPreset::Balanced);
+        NUDDC_EXPECT_FALSE(saveBuffer);
+        NUDDC_EXPECT_TRUE(keepTelemetry);
+
+        NUDDC_TUNING_PARAMS req{};
+        BuildPresetTuning(preset, 96000U, req);
+        if (keepTelemetry) {
+            req.TelemetryMode = NUDDC_TELEM_FULL;
+        }
+        NUDDC_EXPECT_EQ(req.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_FULL));
+    }
+
+    /* 3. --save-buffer + --keep-telemetry accepted in any order */
+    {
+        const char* argsA[] = { "low-latency", "--save-buffer", "--keep-telemetry" };
+        NUDDC_EXPECT_TRUE(ParsePresetArgs(3, argsA, preset, saveBuffer, keepTelemetry, err));
+        NUDDC_EXPECT_EQ(preset, TuningPreset::LowLatency);
+        NUDDC_EXPECT_TRUE(saveBuffer);
+        NUDDC_EXPECT_TRUE(keepTelemetry);
+
+        const char* argsB[] = { "--keep-telemetry", "v334-like", "--save-buffer" };
+        NUDDC_EXPECT_TRUE(ParsePresetArgs(3, argsB, preset, saveBuffer, keepTelemetry, err));
+        NUDDC_EXPECT_EQ(preset, TuningPreset::V334Like);
+        NUDDC_EXPECT_TRUE(saveBuffer);
+        NUDDC_EXPECT_TRUE(keepTelemetry);
+    }
+
+    /* 4. Invalid / missing arguments cleanly rejected */
+    {
+        NUDDC_EXPECT_FALSE(ParsePresetArgs(0, nullptr, preset, saveBuffer, keepTelemetry, err));
+
+        const char* flagOnly[] = { "--keep-telemetry" };
+        NUDDC_EXPECT_FALSE(ParsePresetArgs(1, flagOnly, preset, saveBuffer, keepTelemetry, err));
+
+        const char* unknownOpt[] = { "ultra-quiet", "--keep-telem" };
+        NUDDC_EXPECT_FALSE(ParsePresetArgs(2, unknownOpt, preset, saveBuffer, keepTelemetry, err));
+
+        const char* badPreset[] = { "not-a-preset", "--keep-telemetry" };
+        NUDDC_EXPECT_FALSE(ParsePresetArgs(2, badPreset, preset, saveBuffer, keepTelemetry, err));
+
+        const char* extraArg[] = { "balanced", "low-latency" };
+        NUDDC_EXPECT_FALSE(ParsePresetArgs(2, extraArg, preset, saveBuffer, keepTelemetry, err));
+    }
+}
+
+NUDDC_TEST(V19SimdNoSimdNtBatchAndHarmonicBufferCli) {
+    /* 1. All 4 presets strictly set Batch=1x and reserved bits 4..5 = 0 */
+    const TuningPreset allPresets[] = {
+        TuningPreset::UltraQuiet,
+        TuningPreset::Balanced,
+        TuningPreset::LowLatency,
+        TuningPreset::V334Like
+    };
+    for (TuningPreset pr : allPresets) {
+        NUDDC_TUNING_PARAMS tp{};
+        BuildPresetTuning(pr, 48000U, tp);
+        NUDDC_EXPECT_EQ((tp.ExtFlags & 0x0030U), 0U);
+        NUDDC_EXPECT_EQ(NUDDC_EXT_GET_BATCH_CODE(tp.ExtFlags), static_cast<uint32_t>(NUDDC_ASIO_BATCH_1X));
+    }
+
+    /* 2. SimdModeToString / AsioBatchCodeToString exact contract */
+    NUDDC_EXPECT_EQ(std::string(SimdModeToString(NUDDC_SIMD_NOSIMD_NT)), std::string("no-simd-nt"));
+    NUDDC_EXPECT_EQ(std::string(AsioBatchCodeToString(NUDDC_ASIO_BATCH_1X)), std::string("1x"));
+    NUDDC_EXPECT_EQ(std::string(AsioBatchCodeToString(NUDDC_ASIO_BATCH_2X)), std::string("2x"));
+    NUDDC_EXPECT_EQ(std::string(AsioBatchCodeToString(NUDDC_ASIO_BATCH_4X)), std::string("4x"));
+    NUDDC_EXPECT_EQ(std::string(AsioBatchCodeToString(NUDDC_ASIO_BATCH_8X)), std::string("8x"));
+
+    /* 3. --simd no-simd-nt aliases */
+    NUDDC_TUNING_PARAMS p{};
+    BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, p);
+    bool modified = false;
+    bool asioOnly = false;
+    std::string err;
+
+    const char* noSimdNtAliases[] = {
+        "no-simd-nt", "nosimd-nt", "no_simd_nt", "0-simd-nt", "movnti", "4"
+    };
+    for (const char* alias : noSimdNtAliases) {
+        p.AsioSimdMode = NUDDC_SIMD_SSE2;
+        const char* args[] = { "--simd", alias };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, args, p, modified, asioOnly, err));
+        NUDDC_EXPECT_TRUE(modified);
+        NUDDC_EXPECT_TRUE(asioOnly);
+        NUDDC_EXPECT_EQ(p.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_NOSIMD_NT));
+    }
+    {
+        const char* badSimd[] = { "--simd", "avx512" };
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(2, badSimd, p, modified, asioOnly, err));
+    }
+
+    /* 4. --batch 1|2|4|8 and 1x|2x|4x|8x parsing & invalid rejection */
+    const struct { const char* arg; uint32_t expected; } kBatchCases[] = {
+        { "1",  NUDDC_ASIO_BATCH_1X }, { "1x", NUDDC_ASIO_BATCH_1X },
+        { "2",  NUDDC_ASIO_BATCH_2X }, { "2x", NUDDC_ASIO_BATCH_2X },
+        { "4",  NUDDC_ASIO_BATCH_4X }, { "4x", NUDDC_ASIO_BATCH_4X },
+        { "8",  NUDDC_ASIO_BATCH_8X }, { "8x", NUDDC_ASIO_BATCH_8X }
+    };
+    for (const auto& bc : kBatchCases) {
+        const char* args[] = { "--batch", bc.arg };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, args, p, modified, asioOnly, err));
+        NUDDC_EXPECT_TRUE(modified);
+        NUDDC_EXPECT_TRUE(asioOnly);
+        NUDDC_EXPECT_EQ(NUDDC_EXT_GET_BATCH_CODE(p.ExtFlags), bc.expected);
+    }
+    for (const char* bad : { "0", "3", "6", "16", "auto" }) {
+        const char* args[] = { "--batch", bad };
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(2, args, p, modified, asioOnly, err));
+    }
+
+    /* 5. Combined --batch + --fb-sparse preserves ExtFlags fields, and removed --nrzi-probe is rejected */
+    {
+        BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, p);
+        const char* args[] = { "--batch", "4x", "--fb-sparse", "1" };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(4, args, p, modified, asioOnly, err));
+        NUDDC_EXPECT_EQ(NUDDC_EXT_GET_BATCH_CODE(p.ExtFlags), static_cast<uint32_t>(NUDDC_ASIO_BATCH_4X));
+        NUDDC_EXPECT_NE((p.ExtFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT), 0U);
+        const std::string extStr = ExtFlagsToString(p.ExtFlags);
+        NUDDC_EXPECT_TRUE(extStr.find("Batch=4x") != std::string::npos);
+
+        const char* removedArg[] = { "--nrzi-probe", "off" };
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(2, removedArg, p, modified, asioOnly, err));
+    }
+
+    /* 6. Buffer --frames parsing & exact --show formatting contract */
+    uint32_t parsedFrames = 999U;
+    NUDDC_EXPECT_TRUE(ParseBufferFramesArg("auto", parsedFrames, err));
+    NUDDC_EXPECT_EQ(parsedFrames, NUDDC_PREF_BUF_AUTO);
+    NUDDC_EXPECT_TRUE(ParseBufferFramesArg("0", parsedFrames, err));
+    NUDDC_EXPECT_EQ(parsedFrames, NUDDC_PREF_BUF_AUTO);
+
+    NUDDC_EXPECT_TRUE(ParseBufferFramesArg("harmonic", parsedFrames, err));
+    NUDDC_EXPECT_EQ(parsedFrames, NUDDC_PREF_BUF_HARMONIC);
+    NUDDC_EXPECT_TRUE(ParseBufferFramesArg("1", parsedFrames, err));
+    NUDDC_EXPECT_EQ(parsedFrames, NUDDC_PREF_BUF_HARMONIC);
+
+    NUDDC_EXPECT_TRUE(ParseBufferFramesArg("harmonic-long", parsedFrames, err));
+    NUDDC_EXPECT_EQ(parsedFrames, NUDDC_PREF_BUF_HARMONIC_LONG);
+    NUDDC_EXPECT_TRUE(ParseBufferFramesArg("harmonic_long", parsedFrames, err));
+    NUDDC_EXPECT_EQ(parsedFrames, NUDDC_PREF_BUF_HARMONIC_LONG);
+    NUDDC_EXPECT_TRUE(ParseBufferFramesArg("2", parsedFrames, err));
+    NUDDC_EXPECT_EQ(parsedFrames, NUDDC_PREF_BUF_HARMONIC_LONG);
+
+    for (const char* validFixed : { "64", "72", "256", "1024", "3072", "3528", "6144", "7056", "8192" }) {
+        NUDDC_EXPECT_TRUE(ParseBufferFramesArg(validFixed, parsedFrames, err));
+        NUDDC_EXPECT_TRUE(IsValidPreferredBufferFrames(parsedFrames));
+        NUDDC_EXPECT_EQ((parsedFrames % 8U), 0U);
+    }
+    for (const char* badFixed : { "3", "63", "65", "100", "3527", "8193", "8200", "invalid" }) {
+        NUDDC_EXPECT_FALSE(ParseBufferFramesArg(badFixed, parsedFrames, err));
+    }
+
+    NUDDC_EXPECT_EQ(FormatBufferSetting(false, 0U), std::string("auto (1024 / 2048 / 4096)"));
+    NUDDC_EXPECT_EQ(FormatBufferSetting(true, 0U),  std::string("auto (1024 / 2048 / 4096)"));
+    NUDDC_EXPECT_EQ(FormatBufferSetting(true, 1U),  std::string("harmonic (3528 / 3072 / 7056)"));
+    NUDDC_EXPECT_EQ(FormatBufferSetting(true, 2U),  std::string("harmonic-long (7056 / 6144)"));
+    NUDDC_EXPECT_EQ(FormatBufferSetting(true, 3528U), std::string("3528 frames (fixed override)"));
+    NUDDC_EXPECT_EQ(FormatBufferSetting(true, 7056U), std::string("7056 frames (fixed override)"));
+}
+
+NUDDC_TEST(V18EffectiveBatchSummaryHonestSnappingAndDawWarning) {
+    /* 1. 1x reports plain "1x" */
+    NUDDC_TUNING_PARAMS t{};
+    BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, t);
+    t.EffectiveUrbMs = 16U;
+    t.EffectiveQueueCount = 3U;
+    NUDDC_EXPECT_EQ(FormatAsioBatchSummary(t, 48000U, false, 0U), std::string("1x"));
+
+    /* 2. 48 kHz / Auto (1024) / 8x fits in 32768 compact ring -> no snap, shows playback-only DAW warning */
+    t.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(t.ExtFlags, NUDDC_ASIO_BATCH_8X);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(48000U, 1024U, 1U), 32768U);
+    NUDDC_EXPECT_EQ(ComputeEffectiveAsioBatchMultiplier(1024U, 16U, 48000U, 32768U, 3U, 8U), 8U);
+    const std::string s48 = FormatAsioBatchSummary(t, 48000U, false, 0U);
+    NUDDC_EXPECT_TRUE(s48.find("8x") == 0U);
+    NUDDC_EXPECT_TRUE(s48.find("-> eff") == std::string::npos);
+    NUDDC_EXPECT_TRUE(s48.find("playback-only") != std::string::npos);
+    NUDDC_EXPECT_TRUE(s48.find("DAW not recommended") != std::string::npos);
+
+    /* 3. 176.4 kHz / Harmonic (7056) / req 4x or 8x snaps cleanly to eff 2x */
+    NUDDC_EXPECT_EQ(ResolvePreferredBufferFramesForRate(NUDDC_PREF_BUF_HARMONIC, 176400U), 7056U);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(176400U, 7056U, 1U), 65536U);
+    NUDDC_EXPECT_EQ(ComputeEffectiveAsioBatchMultiplier(7056U, 16U, 176400U, 65536U, 3U, 4U), 2U);
+    NUDDC_EXPECT_EQ(ComputeEffectiveAsioBatchMultiplier(7056U, 16U, 176400U, 65536U, 3U, 8U), 2U);
+
+    t.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(t.ExtFlags, NUDDC_ASIO_BATCH_4X);
+    const std::string s176_4 = FormatAsioBatchSummary(t, 176400U, true, NUDDC_PREF_BUF_HARMONIC);
+    NUDDC_EXPECT_TRUE(s176_4.find("4x -> eff 2x") == 0U);
+    NUDDC_EXPECT_TRUE(s176_4.find("DAW not recommended") != std::string::npos);
+
+    t.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(t.ExtFlags, NUDDC_ASIO_BATCH_8X);
+    const std::string s176_8 = FormatAsioBatchSummary(t, 176400U, true, NUDDC_PREF_BUF_HARMONIC);
+    NUDDC_EXPECT_TRUE(s176_8.find("8x -> eff 2x") == 0U);
+    NUDDC_EXPECT_TRUE(s176_8.find("playback-only") != std::string::npos);
+}
+
+NUDDC_TEST(V20InfraPaceBlk16CliParsingAndPresetsUnchanged) {
+    /* 1. PacingModeToString exact contract */
+    NUDDC_EXPECT_EQ(std::string(PacingModeToString(NUDDC_PACING_DELTA_SIGMA_1ST)),
+                    std::string("ds (DeltaSigma1st)"));
+    NUDDC_EXPECT_EQ(std::string(PacingModeToString(NUDDC_PACING_SIMPLE_CHUNK)),
+                    std::string("simple (SimpleChunk)"));
+    NUDDC_EXPECT_EQ(std::string(PacingModeToString(NUDDC_PACING_INFRA_BLK16)),
+                    std::string("blk16 (Infra-Pace Blk16)"));
+    NUDDC_EXPECT_EQ(std::string(PacingModeToString(3U)), std::string("unknown"));
+
+    /* 2. ParseTuneArgs --pacing blk16 / aliases / numeric 2 + invalid rejection */
+    NUDDC_TUNING_PARAMS p{};
+    BuildPresetTuning(TuningPreset::UltraQuiet, 44100U, p);
+    bool modified = false;
+    bool asioOnly = false;
+    std::string err;
+
+    const char* blk16Aliases[] = { "blk16", "BLK16", "infra-blk16", "infra_blk16", "2" };
+    for (const char* alias : blk16Aliases) {
+        p.PacingMode = NUDDC_PACING_DELTA_SIGMA_1ST;
+        const char* args[] = { "--pacing", alias };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, args, p, modified, asioOnly, err));
+        NUDDC_EXPECT_TRUE(modified);
+        NUDDC_EXPECT_FALSE(asioOnly);
+        NUDDC_EXPECT_EQ(p.PacingMode, static_cast<uint32_t>(NUDDC_PACING_INFRA_BLK16));
+    }
+
+    const char* simpleArgs[] = { "--pacing", "simple" };
+    NUDDC_EXPECT_TRUE(ParseTuneArgs(2, simpleArgs, p, modified, asioOnly, err));
+    NUDDC_EXPECT_EQ(p.PacingMode, static_cast<uint32_t>(NUDDC_PACING_SIMPLE_CHUNK));
+
+    const char* dsArgs[] = { "--pacing", "ds" };
+    NUDDC_EXPECT_TRUE(ParseTuneArgs(2, dsArgs, p, modified, asioOnly, err));
+    NUDDC_EXPECT_EQ(p.PacingMode, static_cast<uint32_t>(NUDDC_PACING_DELTA_SIGMA_1ST));
+
+    const char* badPacing[] = { "--pacing", "3" };
+    NUDDC_EXPECT_FALSE(ParseTuneArgs(2, badPacing, p, modified, asioOnly, err));
+    NUDDC_EXPECT_TRUE(err.find("'ds', 'simple', or 'blk16'") != std::string::npos);
+
+    /* 3. Presets remain strictly opt-in (UltraQuiet/Balanced/LowLatency -> DS1, V334Like -> SimpleChunk) */
+    NUDDC_TUNING_PARAMS uq{}, bal{}, ll{}, v334{};
+    BuildPresetTuning(TuningPreset::UltraQuiet, 44100U, uq);
+    BuildPresetTuning(TuningPreset::Balanced, 44100U, bal);
+    BuildPresetTuning(TuningPreset::LowLatency, 44100U, ll);
+    BuildPresetTuning(TuningPreset::V334Like, 44100U, v334);
+    NUDDC_EXPECT_EQ(uq.PacingMode, static_cast<uint32_t>(NUDDC_PACING_DELTA_SIGMA_1ST));
+    NUDDC_EXPECT_EQ(bal.PacingMode, static_cast<uint32_t>(NUDDC_PACING_DELTA_SIGMA_1ST));
+    NUDDC_EXPECT_EQ(ll.PacingMode, static_cast<uint32_t>(NUDDC_PACING_DELTA_SIGMA_1ST));
+    NUDDC_EXPECT_EQ(v334.PacingMode, static_cast<uint32_t>(NUDDC_PACING_SIMPLE_CHUNK));
+}
+
+NUDDC_TEST(V21StatusBitsAndSuspendedStateFormatting) {
+    NUDDC_EXPECT_EQ(std::string(StreamStateToString(NUDDC_STATE_SUSPENDED)),
+                    std::string("SUSPENDED"));
+
+    const uint16_t extCrystalType2Lease = static_cast<uint16_t>(
+        NUDDC_EXT_REQ_DEFAULT_MASK |
+        NUDDC_EXT_STAT_FB_SPARSE_ACTIVE |
+        NUDDC_EXT_STAT_CHAINED_MDL_ACTIVE |
+        NUDDC_EXT_STAT_PPM_CACHE_HIT |
+        NUDDC_EXT_STAT_CRYSTAL_LOCKED |
+        NUDDC_EXT_STAT_TYPE2_ACTIVE |
+        NUDDC_EXT_STAT_TELEM_LEASE_ACTIVE);
+    NUDDC_EXPECT_EQ(
+        ExtFlagsToString(extCrystalType2Lease),
+        std::string("FbSparse=ON, ChainedMdl=ON, PpmCache=HIT, CrystalLock=LOCKED, Type2=ON, TelemLease=ON"));
+
+    const uint16_t extLockOnly = static_cast<uint16_t>(
+        NUDDC_EXT_REQ_DEFAULT_MASK | NUDDC_EXT_STAT_CRYSTAL_LOCKED);
+    const std::string sLock = ExtFlagsToString(extLockOnly);
+    NUDDC_EXPECT_TRUE(sLock.find("CrystalLock=LOCKED") != std::string::npos);
+    NUDDC_EXPECT_TRUE(sLock.find("Type2=ON") == std::string::npos);
+    NUDDC_EXPECT_TRUE(sLock.find("TelemLease=ON") == std::string::npos);
+
+    /* Live IOCTL 0x808 FormatAsioBatchSummaryLive verification (exact ring headroom) */
+    NUDDC_TUNING_PARAMS tLive{};
+    BuildPresetTuning(TuningPreset::UltraQuiet, 44100U, tLive);
+    tLive.EffectiveUrbMs = 16U;
+    tLive.EffectiveQueueCount = 3U;
+    tLive.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(tLive.ExtFlags, NUDDC_ASIO_BATCH_8X);
+    const std::string live3528 = FormatAsioBatchSummaryLive(tLive, 44100U, 3528U, 65536U);
+    NUDDC_EXPECT_TRUE(live3528.find("8x (playback-only") != std::string::npos);
+    const std::string live7056 = FormatAsioBatchSummaryLive(tLive, 44100U, 7056U, 65536U);
+    NUDDC_EXPECT_TRUE(live7056.find("8x -> eff 2x") != std::string::npos);
+    const std::string live3528Compact = FormatAsioBatchSummaryLive(tLive, 44100U, 3528U, 32768U);
+    NUDDC_EXPECT_TRUE(live3528Compact.find("8x -> eff 2x") != std::string::npos);
+}
+
+NUDDC_TEST(DiagHelpersIoctlMatrixAndTelemetryClassification) {
+    /* 1. U-P2-1: 0x807 / 0x808 error matrix never claims 0x807 active when !leaseProbeOk */
+    {
+        const KernelIoctlProbeResult bothOk = ClassifyKernelIoctlProbes(
+            true, ERROR_SUCCESS, "", true, ERROR_SUCCESS, "");
+        NUDDC_EXPECT_EQ(bothOk.status, KernelIoctlProbeStatus::BothActive);
+        NUDDC_EXPECT_TRUE(bothOk.ok);
+
+        const KernelIoctlProbeResult legacy = ClassifyKernelIoctlProbes(
+            false, ERROR_INVALID_FUNCTION, "invalid function", false, ERROR_INVALID_FUNCTION, "invalid function");
+        NUDDC_EXPECT_EQ(legacy.status, KernelIoctlProbeStatus::LegacyPreV21);
+        NUDDC_EXPECT_FALSE(legacy.ok);
+        NUDDC_EXPECT_TRUE(legacy.message.find("0x807) active") == std::string::npos);
+
+        const KernelIoctlProbeResult onlyLease = ClassifyKernelIoctlProbes(
+            true, ERROR_SUCCESS, "", false, ERROR_INVALID_FUNCTION, "invalid function");
+        NUDDC_EXPECT_EQ(onlyLease.status, KernelIoctlProbeStatus::OnlyLeaseActive);
+        NUDDC_EXPECT_FALSE(onlyLease.ok);
+        NUDDC_EXPECT_TRUE(onlyLease.message.find("0x807) active") != std::string::npos);
+        NUDDC_EXPECT_TRUE(onlyLease.message.find("0x808") != std::string::npos);
+
+        /* Regression U-P2-1: !leaseProbeOk (non-INVALID_FUNCTION) && !hasAsioInfo MUST NOT claim 0x807 active */
+        const KernelIoctlProbeResult bothFail = ClassifyKernelIoctlProbes(
+            false, ERROR_ACCESS_DENIED, "access denied", false, ERROR_GEN_FAILURE, "gen failure");
+        NUDDC_EXPECT_EQ(bothFail.status, KernelIoctlProbeStatus::BothFailed);
+        NUDDC_EXPECT_FALSE(bothFail.ok);
+        NUDDC_EXPECT_TRUE(bothFail.message.find("0x807) active") == std::string::npos);
+        NUDDC_EXPECT_TRUE(bothFail.message.find("0x807 active") == std::string::npos);
+        NUDDC_EXPECT_TRUE(bothFail.message.find("access denied") != std::string::npos);
+        NUDDC_EXPECT_TRUE(bothFail.message.find("gen failure") != std::string::npos);
+
+        const KernelIoctlProbeResult leaseErrOnly = ClassifyKernelIoctlProbes(
+            false, ERROR_GEN_FAILURE, "gen failure", true, ERROR_SUCCESS, "");
+        NUDDC_EXPECT_EQ(leaseErrOnly.status, KernelIoctlProbeStatus::LeaseProbeErrorOnly);
+        NUDDC_EXPECT_FALSE(leaseErrOnly.ok);
+        NUDDC_EXPECT_TRUE(leaseErrOnly.message.find("0x807) active") == std::string::npos);
+        NUDDC_EXPECT_TRUE(leaseErrOnly.message.find("0x807 active") == std::string::npos);
+        NUDDC_EXPECT_TRUE(leaseErrOnly.message.find("0x808 active") != std::string::npos);
+    }
+
+    /* 3. U-P2-7: TelemetryMode=1 classification separates intentional v334-like from accidental latch */
+    {
+        NUDDC_TUNING_PARAMS uq{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, uq);
+        const TelemetryModeDiagResult silentRes = ClassifyTelemetryModeDiag(uq);
+        NUDDC_EXPECT_EQ(silentRes.status, TelemetryModeDiagStatus::SilentOrLeased);
+        NUDDC_EXPECT_FALSE(silentRes.isWarn);
+        NUDDC_EXPECT_FALSE(silentRes.isInfo);
+
+        /* Latched TelemetryMode=1 on UltraQuiet with NO lease -> [WARN] */
+        uq.TelemetryMode = NUDDC_TELEM_FULL;
+        const TelemetryModeDiagResult latchedWarn = ClassifyTelemetryModeDiag(uq);
+        NUDDC_EXPECT_EQ(latchedWarn.status, TelemetryModeDiagStatus::UnexpectedLatchedFull);
+        NUDDC_EXPECT_TRUE(latchedWarn.isWarn);
+        NUDDC_EXPECT_FALSE(latchedWarn.isInfo);
+
+        /* TelemetryLease active suppresses warning even if TelemetryMode==1 */
+        uq.ExtFlags = static_cast<uint16_t>(uq.ExtFlags | NUDDC_EXT_STAT_TELEM_LEASE_ACTIVE);
+        const TelemetryModeDiagResult leasedRes = ClassifyTelemetryModeDiag(uq);
+        NUDDC_EXPECT_EQ(leasedRes.status, TelemetryModeDiagStatus::SilentOrLeased);
+        NUDDC_EXPECT_FALSE(leasedRes.isWarn);
+        NUDDC_EXPECT_FALSE(leasedRes.isInfo);
+
+        /* Intentional v334-like preset -> [INFO] (not [WARN]), even with live status/clamp bits */
+        NUDDC_TUNING_PARAMS v334{};
+        BuildPresetTuning(TuningPreset::V334Like, 48000U, v334);
+        v334.ExtFlags = static_cast<uint16_t>(
+            NUDDC_EXT_REQ_PREROLL_EXPLICIT | NUDDC_EXT_STAT_CRYSTAL_LOCKED);
+        v334.ClampedFlags = NUDDC_CLAMP_PREROLL_MS;
+        NUDDC_EXPECT_TRUE(IsV334LikePresetTuning(v334));
+        const TelemetryModeDiagResult v334Info = ClassifyTelemetryModeDiag(v334);
+        NUDDC_EXPECT_EQ(v334Info.status, TelemetryModeDiagStatus::IntentionalV334Preset);
+        NUDDC_EXPECT_FALSE(v334Info.isWarn);
+        NUDDC_EXPECT_TRUE(v334Info.isInfo);
+        NUDDC_EXPECT_TRUE(v334Info.message.find("v334-like") != std::string::npos);
+
+        /* Mutating a persisted tuning field out of v334-like restores [WARN] */
+        NUDDC_TUNING_PARAMS modifiedV334 = v334;
+        modifiedV334.ZeroCopyMode = 1U;
+        NUDDC_EXPECT_FALSE(IsV334LikePresetTuning(modifiedV334));
+        const TelemetryModeDiagResult modWarn = ClassifyTelemetryModeDiag(modifiedV334);
+        NUDDC_EXPECT_EQ(modWarn.status, TelemetryModeDiagStatus::UnexpectedLatchedFull);
+        NUDDC_EXPECT_TRUE(modWarn.isWarn);
+
+        NUDDC_TUNING_PARAMS batchedV334 = v334;
+        batchedV334.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(batchedV334.ExtFlags, NUDDC_ASIO_BATCH_2X);
+        NUDDC_EXPECT_FALSE(IsV334LikePresetTuning(batchedV334));
+        const TelemetryModeDiagResult batchWarn = ClassifyTelemetryModeDiag(batchedV334);
+        NUDDC_EXPECT_EQ(batchWarn.status, TelemetryModeDiagStatus::UnexpectedLatchedFull);
+        NUDDC_EXPECT_TRUE(batchWarn.isWarn);
+    }
+}
+
+NUDDC_TEST_MAIN("test_ctl_core")
