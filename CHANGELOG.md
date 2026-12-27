@@ -7,36 +7,48 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
 
 ---
 
-## `v1.2.1`（2026-12-28）
+## `v1.2.1`（2026-12-28 — 先行版 / Preview）
 
-ABI・GUI レイアウト・ホット DPC 6 関数サイズ（`+0 B`）・非ページ `.text` サイズ（`+0 B`）を一切膨らませず、カーネル・WaveRT・ASIO・CLI・GUI・インストーラ全体の静音性・信頼性・正直診断を引き上げたメンテナンスアップデートです。
+ドライバのコードサイズやホットパスの軽さ（`v1.2.0` 比 `+0 B`）を維持したまま、再生中の静粛性・曲切替の滑らかさ・スリープ復帰や抜き差し時の安定性・GUI のエラー案内・インストーラの信頼性を引き上げた先行版アップデートです。
 
-### カーネル ＆ WaveRT 改善・修正（`nuddc_drv.sys` / `nuddc_ks.sys`）
-- **Hybrid 版：WASAPI オープン時の早期 ASIO 排他チェック**：ASIO 再生中に Windows / `audiodg.exe` が WaveRT ピンを開こうとした際、Hot `SpinLock` 取得や連続 WaveRT バッファ確保／解放（全コア TLB Shootdown IPI）を走らせる前に `NuddcKsOpenWaveRtStream` 段階で即座に `STATUS_DEVICE_BUSY` を返すよう改善。
-- **完全分岐レス `NuddcRoundShift64`（定常 `lfence` 完全撤去）**：符号付き分岐を排除した完全分岐レス丸め右シフトへ刷新し、`INT64_MIN`/`INT64_MAX` 境界の符号付きオーバーフロー UB を根絶するとともに、`NuddcRoundShift64` の `lfence` を 0 化、フィードバック更新定常経路の動的 `lfence` をゼロ化。
-- **`Crystal Lock` 正直クリア ＆ Contiguous FB 連続空窓検知 ＆ S3 ラッチ解除**：
-  - Sparse FB フォールバック時・FB 喪失時・停止時・ライブ設定変更時の `CrystalLocked` / `CrystalStableCount` / `RateDot16_48` クリアを `NuddcPacingClearCrystalLock` へ統一し、クロック喪失後の `● LOCK` 固着を防止。
-  - Contiguous FB モードで連続空窓（64 ms = 4 連続 16 ms 窓）を検知した際にロックを正直クリア（1〜3 回の通常 USB ジッタでは誤解除しない）。
-  - ハードウェア再初期化・S3 スリープ復帰（`D0Entry`）・再接続時に `FbSparseFallbackLatched` / `FbSparseConsecZeroLen` を初期化し、一時的な揺らぎ後の 1 kHz FB 永久固着を解消（コントローラ依存の `ChainedMdlFallbackLatched` は維持）。
-- **競合・エッジケース修正**：ライブチューニング CAS の `StreamState`/`RequestedPrerollMs`/`ClampedFlags` 検証拡張、WASAPI 停止時の `ActiveStreamOwner` 先行解放、URB 送信失敗時の偽完了カウント防止、S3 休止（`SUSPENDED`）中の明示的 `STOP` 遷移、抜去時クロックロック待機即離脱、WaveRT `SetWritePacket` の D0 復帰失敗ガードを追加。
+### 音質・再生の安定化（カーネル / ASIO / WASAPI）
+- **ASIO 再生中の余計な割り込み負荷を軽減（Hybrid 版）**：ASIO 再生中に Windows 側が WASAPI を開こうとした際、重いバッファ確保やロック処理へ入る前に即座にブロックするよう改善。
+- **曲切替・レート変更時の動作をより静粛＆滑らかに（ASIO）**：サンプリングレートが変わる曲間でもバッファ領域と実行コードのメモリ固定を無駄にやり直さない設計へ刷新し、システム全体への割り込み負荷をさらに削減。
+- **クロック同期表示の正直化 ＆ スリープ復帰後の制限解除**：フィードバック信号が途切れた際に `Crystal Lock` 表示が張り付かないよう改善。スリープ復帰・USB 再接続時に一時的な制限モードへ固定され続ける不具合も解消。
+- **CPU 割り当ての初期挙動をさらに自然に**：公開版標準の `auto（OS 任せ）` では音楽アプリや OS のコア設定へ一切干渉せず、手動でコア固定を指定した場合だけ起動直後から確実にピン留め。
+- **スリープ復帰・USB 抜き差し・設定変更時の安定性向上**：再生中のライブ設定変更・停止タイミングの競合や、スリープ中・抜去時のハング／誤動作をまとめて解消。
 
-### ASIO 改善 ＆ 修正（`nuddc_asio64.dll` / `nuddc_asio32.dll`）
-- **192 KB 固定 VA 予約＋単調 `MEM_COMMIT` ＆ 曲間 `.text`/`this` ピン保持**：
-  - `PersistentVaBuffer` を固定 192 KB `MEM_RESERVE`＋単調差分 `MEM_COMMIT` へ刷新し、曲間のレート上昇（`1024→2048→4096→7056→8192`）で `VirtualFree(MEM_RELEASE)` による全コア TLB Shootdown IPI をゼロ化（`>192 KB` フォールバック・エラーコード保持対応）。
-  - 冪等な RAII ガード `PersistentObjectAndCodePin` により、`disposeBuffers()` → `createBuffers()` の曲間切替で `this` と DLL `.text` の `VirtualLock` を保持し PE 再パース・syscall 反復を排除（`Shutdown()`・デバイス切断時・デストラクタで確実解放）。
-  - `createBuffers()` バッファ確保失敗時の `GetLastError()` 上書きバグと、デバイス切断（`!OpenDeviceHandle()`）時の VA・ピン未解放バグを修正。
-- **ASIO RT スレッドの `ResumeThread` 前 CPU 事前ピン ＆ 既定 `auto` 保護**：明示的な CPU ピン指定時に `CreateThread(CREATE_SUSPENDED)` 後・`ResumeThread` 前に事前アフィニティ適用を行い、起動直後の初期化および 32 KB スタック事前タッチの初期コア移動を排除。公開版既定 `auto` 起動時はホスト DAW / OS の CPU Set・アフィニティ設定へ一切介入しません。
-- **競合・安全性修正**：`ResumeThread` 前の `m_running` 公開、レイテンシ通知スレッドの世代管理 CAS・優先バッファ世代スナップショット、レジストリ監視キー削除時の `HKEY` リーク修正、`DllRelease` 下限飽和 CAS、`Scalar` 無音充填の純整数化、`ReadInterpolatedPosition` のオーバーフロー安全化を実施。
+### コントロールパネル ＆ CLI の改善
+- **バージョン表示・エラー診断をより正直に**：稼働中ドライバと配布版のバージョン比較を数値で厳密化し、ドライバ異常（Code 52 など）や未応答時に誤って「稼働中」と表示されないよう修正。
+- **音質モード切替時に CPU 固定設定を保持**：プリセットを切り替えても、手動設定した ASIO CPU コア指定が勝手に `auto` へ戻らないよう修正。
+- **ライブモニターの再接続対応 ＆ 終了時クリーンアップ強化**：USB 抜き差し後にライブ表示が止まる不具合を解消し、ウィンドウ終了時のハンドル／フック解放を徹底。
 
-### コントロールパネル ＆ CLI 修正（`gui/NuddcPanel.exe` / `nuddc-ctl.exe`）
-- **バージョン比較の数値化 ＆ INF `DriverVer` パース厳格化**：ヘッダ更新バッジ判定を `Version.TryParse` ベースの数値比較（`IsNewerDriverVersion`）へ変更し、稼働中ドライバがパッケージ版より新しい場合の誤表示を防止。INF パースも `DriverVer` キー厳密一致へ修正。
-- **プリセット切替時の `--asio-cpu` 設定保護 ＆ CLI 堅牢化**：`nuddc-ctl preset`（GUI の音質モード切替を含む）で明示的に指定済みの ASIO CPU ピン設定が `auto` へ上書きされないよう修正（未指定の既定 `auto` はそのまま維持）。`compat` エイリアス表記統一、厳格な 64-bit 数値検証、トランザクショナルな `ParseTuneArgs`、`REG_EXPAND_SZ` 展開にも対応。
-- **GUI エラー診断・ライブ監視・終了クリーンアップ修正**：`uninstall.ps1` の `[FAILED]` 行抽出と公開版スクリプトエラー文言整合、PnP エラー（`ProblemCode != 0`）・未応答時の赤／警告ステータス表示、USB 再接続後のライブ監視固着解消、`TelemetryLeaseHandle`・`HwndSource`・`SessionEnding` の確実な解放を実装。
+### 導入・アンインストール・ランチャーのトラブル防止
+- **導入エラーの原因が正しく伝わるよう改善**：ドライバ導入失敗時に誤って「再起動してください（Code 3010）」や「テスト署名が無効です」と誤案内されるケースを解消。アンインストール失敗時の実エラーも GUI に正しく表示。
+- **アンインストール時のフォルダロックを回避**：削除処理中の作業フォルダ自己ロックを防ぎ、不要な再起動要求を削減。
+- **記号入りパス・日本語環境・署名鍵管理の強化**：`[ ]` を含むフォルダでの動作改善、診断バッチ（`5_状態確認と診断.cmd`）の UTF-8 表示＆エラーコード対応、署名用秘密鍵の即時完全破棄を強化。
 
-### インストーラ・ランチャー・パッケージング堅牢化（`scripts\*` / `*.cmd` / `build_public.ps1`）
-- **親ドライバ健全性の先行検証 ＆ PnP エラー分類修正**：`install_or_switch.ps1` で Hybrid 子デバイス待機より前に親 `nuddc_drv` のバインド・`ProblemCode` を検証し、親の Code 52 や WHQL OEM 優先による失敗が誤って `3010` 扱いになる不具合を解消。あわせて Code 52 以外の `ProblemCode` に `testsigning` 注記が付かないよう修正し、必須ファイル確認を証明書登録前に実施。
-- **アンインストール時の CWD ロック回避 ＆ クリーンアップ強化**：`uninstall.ps1` の自動昇格時作業ディレクトリを `TEMP` へ変更し、`Unregister-NuddcPublicUserSpace` でも削除前に作業ディレクトリを退避して `Program Files\NUDDC_Unofficial` の自己ロック（不要な `3010`）を防止。`ProgramData` 削除・証明書ストア参照・WoW64 `regsvr32` 存在確認のエラー処理を厳格化。
-- **ランチャー ＆ ビルドスクリプト衛生強化**：`5_状態確認と診断.cmd` の UTF-8 表示対応（`chcp 65001`）と負終了コード伝播、`0_コントロールパネルを開く.cmd` の起動失敗検知、`ProgramW6432` 参照、`System32\fltmc.exe` / `pnputil.exe` フルパス化、`build_public.ps1` の CNG 秘密鍵即時削除（`-DeleteKey`）・PFX パスワードログ伏字・`[ ]` パス対応・既定 ASIO SDK フォルダ除外・`win64.zip` への `CHANGELOG.md` 同梱を実施。
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+- **カーネル ＆ WaveRT（`nuddc_drv.sys` / `nuddc_ks.sys`）**
+  - `NuddcKsOpenWaveRtStream` で ASIO 占有時に早期 `STATUS_DEVICE_BUSY` を返却（Hot SpinLock・連続 WaveRT バッファ確保回避）。
+  - `NuddcRoundShift64` を完全分岐レス化（43 B / 分岐 0 / `lfence` 0、符号付きオーバーフロー UB 根絶、定常フィードバック経路の動的 `lfence = 0`）。
+  - `NuddcPacingClearCrystalLock` 統一、Contiguous FB の 4 連続空窓（64 ms）検知によるロッククリア、`D0Entry` / 再初期化時の `FbSparseFallbackLatched` 初期化。
+  - `NuddcStreamLiveTuningCommitLocked` CAS へ `StreamState` / `RequestedPrerollMs` / `ClampedFlags` 検証を追加、WASAPI 停止時の `ActiveStreamOwner` 先行解放、URB 送信失敗時の偽完了カウント防止、`SUSPENDED` 中の明示的 `STOP` 遷移、抜去時クロックロック待機即離脱、`SetWritePacket` の `m_ResumeFailed` ガード。
+  - バイナリサイズ維持：`nuddc_drv.sys` `.text = 30,521 B`（+0 B）、Hot-6 DPC `.pdata = 7,482 B`（+0 B・0 XMM / 0 `/GS` / 0 `div`）、`nuddc_ks.sys` `.text = 4,070 B`。
+- **ASIO（`nuddc_asio64.dll` / `nuddc_asio32.dll`）**
+  - `PersistentVaBuffer` を固定 192 KB `MEM_RESERVE` ＋単調差分 `MEM_COMMIT` へ刷新、`PersistentObjectAndCodePin` で曲間 `.text`/`this` の `VirtualLock` を保持（切断時・解放時のリークおよび `GetLastError()` 上書きを修正）。
+  - 明示的 CPU 指定時のみ `CreateThread(CREATE_SUSPENDED)` → `ResumeThread` 前に事前アフィニティ適用（既定 `auto` は起動時 syscall 0）。
+  - `ResumeThread` 前の `m_running` 公開、レイテンシ通知スレッドの世代管理 CAS・優先バッファ世代スナップショット、`PanelWatcher` キー削除時の `HKEY` リーク修正、`DllRelease` 下限飽和 CAS、`Scalar` 無音充填の純整数化、`ReadInterpolatedPosition` のオーバーフロー安全化。
+- **GUI / CLI（`NuddcPanel.exe` / `nuddc-ctl.exe`）**
+  - `IsNewerDriverVersion`（`Version.TryParse` 数値比較）＆ INF `DriverVer` 厳密一致、`BuildLivePresetRequest` による `--asio-cpu` 保護、`compat` 表記統一、64-bit 数値厳格パース、トランザクショナル `ParseTuneArgs`、`REG_EXPAND_SZ` 展開。
+  - GUI 側 `[FAILED]` 抽出・`HasNon52ProblemCode()`・`OnLiveTimerTick` 再接続復帰・`TelemetryLeaseHandle` / `HwndSource` / `SessionEnding` クリーンアップ・破損レジストリ型ガード。
+- **スクリプト ＆ ビルド（`scripts\*` / `*.cmd` / `build_public.ps1`）**
+  - `install_or_switch.ps1` の親 PnP 先行検証・Code 52 限定注記・証明書登録前ファイル検証、`uninstall.ps1` の `TEMP` CWD 退避、`[IO.Directory]::CreateDirectory` / `-LiteralPath` / `System32\pnputil.exe`・`fltmc.exe` フルパス化、`build_public.ps1` の `-DeleteKey` CNG 秘密鍵破棄・`/p` 伏字・`win64.zip` への `CHANGELOG.md` 同梱。
+- **検証ゲート**：CTest `92/92 PASS`（5 回反復 `30/30`）・`NuddcPanel --self-test` PASS・`InfVerif` `6/6 VALID`・`ApiValidator` `2/2 Universal`・`Inf2Cat` `3/3 PASS`・静的 CRT / `CET compatible` / パス漏洩 0。
+
+</details>
 
 ---
 
