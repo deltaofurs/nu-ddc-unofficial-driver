@@ -205,8 +205,9 @@ bcdedit /set testsigning on
 
 ---
 
-## ライセンス・商標
+## ライセンス・商標・変更履歴
 
+- **Changelog / パッチノート**：[`CHANGELOG.md`](./CHANGELOG.md)
 - **License**：GNU General Public License v3.0（同梱の `LICENSE` / `LICENSE.txt` および [`THIRD_PARTY_NOTICES.txt`](./THIRD_PARTY_NOTICES.txt) を参照）
 - **Trademark**：`ASIO is a registered trademark of Steinberg Media Technologies GmbH.`
 - **独自実装について**：本ドライバは USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装であり、XMOS / Thesycon / JLsounds 製ドライバのコードやバイナリは一切含みません。記載の各社名・製品名は各社の商標または登録商標です。
