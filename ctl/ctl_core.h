@@ -100,6 +100,14 @@ double Fixed32_32ToDouble(uint64_t val);
 /* Formats "(<ppm> ppm)" when sampleRateHz > 0 and samplesPerUframe > 0, else "(N/A)". */
 std::string FormatPpmTag(double samplesPerUframe, uint32_t sampleRateHz);
 
+/* Production CLI `stats` argument parser (shared by main.cpp and unit tests). */
+bool ParseStatsArgs(int argc,
+                    const char* const* argv,
+                    bool& outWatch,
+                    uint32_t& outWatchMs,
+                    bool& outReset,
+                    std::string& outError);
+
 /* Production CLI `tune` argument parser (shared by main.cpp and unit tests). */
 bool ParseTuneArgs(int argc,
                    const char* const* argv,
@@ -126,6 +134,12 @@ bool ParsePresetArgs(int argc,
                      std::string& outError);
 const char* TuningPresetToString(TuningPreset preset);
 void BuildPresetTuning(TuningPreset preset, uint32_t sampleRateHz, NUDDC_TUNING_PARAMS& outParams);
+/* Builds a live preset request while preserving existing TargetAsioCpuIndex (and optional TelemetryMode). */
+void BuildLivePresetRequest(TuningPreset preset,
+                            uint32_t sampleRateHz,
+                            const NUDDC_TUNING_PARAMS& currentTuning,
+                            bool keepTelemetry,
+                            NUDDC_TUNING_PARAMS& outParams);
 uint32_t PresetRecommendedBufferFrames(TuningPreset preset); /* 0 = auto (1024/2048/4096) */
 const char* PresetRecommendedBufferLabel(TuningPreset preset);
 

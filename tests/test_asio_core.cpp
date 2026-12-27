@@ -495,10 +495,11 @@ NUDDC_TEST(RingWriterWraparoundAndBoundsSafety) {
         NUDDC_EXPECT_EQ(v, kCanary);
     }
 
-    /* WriteSilenceToRingForMode (SSE2, SSE2-NT, 0-SIMD) wraparound + >= capacity clamp */
+    /* WriteSilenceToRingForMode (SSE2, SSE2-NT, 0-SIMD, 0-SIMD-NT) wraparound + >= capacity clamp */
     for (uint32_t sm : { static_cast<uint32_t>(NUDDC_SIMD_SSE2),
                          static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT),
-                         static_cast<uint32_t>(NUDDC_SIMD_NOSIMD) }) {
+                         static_cast<uint32_t>(NUDDC_SIMD_NOSIMD),
+                         static_cast<uint32_t>(NUDDC_SIMD_NOSIMD_NT) }) {
         std::fill(ringMem.begin(), ringMem.end(), kCanary);
         WriteSilenceToRingForMode(ring, kCap, 125ULL, 11U, NUDDC_SILENCE_WORD_DSD, sm);
         for (uint32_t i = 0; i < 11U; ++i) {
@@ -1221,7 +1222,7 @@ NUDDC_TEST(NonRunningKernelStatesExitAndFireResetRequest) {
 }
 
 NUDDC_TEST(MmcssAudioThreadSuspendedParksUntilD0EntryResumeOrStop) {
-    /* C-3 S3 2-stage resume verification:
+    /* S3 2-stage resume verification:
      *   Part A: RUNNING -> SUSPENDED parks quietly with 0 kAsioResetRequest and 0 callbacks
      *           until D0Entry transitions SUSPENDED -> READY + SetEvent(hNotify), which then
      *           fires exactly 1 async kAsioResetRequest.
@@ -1644,7 +1645,7 @@ NUDDC_TEST(Buffer8192TargetFillAndCompactRingHeadroom) {
 
 NUDDC_TEST(LockFreeWaitingClearPreservesPrimedBitAndGenFastPath) {
     /*
-     * v1.1.0.8 regression: verify MmcssAudioThread clears NUDDC_PROD_FLAG_WAITING via
+     * Regression: verify MmcssAudioThread clears NUDDC_PROD_FLAG_WAITING via
      * lock-free Release store while preserving NUDDC_PROD_FLAG_PRIMED across wait/wakeup,
      * and wakes promptly on ActiveTuningGen bump.
      */
@@ -1725,7 +1726,7 @@ NUDDC_TEST(LockFreeWaitingClearPreservesPrimedBitAndGenFastPath) {
 
 NUDDC_TEST(ReadInterpolatedPosition10MhzCapExactness) {
     /*
-     * v1.1.0.9 regression: verify 10 MHz fast-path maxExtrapolationTicks cap in
+     * Regression: verify 10 MHz fast-path maxExtrapolationTicks cap in
      * ReadInterpolatedPosition tightly bounds stall runaway across all URB lengths
      * (1..16 ms -> cap = max(2*urbMs, 32) ms) with zero 64-bit runtime division.
      */
@@ -1790,18 +1791,22 @@ NUDDC_TEST(Sse2MonoTemporalPathAndDefaultAsioCpuPinning) {
     }
 
     /* 2. Verify MmcssAudioThread handles RequestedAsioCpu == NUDDC_CPU_UNCHANGED
-          (auto/unpinned when NUDDC_DEFAULT_ASIO_CPU == NUDDC_CPU_UNCHANGED, or pinned
-          to NUDDC_DEFAULT_ASIO_CPU otherwise) and supports live CPU pinning & restore. */
+          (Public Edition generic auto default) and supports live CPU pinning & restore. */
+    static_assert(NUDDC_DEFAULT_ASIO_CPU == NUDDC_CPU_UNCHANGED,
+                  "Public Edition default ASIO CPU policy must remain auto (NUDDC_CPU_UNCHANGED)");
     DWORD_PTR procMask = 0;
     DWORD_PTR sysMask  = 0;
     NUDDC_ASSERT_TRUE(GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != FALSE);
-    bool canPinDefaultCpu = false;
-#if (NUDDC_DEFAULT_ASIO_CPU != NUDDC_CPU_UNCHANGED)
-    if (NUDDC_DEFAULT_ASIO_CPU < static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U)) {
-        canPinDefaultCpu = ((procMask & (static_cast<DWORD_PTR>(1) << NUDDC_DEFAULT_ASIO_CPU)) != 0);
+    /* Pick the lowest allowed CPU bit inside procMask so live pin+unpin always runs,
+       even when the test runner inherits a restricted process affinity mask (e.g. 0xFF0). */
+    uint32_t testPinCpu = 0xFFFFFFFFU;
+    for (uint32_t bit = 0U; bit < static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U); ++bit) {
+        if ((procMask & (static_cast<DWORD_PTR>(1) << bit)) != 0) {
+            testPinCpu = bit;
+            break;
+        }
     }
-#endif
-    const bool canPinCpu0 = ((procMask & static_cast<DWORD_PTR>(1)) != 0);
+    const bool canPinTestCpu = (testPinCpu != 0xFFFFFFFFU);
 
     TestShm shm;
     NUDDC_ASSERT_TRUE(shm.raw != nullptr);
@@ -1826,6 +1831,8 @@ NUDDC_TEST(Sse2MonoTemporalPathAndDefaultAsioCpuPinning) {
     fx.ch0[1] = ch0[1];
     fx.ch1[0] = ch1[0];
     fx.ch1[1] = ch1[1];
+    fx.processAffinityMask = procMask;
+    fx.probeThreadAffinity.store(true, std::memory_order_release);
     g_liveFixture = &fx;
 
     MmcssThreadConfig cfg{};
@@ -1847,19 +1854,19 @@ NUDDC_TEST(Sse2MonoTemporalPathAndDefaultAsioCpuPinning) {
     NUDDC_ASSERT_TRUE(worker.Start(cfg));
 
     const uint64_t tInit = GetTickCount64();
-    while (ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex) == 0xFFFFFFFFU &&
+    while ((ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex) == 0xFFFFFFFFU ||
+            fx.observedThreadAffinityMask.load(std::memory_order_acquire) == 0ULL) &&
            (GetTickCount64() - tInit) < 2000ULL) {
         Sleep(1U);
     }
     const uint32_t initCpu = ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex);
     NUDDC_EXPECT_NE(initCpu, 0xFFFFFFFFU);
-    if (canPinDefaultCpu) {
-        NUDDC_EXPECT_EQ(initCpu, static_cast<uint32_t>(NUDDC_DEFAULT_ASIO_CPU));
-    }
+    /* Auto default leaves process affinity completely untouched on startup */
+    NUDDC_EXPECT_EQ(fx.observedThreadAffinityMask.load(std::memory_order_acquire),
+                    static_cast<uint64_t>(procMask));
 
-    if (canPinCpu0) {
-        fx.processAffinityMask = procMask;
-        fx.probeThreadAffinity.store(true, std::memory_order_release);
+    if (canPinTestCpu) {
+        const uint64_t targetMask = (1ULL << testPinCpu);
 
         auto consumeAndWake = [&]() {
             const uint64_t w = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
@@ -1868,46 +1875,33 @@ NUDDC_TEST(Sse2MonoTemporalPathAndDefaultAsioCpuPinning) {
             SetEvent(hNotify);
         };
 
-        /* Switch live to CPU #0, verify both ActiveAsioCpuIndex and actual OS affinity mask == 1 */
+        /* Switch live to testPinCpu, verify both ActiveAsioCpuIndex and actual OS affinity mask */
         fx.observedThreadAffinityMask.store(0ULL, std::memory_order_release);
-        ShmStoreRelease32(&shm.hdr->Consumer.RequestedAsioCpu, 0U);
+        ShmStoreRelease32(&shm.hdr->Consumer.RequestedAsioCpu, testPinCpu);
         ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 2U);
-        const uint64_t tCpu0 = GetTickCount64();
-        while ((ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex) != 0U ||
-                fx.observedThreadAffinityMask.load(std::memory_order_acquire) != 1ULL) &&
-               (GetTickCount64() - tCpu0) < 2000ULL) {
+        const uint64_t tPin = GetTickCount64();
+        while ((ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex) != testPinCpu ||
+                fx.observedThreadAffinityMask.load(std::memory_order_acquire) != targetMask) &&
+               (GetTickCount64() - tPin) < 2000ULL) {
             consumeAndWake();
             Sleep(1U);
         }
-        NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), 0U);
-        NUDDC_EXPECT_EQ(fx.observedThreadAffinityMask.load(std::memory_order_acquire), 1ULL);
+        NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), testPinCpu);
+        NUDDC_EXPECT_EQ(fx.observedThreadAffinityMask.load(std::memory_order_acquire), targetMask);
 
         /* Switch live back to NUDDC_CPU_UNCHANGED: verify actual OS thread affinity mask restores to procMask */
         fx.observedThreadAffinityMask.store(0ULL, std::memory_order_release);
         ShmStoreRelease32(&shm.hdr->Consumer.RequestedAsioCpu, NUDDC_CPU_UNCHANGED);
         ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 3U);
-        if constexpr (NUDDC_DEFAULT_ASIO_CPU != NUDDC_CPU_UNCHANGED && NUDDC_DEFAULT_ASIO_CPU != 0U) {
-            if (canPinDefaultCpu) {
-                const uint64_t tBack = GetTickCount64();
-                while (ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex) != static_cast<uint32_t>(NUDDC_DEFAULT_ASIO_CPU) &&
-                       (GetTickCount64() - tBack) < 2000ULL) {
-                    consumeAndWake();
-                    Sleep(1U);
-                }
-                NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex),
-                                static_cast<uint32_t>(NUDDC_DEFAULT_ASIO_CPU));
-            }
-        } else {
-            const uint64_t expectedMask = static_cast<uint64_t>(procMask);
-            const uint64_t tUnpin = GetTickCount64();
-            while (fx.observedThreadAffinityMask.load(std::memory_order_acquire) != expectedMask &&
-                   (GetTickCount64() - tUnpin) < 2000ULL) {
-                consumeAndWake();
-                Sleep(1U);
-            }
-            NUDDC_EXPECT_EQ(fx.observedThreadAffinityMask.load(std::memory_order_acquire), expectedMask);
-            NUDDC_EXPECT_NE(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), 0xFFFFFFFFU);
+        const uint64_t expectedMask = static_cast<uint64_t>(procMask);
+        const uint64_t tUnpin = GetTickCount64();
+        while (fx.observedThreadAffinityMask.load(std::memory_order_acquire) != expectedMask &&
+               (GetTickCount64() - tUnpin) < 2000ULL) {
+            consumeAndWake();
+            Sleep(1U);
         }
+        NUDDC_EXPECT_EQ(fx.observedThreadAffinityMask.load(std::memory_order_acquire), expectedMask);
+        NUDDC_EXPECT_NE(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), 0xFFFFFFFFU);
     }
 
     worker.Stop();
@@ -1917,12 +1911,12 @@ NUDDC_TEST(Sse2MonoTemporalPathAndDefaultAsioCpuPinning) {
 
 NUDDC_TEST(HonestAffinityDecisionRespectsHardProcessMask) {
     /*
-     * v1.1.0.14 regression: verify ApplyThreadCpuAffinity decision logic NEVER falls
+     * Regression: verify ApplyThreadCpuAffinity decision logic NEVER falls
      * through to CpuSetOnly (which silently lies about ActiveAsioCpuIndex on Win10)
      * when targetLogicalCpu < maskBits is excluded by hard ProcessAffinityMask.
      */
 
-    /* 1. Exact ProcessGovernor scenario: procMask = 0x04 (CPU #2 only), target = CPU #1 */
+    /* 1. Restricted process affinity mask scenario: procMask = 0x04 (CPU #2 only), target = CPU #1 */
     {
         const CpuAffinityDecision dSelf = ResolveThreadCpuAffinityDecision(
             /*targetLogicalCpu=*/1U,
@@ -2028,7 +2022,7 @@ NUDDC_TEST(HonestAffinityDecisionRespectsHardProcessMask) {
 
 NUDDC_TEST(UserSpaceVirtualLockAndPeTextPinHardening) {
     /*
-     * v1.1.0.15 regression: verify PE .text locator, corrupt-header rejection,
+     * Regression: verify PE .text locator, corrupt-header rejection,
      * TryVirtualLockWithWsExpand, and RefcountedCodePin 0->1->2->1->0 symmetry.
      */
     HMODULE hSelf = GetModuleHandleW(nullptr);
@@ -2143,7 +2137,7 @@ void MockQosProbeBufferSwitch(ASIOInt32 /*doubleBufferIndex*/, ASIOBool /*direct
 
 NUDDC_TEST(PlaybackScopedProcessQosElevatesAndCleanlyRestoresOnStop) {
     /*
-     * v1.1.0.15 regression: verify MmcssAudioThread elevates ProcessMemoryPriority to
+     * Regression: verify MmcssAudioThread elevates ProcessMemoryPriority to
      * MEMORY_PRIORITY_NORMAL (5) + HighQoS while playing and cleanly restores the exact
      * prior ProcessMemoryPriority & resets ProcessPowerThrottling on Stop() (refcount 1 -> 0).
      */
@@ -2249,7 +2243,7 @@ NUDDC_TEST(PlaybackScopedProcessQosElevatesAndCleanlyRestoresOnStop) {
 
 NUDDC_TEST(HardWsMinPrefetchAndPersistentDoubleBufferVaReuse) {
     /*
-     * v1.1.0.16 regression: verify PrefetchVirtualMemory wrapper, HARDWS_MIN_ENABLE
+     * Regression: verify PrefetchVirtualMemory wrapper, HARDWS_MIN_ENABLE
      * working-set expansion (preserving soft max), and PersistentVaBuffer zero-VirtualFree
      * VA reuse across disposeBuffers() -> createBuffers() rate switches.
      */
@@ -2293,7 +2287,8 @@ NUDDC_TEST(HardWsMinPrefetchAndPersistentDoubleBufferVaReuse) {
     NUDDC_ASSERT_TRUE(vaInitial != nullptr);
     NUDDC_EXPECT_EQ(reinterpret_cast<uintptr_t>(vaInitial) & 4095U, static_cast<uintptr_t>(0U));
     NUDDC_EXPECT_EQ(buf.ActiveBytes(), kSize1024);
-    NUDDC_EXPECT_EQ(buf.ReservedBytes(), static_cast<size_t>(20480U));
+    NUDDC_EXPECT_EQ(buf.CommittedBytes(), static_cast<size_t>(20480U));
+    NUDDC_EXPECT_EQ(buf.ReservedBytes(), PersistentVaBuffer::kDefaultReserveBytes);
     NUDDC_EXPECT_TRUE(buf.IsLocked());
     NUDDC_EXPECT_TRUE(TryPrefetchVirtualRange(vaInitial, kSize1024));
 
@@ -2307,12 +2302,13 @@ NUDDC_TEST(HardWsMinPrefetchAndPersistentDoubleBufferVaReuse) {
         }
     }
 
-    /* 2. Simulate disposeBuffers(): VirtualUnlock released, VA & reserved capacity preserved */
+    /* 2. Simulate disposeBuffers(): VirtualUnlock released, VA & reserved/committed capacity preserved */
     buf.ReleaseActiveKeepVa();
     NUDDC_EXPECT_FALSE(buf.IsLocked());
     NUDDC_EXPECT_EQ(buf.ActiveBytes(), static_cast<size_t>(0U));
     NUDDC_EXPECT_EQ(buf.Data(), vaInitial);
-    NUDDC_EXPECT_EQ(buf.ReservedBytes(), static_cast<size_t>(20480U));
+    NUDDC_EXPECT_EQ(buf.CommittedBytes(), static_cast<size_t>(20480U));
+    NUDDC_EXPECT_EQ(buf.ReservedBytes(), PersistentVaBuffer::kDefaultReserveBytes);
 
     /* 3. Simulate next track at smaller/equal buffer size (512 frames + 128B skew = 8,320 B):
           MUST reuse exact same VA (zero VirtualFree TLB shootdown!) and re-lock cleanly. */
@@ -2321,7 +2317,8 @@ NUDDC_TEST(HardWsMinPrefetchAndPersistentDoubleBufferVaReuse) {
     NUDDC_ASSERT_TRUE(buf.Acquire(kSize512));
     NUDDC_EXPECT_EQ(buf.Data(), vaInitial);
     NUDDC_EXPECT_EQ(buf.ActiveBytes(), kSize512);
-    NUDDC_EXPECT_EQ(buf.ReservedBytes(), static_cast<size_t>(20480U));
+    NUDDC_EXPECT_EQ(buf.CommittedBytes(), static_cast<size_t>(20480U));
+    NUDDC_EXPECT_EQ(buf.ReservedBytes(), PersistentVaBuffer::kDefaultReserveBytes);
     NUDDC_EXPECT_TRUE(buf.IsLocked());
     {
         const auto* bytes = static_cast<const uint8_t*>(buf.Data());
@@ -2342,13 +2339,16 @@ NUDDC_TEST(HardWsMinPrefetchAndPersistentDoubleBufferVaReuse) {
         }
     }
 
-    /* 5. Simulate growth to 4096-frame stereo double buffer + 128B skew = 65,664 B (17 pages = 69,632 B) */
+    /* 5. Simulate growth to 4096-frame stereo double buffer + 128B skew = 65,664 B (17 pages = 69,632 B):
+          Fixed 192 KB reservation commits delta pages IN-PLACE at exact same VA! */
     constexpr size_t kSize4096 = 4096U * 4U * 4U + 128U;
     NUDDC_ASSERT_TRUE(buf.Acquire(kSize4096));
     void* const vaGrown = buf.Data();
     NUDDC_ASSERT_TRUE(vaGrown != nullptr);
+    NUDDC_EXPECT_EQ(vaGrown, vaInitial);
     NUDDC_EXPECT_EQ(buf.ActiveBytes(), kSize4096);
-    NUDDC_EXPECT_EQ(buf.ReservedBytes(), static_cast<size_t>(69632U));
+    NUDDC_EXPECT_EQ(buf.CommittedBytes(), static_cast<size_t>(69632U));
+    NUDDC_EXPECT_EQ(buf.ReservedBytes(), PersistentVaBuffer::kDefaultReserveBytes);
     NUDDC_EXPECT_TRUE(buf.IsLocked());
 
     /* 6. Subsequent shrink back to 1024 frames reuses vaGrown without VirtualFree */
@@ -2356,13 +2356,15 @@ NUDDC_TEST(HardWsMinPrefetchAndPersistentDoubleBufferVaReuse) {
     NUDDC_EXPECT_FALSE(buf.IsLocked());
     NUDDC_ASSERT_TRUE(buf.Acquire(kSize1024));
     NUDDC_EXPECT_EQ(buf.Data(), vaGrown);
-    NUDDC_EXPECT_EQ(buf.ReservedBytes(), static_cast<size_t>(69632U));
+    NUDDC_EXPECT_EQ(buf.CommittedBytes(), static_cast<size_t>(69632U));
+    NUDDC_EXPECT_EQ(buf.ReservedBytes(), PersistentVaBuffer::kDefaultReserveBytes);
     NUDDC_EXPECT_TRUE(buf.IsLocked());
 
     /* 7. Simulate Shutdown(): unlocks AND calls VirtualFree(MEM_RELEASE) */
     buf.ReleaseAndFree();
     NUDDC_EXPECT_TRUE(buf.Data() == nullptr);
     NUDDC_EXPECT_EQ(buf.ActiveBytes(), static_cast<size_t>(0U));
+    NUDDC_EXPECT_EQ(buf.CommittedBytes(), static_cast<size_t>(0U));
     NUDDC_EXPECT_EQ(buf.ReservedBytes(), static_cast<size_t>(0U));
     NUDDC_EXPECT_FALSE(buf.IsLocked());
     /* Defensive double-free is a safe no-op */
@@ -2913,7 +2915,7 @@ struct MtaStartStopHarness {
         return ASE_OK;
     }
 
-    /* Mirrors NuddcAsioDriver::start() with the U-P1-3 fix: delegate HasThreadHandle() to Stop(). */
+    /* Mirrors NuddcAsioDriver::start(): delegate HasThreadHandle() to Stop(). */
     ASIOError Start() noexcept {
         if (worker.IsOnWorkerThread()) {
             return ASE_InvalidMode;
@@ -2931,7 +2933,7 @@ struct MtaStartStopHarness {
             }
             (void)Stop();
         } else if (worker.HasThreadHandle()) {
-            /* U-P1-3 fix: recursive Stop() guarantees IOCTL_NUDDC_STOP + needsFormatReapply=true. */
+            /* Recursive Stop() guarantees IOCTL_NUDDC_STOP + needsFormatReapply=true. */
             (void)Stop();
         }
 
@@ -2986,7 +2988,7 @@ void MockMtaRaceBufferSwitch(ASIOInt32 /*doubleBufferIndex*/, ASIOBool /*directP
 }  // namespace
 
 NUDDC_TEST(U_P1_3_MtaStartVsReentrantStopLifecycleAndAtomicLatencyCache) {
-    /* 1. U-P1-3 regression: verify recursive stop() from start() across BOTH MTA race orderings */
+    /* 1. Regression: verify recursive stop() from start() across BOTH MTA race orderings */
     {
         TestShm shm;
         NUDDC_ASSERT_TRUE(shm.raw != nullptr);
@@ -3027,7 +3029,7 @@ NUDDC_TEST(U_P1_3_MtaStartVsReentrantStopLifecycleAndAtomicLatencyCache) {
         harness.triggerReentrantStop.store(false, std::memory_order_release);
         NUDDC_ASSERT_TRUE(harness.Start() == ASE_OK);
 
-        /* Case A: Peer start() wins lifecycleLock AFTER worker cleared running=false (exact U-P1-3 window) */
+        /* Case A: Peer start() wins lifecycleLock AFTER worker cleared running=false */
         for (uint32_t iter = 0U; iter < 4U; ++iter) {
             ResetEvent(harness.hWorkerClearedRunning);
             ResetEvent(harness.hPeerAcquiredLock);
@@ -3091,7 +3093,7 @@ NUDDC_TEST(U_P1_3_MtaStartVsReentrantStopLifecycleAndAtomicLatencyCache) {
         g_mtaHarness = nullptr;
     }
 
-    /* 2. ASIO-OPT-3: Verify lock-free std::atomic<uint32_t> latency cache reads under concurrent updates */
+    /* 2. Verify lock-free std::atomic<uint32_t> latency cache reads under concurrent updates */
     {
         static_assert(std::atomic<uint32_t>::is_always_lock_free,
                       "std::atomic<uint32_t> latency cache must be lock-free");
@@ -3152,7 +3154,7 @@ NUDDC_TEST(U_P1_3_MtaStartVsReentrantStopLifecycleAndAtomicLatencyCache) {
 }
 
 NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufReset) {
-    /* 1. M4: TryVirtualLockRangeWithQuotaFallback locks within existing quota without
+    /* 1. TryVirtualLockRangeWithQuotaFallback locks within existing quota without
           pre-emptively setting HARDWS_MIN_ENABLE, and safely rejects null/zero inputs. */
     {
         NUDDC_EXPECT_FALSE(TryVirtualLockRangeWithQuotaFallback(nullptr, 4096U, 65536U));
@@ -3195,7 +3197,7 @@ NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufRe
         NUDDC_EXPECT_TRUE(VirtualFree(buf, 0U, MEM_RELEASE) != FALSE);
     }
 
-    /* 2. M5: Live URB/Queue/Batch changes emit async kAsioLatenciesChanged off worker thread
+    /* 2. Live URB/Queue/Batch changes emit async kAsioLatenciesChanged off worker thread
           ONLY when notifyLatenciesChanged == true and effective latency actually changed,
           and ActiveTuningGen bump triggers onCheckPrefBufChange promptly. */
     {
@@ -3319,7 +3321,7 @@ NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufRe
         CloseHandle(hNotify);
     }
 
-    /* 3. M6: Pure rate-adaptive buffer reset & HKCU PreferredBufferFrames change decision matrix */
+    /* 3. Pure rate-adaptive buffer reset & HKCU PreferredBufferFrames change decision matrix */
     {
         NUDDC_EXPECT_TRUE(IsRateAdaptivePreferredBufferRegValue(NUDDC_PREF_BUF_AUTO));
         NUDDC_EXPECT_TRUE(IsRateAdaptivePreferredBufferRegValue(NUDDC_PREF_BUF_HARMONIC));
@@ -3370,6 +3372,419 @@ NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufRe
         NUDDC_EXPECT_EQ(rec, 256U);
         NUDDC_EXPECT_TRUE(ShouldRequestResetOnPrefBufRegChange(NUDDC_PREF_BUF_AUTO, 8192U, 48000U, 1024U, rec));
         NUDDC_EXPECT_EQ(rec, 8192U);
+    }
+}
+
+NUDDC_TEST(V121_B6_PersistentVaMonotonicCommitAndObjectCodePin) {
+    /* 1. PersistentVaBuffer: fixed 192 KB MEM_RESERVE + monotonic MEM_COMMIT across
+          1024 -> 2048 -> 4096 -> 7056 -> 8192 frames stereo (+128B skew) with 0 MEM_RELEASE. */
+    {
+        PersistentVaBuffer buf;
+        const uint32_t frameSteps[] = { 1024U, 2048U, 4096U, 7056U, 8192U };
+        void* fixedBase = nullptr;
+        size_t prevCommitted = 0U;
+
+        for (uint32_t frames : frameSteps) {
+            const size_t reqBytes = static_cast<size_t>(frames) * 4U * 4U + 128U;
+            const size_t expCommit = (reqBytes + 4095U) & ~static_cast<size_t>(4095U);
+
+            buf.ReleaseActiveKeepVa();
+            NUDDC_ASSERT_TRUE(buf.Acquire(reqBytes));
+            if (fixedBase == nullptr) {
+                fixedBase = buf.Data();
+                NUDDC_ASSERT_TRUE(fixedBase != nullptr);
+            } else {
+                /* Exact same VA across every upward rate step -> 0 VirtualFree TLB IPIs */
+                NUDDC_EXPECT_EQ(buf.Data(), fixedBase);
+            }
+            NUDDC_EXPECT_EQ(buf.ActiveBytes(), reqBytes);
+            NUDDC_EXPECT_EQ(buf.ReservedBytes(), PersistentVaBuffer::kDefaultReserveBytes);
+            NUDDC_EXPECT_EQ(buf.CommittedBytes(), expCommit);
+            NUDDC_EXPECT_LT(prevCommitted, buf.CommittedBytes());
+            prevCommitted = buf.CommittedBytes();
+
+            /* VirtualQuery verification: committed prefix [0..expCommit) is MEM_COMMIT,
+               uncommitted tail [expCommit..192KB) is MEM_RESERVE. */
+            MEMORY_BASIC_INFORMATION mbiCommit{};
+            NUDDC_ASSERT_TRUE(VirtualQuery(fixedBase, &mbiCommit, sizeof(mbiCommit)) == sizeof(mbiCommit));
+            NUDDC_EXPECT_EQ(mbiCommit.State, static_cast<DWORD>(MEM_COMMIT));
+            NUDDC_EXPECT_EQ(mbiCommit.RegionSize, expCommit);
+
+            const auto* tailPtr = static_cast<const uint8_t*>(fixedBase) + expCommit;
+            MEMORY_BASIC_INFORMATION mbiReserve{};
+            NUDDC_ASSERT_TRUE(VirtualQuery(tailPtr, &mbiReserve, sizeof(mbiReserve)) == sizeof(mbiReserve));
+            NUDDC_EXPECT_EQ(mbiReserve.State, static_cast<DWORD>(MEM_RESERVE));
+            NUDDC_EXPECT_EQ(mbiReserve.RegionSize, PersistentVaBuffer::kDefaultReserveBytes - expCommit);
+
+            /* Touch last active byte to confirm newly committed delta pages are RW */
+            auto* bytes = static_cast<uint8_t*>(fixedBase);
+            NUDDC_EXPECT_EQ(bytes[reqBytes - 1U], static_cast<uint8_t>(0U));
+            bytes[reqBytes - 1U] = 0x5AU;
+        }
+
+        /* 2. >192 KB fallback allocates exact rounded size cleanly and commits all pages */
+        constexpr size_t kOver192Kb = static_cast<size_t>(256U) * 1024U;
+        NUDDC_ASSERT_TRUE(buf.Acquire(kOver192Kb));
+        void* const bigBase = buf.Data();
+        NUDDC_ASSERT_TRUE(bigBase != nullptr);
+        NUDDC_EXPECT_EQ(buf.ReservedBytes(), kOver192Kb);
+        NUDDC_EXPECT_EQ(buf.CommittedBytes(), kOver192Kb);
+        NUDDC_EXPECT_EQ(buf.ActiveBytes(), kOver192Kb);
+        {
+            MEMORY_BASIC_INFORMATION mbiBig{};
+            NUDDC_ASSERT_TRUE(VirtualQuery(bigBase, &mbiBig, sizeof(mbiBig)) == sizeof(mbiBig));
+            NUDDC_EXPECT_EQ(mbiBig.State, static_cast<DWORD>(MEM_COMMIT));
+            NUDDC_EXPECT_GE(mbiBig.RegionSize, kOver192Kb);
+        }
+
+        /* 3. ReleaseAndFree returns VA to MEM_FREE and zeroes all size counters */
+        buf.ReleaseAndFree();
+        NUDDC_EXPECT_TRUE(buf.Data() == nullptr);
+        NUDDC_EXPECT_EQ(buf.ActiveBytes(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(buf.CommittedBytes(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(buf.ReservedBytes(), static_cast<size_t>(0U));
+        {
+            MEMORY_BASIC_INFORMATION mbiFree{};
+            NUDDC_ASSERT_TRUE(VirtualQuery(bigBase, &mbiFree, sizeof(mbiFree)) == sizeof(mbiFree));
+            NUDDC_EXPECT_EQ(mbiFree.State, static_cast<DWORD>(MEM_FREE));
+        }
+    }
+
+    /* 4. PersistentObjectAndCodePin: idempotent across disposeBuffers() -> createBuffers(),
+          clean explicit Release() idempotence, and automatic destructor release on abandon. */
+    {
+        HMODULE hSelf = GetModuleHandleW(nullptr);
+        NUDDC_ASSERT_TRUE(hSelf != nullptr);
+
+        void* objPage = AllocAlignedHeap(4096U, 64U);
+        NUDDC_ASSERT_TRUE(objPage != nullptr);
+        std::memset(objPage, 0x33, 4096U);
+
+        RefcountedCodePin localCodePin;
+        NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 0U);
+
+        {
+            PersistentObjectAndCodePin pins(localCodePin);
+            NUDDC_EXPECT_FALSE(pins.IsObjectLocked());
+            NUDDC_EXPECT_FALSE(pins.IsCodePinned());
+
+            /* Initial createBuffers() acquires both pins */
+            pins.Acquire(objPage, 4096U, hSelf);
+            NUDDC_EXPECT_TRUE(pins.IsObjectLocked());
+            NUDDC_EXPECT_TRUE(pins.IsCodePinned());
+            NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 1U);
+
+            /* Subsequent rate switches (disposeBuffers() kept pins -> createBuffers() re-Acquire):
+               strictly idempotent, refCount stays 1 (0 PE re-parse / 0 ref leak). */
+            pins.Acquire(objPage, 4096U, hSelf);
+            pins.Acquire(objPage, 4096U, hSelf);
+            NUDDC_EXPECT_TRUE(pins.IsObjectLocked());
+            NUDDC_EXPECT_TRUE(pins.IsCodePinned());
+            NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 1U);
+
+            /* Explicit Shutdown() / disconnect Release() drops both pins cleanly */
+            pins.Release();
+            NUDDC_EXPECT_FALSE(pins.IsObjectLocked());
+            NUDDC_EXPECT_FALSE(pins.IsCodePinned());
+            NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 0U);
+
+            /* Double Release() is strictly idempotent (no underflow / no double unlock) */
+            pins.Release();
+            NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 0U);
+
+            /* Re-acquire and exit scope without calling Release() (host destroys without dispose):
+               destructor must cleanly release both pins. */
+            pins.Acquire(objPage, 4096U, hSelf);
+            NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 1U);
+        }
+
+        NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 0U);
+        NUDDC_EXPECT_FALSE(localCodePin.IsPinned());
+        FreeAlignedHeap(objPage);
+    }
+}
+
+NUDDC_TEST(V121_A4_PreResumeAffinityPinAndGenericAutoPolicy) {
+    DWORD_PTR procMask = 0;
+    DWORD_PTR sysMask  = 0;
+    NUDDC_ASSERT_TRUE(GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != FALSE);
+    NUDDC_ASSERT_TRUE(procMask != 0);
+
+    /* Pick a logical CPU guaranteed present in this process's affinity mask */
+    const uint32_t allowedCpu = LowestAllowedCpuInMask(static_cast<uint64_t>(procMask));
+
+    TestShm shm;
+    NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+    HANDLE hNotify = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    NUDDC_ASSERT_TRUE(hNotify != nullptr);
+
+    constexpr uint32_t kBlockFrames = 256U;
+    std::vector<int32_t> buf0L(kBlockFrames, 0), buf1L(kBlockFrames, 0);
+    std::vector<int32_t> buf0R(kBlockFrames, 0), buf1R(kBlockFrames, 0);
+
+    /* Part A: Explicit target CPU is pre-pinned BEFORE ResumeThread() */
+    {
+        MmcssAudioThread worker;
+        LiveHostFixture fx{};
+        fx.thread              = &worker;
+        fx.ch0[0]              = buf0L.data();
+        fx.ch0[1]              = buf1L.data();
+        fx.ch1[0]              = buf0R.data();
+        fx.ch1[1]              = buf1R.data();
+        fx.blockFrames         = kBlockFrames;
+        fx.processAffinityMask = procMask;
+        fx.probeThreadAffinity.store(true, std::memory_order_release);
+        g_liveFixture = &fx;
+
+        ShmStoreRelease32(&shm.hdr->Consumer.StreamState, NUDDC_STATE_RUNNING);
+        ShmStoreRelease32(&shm.hdr->Consumer.RequestedAsioCpu, allowedCpu);
+        ShmStoreRelease32(&shm.hdr->Producer.ActiveAsioCpuIndex, 0xFFFFFFFFU);
+
+        MmcssThreadConfig cfg{};
+        cfg.shmHeader              = shm.hdr;
+        cfg.ringBase               = shm.ring;
+        cfg.ringCapacityFrames     = NUDDC_RING_CAPACITY_FRAMES;
+        cfg.asioBufferFrames       = kBlockFrames;
+        cfg.sampleRateHz           = 48000U;
+        cfg.initialUrbMs           = 4U;
+        cfg.hNotifyEvent           = hNotify;
+        cfg.channelBuffers[0][0]   = buf0L.data();
+        cfg.channelBuffers[0][1]   = buf1L.data();
+        cfg.channelBuffers[1][0]   = buf0R.data();
+        cfg.channelBuffers[1][1]   = buf1R.data();
+        cfg.callbacks.bufferSwitch = &MockBufferSwitch;
+        cfg.interleaveFn           = &InterleavePcmS32_Sse2;
+
+        NUDDC_ASSERT_TRUE(worker.Start(cfg));
+        const uint64_t t0 = GetTickCount64();
+        while (fx.callbacksFired.load(std::memory_order_acquire) == 0U &&
+               (GetTickCount64() - t0) < 2000ULL) {
+            Sleep(1U);
+        }
+        NUDDC_EXPECT_GE(fx.callbacksFired.load(std::memory_order_acquire), 1U);
+        NUDDC_EXPECT_EQ(fx.observedThreadAffinityMask.load(std::memory_order_acquire),
+                        (1ULL << allowedCpu));
+        NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), allowedCpu);
+
+        worker.Stop();
+        g_liveFixture = nullptr;
+    }
+
+    /* Part B: Generic Public Edition default (auto / NUDDC_CPU_UNCHANGED) must NOT hardcode a core */
+    {
+        static_assert(NUDDC_DEFAULT_ASIO_CPU == NUDDC_CPU_UNCHANGED,
+                      "Public Edition default ASIO CPU policy must remain auto (NUDDC_CPU_UNCHANGED)");
+
+        MmcssAudioThread worker;
+        LiveHostFixture fx{};
+        fx.thread              = &worker;
+        fx.ch0[0]              = buf0L.data();
+        fx.ch0[1]              = buf1L.data();
+        fx.ch1[0]              = buf0R.data();
+        fx.ch1[1]              = buf1R.data();
+        fx.blockFrames         = kBlockFrames;
+        fx.processAffinityMask = procMask;
+        fx.probeThreadAffinity.store(true, std::memory_order_release);
+        g_liveFixture = &fx;
+
+        ShmStoreRelease64(&shm.hdr->Producer.WriteFrameIndex, 0ULL);
+        ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, 0ULL);
+        ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, 0ULL);
+        ShmStoreRelease32(&shm.hdr->Consumer.StreamState, NUDDC_STATE_RUNNING);
+        ShmStoreRelease32(&shm.hdr->Consumer.RequestedAsioCpu, NUDDC_CPU_UNCHANGED);
+        ShmStoreRelease32(&shm.hdr->Producer.ActiveAsioCpuIndex, 0xFFFFFFFFU);
+
+        MmcssThreadConfig cfg{};
+        cfg.shmHeader              = shm.hdr;
+        cfg.ringBase               = shm.ring;
+        cfg.ringCapacityFrames     = NUDDC_RING_CAPACITY_FRAMES;
+        cfg.asioBufferFrames       = kBlockFrames;
+        cfg.sampleRateHz           = 48000U;
+        cfg.initialUrbMs           = 4U;
+        cfg.hNotifyEvent           = hNotify;
+        cfg.channelBuffers[0][0]   = buf0L.data();
+        cfg.channelBuffers[0][1]   = buf1L.data();
+        cfg.channelBuffers[1][0]   = buf0R.data();
+        cfg.channelBuffers[1][1]   = buf1R.data();
+        cfg.callbacks.bufferSwitch = &MockBufferSwitch;
+        cfg.interleaveFn           = &InterleavePcmS32_Sse2;
+
+        NUDDC_ASSERT_TRUE(worker.Start(cfg));
+        const uint64_t t0 = GetTickCount64();
+        while (fx.callbacksFired.load(std::memory_order_acquire) == 0U &&
+               (GetTickCount64() - t0) < 2000ULL) {
+            Sleep(1U);
+        }
+        NUDDC_EXPECT_GE(fx.callbacksFired.load(std::memory_order_acquire), 1U);
+        NUDDC_EXPECT_EQ(fx.observedThreadAffinityMask.load(std::memory_order_acquire),
+                        static_cast<uint64_t>(procMask));
+        NUDDC_EXPECT_NE(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), 0xFFFFFFFFU);
+
+        worker.Stop();
+        g_liveFixture = nullptr;
+    }
+
+    /* Part C: Invalid Start() config returns false cleanly without leaking thread handles */
+    {
+        MmcssAudioThread worker;
+        MmcssThreadConfig badCfg{};
+        badCfg.shmHeader = shm.hdr;
+        badCfg.ringBase  = shm.ring;
+        NUDDC_EXPECT_FALSE(worker.Start(badCfg));
+        NUDDC_EXPECT_FALSE(worker.IsRunning());
+        NUDDC_EXPECT_FALSE(worker.HasThreadHandle());
+    }
+
+    CloseHandle(hNotify);
+}
+
+namespace {
+
+struct ExternalRunningFlagFixture {
+    MmcssAudioThread*     worker = nullptr;
+    std::atomic<bool>     ownerRunning{false};
+    std::atomic<bool>     sawRunningOnFirstSwitch{false};
+    std::atomic<uint32_t> switches{0U};
+};
+
+ExternalRunningFlagFixture* g_extRunFixture = nullptr;
+
+void MockExternalRunningFlagSwitch(ASIOInt32 /*doubleBufferIndex*/, ASIOBool /*directProcess*/) {
+    ExternalRunningFlagFixture* fx = g_extRunFixture;
+    if (fx == nullptr) {
+        return;
+    }
+    if (fx->switches.fetch_add(1U, std::memory_order_acq_rel) == 0U) {
+        fx->sawRunningOnFirstSwitch.store(
+            fx->ownerRunning.load(std::memory_order_acquire),
+            std::memory_order_release);
+        /* Simulate re-entrant stop() clearing ownerRunning on the very first callback */
+        fx->ownerRunning.store(false, std::memory_order_release);
+        if (fx->worker != nullptr) {
+            fx->worker->RequestAsyncStop();
+        }
+    }
+}
+
+}  // namespace
+
+NUDDC_TEST(AuditFixes_ExternalRunningFlagStartupRaceAndQpcEdgeCases) {
+    /* 1. externalRunningFlag is published BEFORE ResumeThread() so the very first
+          bufferSwitch() observes true, and a re-entrant clear to false inside that
+          first callback is NEVER clobbered back to true when Start() returns. */
+    {
+        TestShm shm;
+        NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+        HANDLE hNotify = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        NUDDC_ASSERT_TRUE(hNotify != nullptr);
+
+        constexpr uint32_t kBlockFrames = 256U;
+        std::vector<int32_t> b0L(kBlockFrames, 0), b1L(kBlockFrames, 0);
+        std::vector<int32_t> b0R(kBlockFrames, 0), b1R(kBlockFrames, 0);
+
+        MmcssAudioThread worker;
+        ExternalRunningFlagFixture fx{};
+        fx.worker = &worker;
+        g_extRunFixture = &fx;
+
+        MmcssThreadConfig cfg{};
+        cfg.shmHeader              = shm.hdr;
+        cfg.ringBase               = shm.ring;
+        cfg.ringCapacityFrames     = NUDDC_RING_CAPACITY_FRAMES;
+        cfg.asioBufferFrames       = kBlockFrames;
+        cfg.sampleRateHz           = 48000U;
+        cfg.initialUrbMs           = 4U;
+        cfg.hNotifyEvent           = hNotify;
+        cfg.channelBuffers[0][0]   = b0L.data();
+        cfg.channelBuffers[0][1]   = b1L.data();
+        cfg.channelBuffers[1][0]   = b0R.data();
+        cfg.channelBuffers[1][1]   = b1R.data();
+        cfg.callbacks.bufferSwitch = &MockExternalRunningFlagSwitch;
+        cfg.interleaveFn           = &InterleavePcmS32_Sse2;
+        cfg.externalRunningFlag    = &fx.ownerRunning;
+
+        NUDDC_ASSERT_TRUE(worker.Start(cfg));
+        const uint64_t t0 = GetTickCount64();
+        while (worker.IsRunning() && (GetTickCount64() - t0) < 2000ULL) {
+            Sleep(1U);
+        }
+        worker.Stop();
+
+        NUDDC_EXPECT_GE(fx.switches.load(std::memory_order_acquire), 1U);
+        NUDDC_EXPECT_TRUE(fx.sawRunningOnFirstSwitch.load(std::memory_order_acquire));
+        NUDDC_EXPECT_FALSE(fx.ownerRunning.load(std::memory_order_acquire));
+
+        /* Invalid Start() config must leave externalRunningFlag untouched (false) */
+        MmcssThreadConfig badCfg{};
+        badCfg.externalRunningFlag = &fx.ownerRunning;
+        NUDDC_EXPECT_FALSE(worker.Start(badCfg));
+        NUDDC_EXPECT_FALSE(fx.ownerRunning.load(std::memory_order_acquire));
+
+        g_extRunFixture = nullptr;
+        CloseHandle(hNotify);
+    }
+
+    /* 2. ReadInterpolatedPosition: tiny synthetic qpcFreq (< 1000/32) where
+          maxExtrapolationTicks rounds to 0 must STILL clamp extraFrames <= 32 ms
+          and never overflow, and Stop() must clear cached QPC frequency. */
+    {
+        TestShm shmLowFreq;
+        NUDDC_ASSERT_TRUE(shmLowFreq.raw != nullptr);
+        shmLowFreq.hdr->Meta.QpcFrequencyHz = 10ULL; /* maxExtrapolationTicks = (10*32)/1000 == 0 */
+        ShmStoreRelease32(&shmLowFreq.hdr->Consumer.ActiveUrbMs, 4U);
+        ShmStoreRelease64(&shmLowFreq.hdr->Consumer.PresentedFrames, 5000ULL);
+        ShmStoreRelease64(&shmLowFreq.hdr->Consumer.LastDpcQpcTicks, 1ULL);
+        ShmStoreRelease32(&shmLowFreq.hdr->Consumer.TimingSeq, 2U);
+
+        MmcssAudioThread tracker;
+        const TimingSnapshot snapLow = tracker.ReadInterpolatedPosition(shmLowFreq.hdr, 48000U);
+        const uint64_t maxExtra48k = (32ULL * 48000ULL) / 1000ULL;
+        NUDDC_EXPECT_GE(snapLow.samplePosition, 5000ULL);
+        NUDDC_EXPECT_LE(snapLow.samplePosition, 5000ULL + maxExtra48k);
+
+        /* Verify Stop() clears m_cachedQpcFreqHz so a subsequent shm with different freq is respected */
+        TestShm shmNormal;
+        NUDDC_ASSERT_TRUE(shmNormal.raw != nullptr);
+        shmNormal.hdr->Meta.QpcFrequencyHz = 10000000ULL;
+        HANDLE hNotify = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        NUDDC_ASSERT_TRUE(hNotify != nullptr);
+        int32_t b0L[64]{}, b1L[64]{}, b0R[64]{}, b1R[64]{};
+        MmcssThreadConfig cfg{};
+        cfg.shmHeader              = shmNormal.hdr;
+        cfg.ringBase               = shmNormal.ring;
+        cfg.ringCapacityFrames     = NUDDC_RING_CAPACITY_FRAMES;
+        cfg.asioBufferFrames       = 64U;
+        cfg.sampleRateHz           = 48000U;
+        cfg.initialUrbMs           = 4U;
+        cfg.hNotifyEvent           = hNotify;
+        cfg.channelBuffers[0][0]   = b0L;
+        cfg.channelBuffers[0][1]   = b1L;
+        cfg.channelBuffers[1][0]   = b0R;
+        cfg.channelBuffers[1][1]   = b1R;
+        cfg.callbacks.bufferSwitch = [](ASIOInt32, ASIOBool) {};
+        cfg.interleaveFn           = &InterleavePcmS32_Sse2;
+
+        NUDDC_ASSERT_TRUE(tracker.Start(cfg));
+        tracker.Stop();
+        tracker.ResetPositionTracking();
+
+        const TimingSnapshot snapAfterStop = tracker.ReadInterpolatedPosition(shmLowFreq.hdr, 48000U);
+        NUDDC_EXPECT_GE(snapAfterStop.samplePosition, 5000ULL);
+        NUDDC_EXPECT_LE(snapAfterStop.samplePosition, 5000ULL + maxExtra48k);
+        CloseHandle(hNotify);
+    }
+
+    /* 3. Pure scalar null/null path writes exact zeros and preserves guard canaries */
+    {
+        std::vector<int32_t> dst(13U * 2U + 8U, kCanary);
+        InterleavePcmS32_Scalar(dst.data() + 4, nullptr, nullptr, 13U);
+        for (size_t i = 0U; i < 4U; ++i) {
+            NUDDC_EXPECT_EQ(dst[i], kCanary);
+            NUDDC_EXPECT_EQ(dst[4U + 26U + i], kCanary);
+        }
+        for (size_t i = 0U; i < 26U; ++i) {
+            NUDDC_EXPECT_EQ(dst[4U + i], 0);
+        }
     }
 }
 

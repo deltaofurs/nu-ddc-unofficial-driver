@@ -57,7 +57,7 @@ $cscArgs.Add('/platform:x64')
 $cscArgs.Add('/optimize+')
 if ($EmitSymbols) {
     if (-not (Test-Path -LiteralPath $symDir)) {
-        New-Item -ItemType Directory -Force -Path $symDir | Out-Null
+        [void][System.IO.Directory]::CreateDirectory($symDir)
     }
     $cscArgs.Add('/debug:pdbonly')
     $cscArgs.Add(("/pdb:{0}" -f $outPdb))
@@ -103,17 +103,39 @@ if ($RunSelfTest) {
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding  = [System.Text.Encoding]::UTF8
 
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $outTask = $proc.StandardOutput.ReadToEndAsync()
-    $errTask = $proc.StandardError.ReadToEndAsync()
-    $proc.WaitForExit()
-    $stRc = $proc.ExitCode
-    $stdOut = $outTask.GetAwaiter().GetResult()
-    $stdErr = $errTask.GetAwaiter().GetResult()
-    $proc.Dispose()
+    $proc = $null
+    $stRc = -1
+    $stdOut = ''
+    $stdErr = ''
+    $timedOut = $false
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $proc) {
+            throw "Failed to launch self-test process: $outExe"
+        }
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(60000)) {
+            $timedOut = $true
+            try { $proc.Kill() } catch {}
+            try { [void]$proc.WaitForExit(3000) } catch {}
+        } else {
+            $proc.WaitForExit()
+            $stRc = $proc.ExitCode
+        }
+        try { if ($outTask.Wait(3000)) { $stdOut = $outTask.Result } } catch {}
+        try { if ($errTask.Wait(3000)) { $stdErr = $errTask.Result } } catch {}
+    } finally {
+        if ($null -ne $proc) {
+            $proc.Dispose()
+        }
+    }
 
     if ($stdOut) { Write-Host $stdOut.TrimEnd() }
     if ($stdErr) { Write-Host $stdErr.TrimEnd() -ForegroundColor Red }
+    if ($timedOut) {
+        throw "NuddcPanel.exe --self-test timed out after 60 seconds (possible modal window hang)."
+    }
     if ($stRc -ne 0) {
         throw "NuddcPanel.exe --self-test failed with exit code $stRc"
     }

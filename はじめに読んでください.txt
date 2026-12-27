@@ -1,5 +1,5 @@
 ======================================================================
-  NU-DDC 非公式カスタムドライバ (v1.2.0 Public Edition)
+  NU-DDC 非公式カスタムドライバ (v1.2.1 Public Edition)
   はじめに必ずお読みください
 ======================================================================
 
@@ -78,6 +78,6 @@
 ----------------------------------------------------------------------
 ■ 商標・ライセンス
 ----------------------------------------------------------------------
-- License: GNU General Public License v3.0 (LICENSE.txt を参照)
+- License: GNU General Public License v3.0 (同梱の LICENSE / LICENSE.txt を参照)
 - ASIO is a registered trademark of Steinberg Media Technologies GmbH.
 - 詳しい使い方・全15項目の説明・Q&Aは README.md をご覧ください。

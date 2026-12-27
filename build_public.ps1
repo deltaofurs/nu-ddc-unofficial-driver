@@ -4,7 +4,7 @@
 .SYNOPSIS
     Clean build, full QA gate, disposable test-signing (zero LocalMachine pollution;
     private key immediately shredded), and release ZIP generator for
-    NU-DDC Unofficial Minimal Driver v1.2.0 (Public Edition).
+    NU-DDC Unofficial Minimal Driver v1.2.1 (Public Edition).
 .PARAMETER AsioSdkDir
     Path to unpacked Steinberg ASIO SDK (must contain common\iasiodrv.h).
 .PARAMETER Clean
@@ -12,8 +12,8 @@
 .PARAMETER CreateDisposableSignedRelease
     Generate a one-time disposable RSA-2048/SHA-256 test certificate, sign binaries
     and Win10/Win11 catalogs, immediately destroy the private key, and emit:
-      - release\NU-DDC_Unofficial_Driver_v1.2.0_win64.zip
-      - release\NU-DDC_Unofficial_Driver_v1.2.0_source.zip
+      - release\NU-DDC_Unofficial_Driver_v1.2.1_win64.zip
+      - release\NU-DDC_Unofficial_Driver_v1.2.1_source.zip
       - release\SHA256SUMS.txt
 .NOTES
     Windows PowerShell 5.1 compatible. UTF-8 with BOM (references Japanese README filename).
@@ -24,7 +24,8 @@ param(
     [string]$AsioSdkDir = '',
     [switch]$Clean,
     [switch]$CreateDisposableSignedRelease,
-    [string]$ReleaseVersion = '1.2.0'
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string]$ReleaseVersion = '1.2.1'
 )
 
 Set-StrictMode -Version Latest
@@ -46,7 +47,18 @@ function Write-Step { param([string]$Msg) Write-Host "`n=== $Msg ===" -Foregroun
 
 function Invoke-Checked {
     param([string]$FilePath, [string[]]$Arguments)
-    Write-Host ">> `"$FilePath`" $($Arguments -join ' ')" -ForegroundColor DarkGray
+    $displayArgs = New-Object System.Collections.Generic.List[string]
+    $redactNext = $false
+    foreach ($a in $Arguments) {
+        if ($redactNext) {
+            $displayArgs.Add('***')
+            $redactNext = $false
+        } else {
+            $displayArgs.Add($a)
+            if ($a -ieq '/p') { $redactNext = $true }
+        }
+    }
+    Write-Host ">> `"$FilePath`" $($displayArgs -join ' ')" -ForegroundColor DarkGray
     & $FilePath @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Command failed (exit $LASTEXITCODE): $FilePath" }
 }
@@ -54,10 +66,14 @@ function Invoke-Checked {
 function Find-VS2022 {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found: $vswhere" }
-    $p = & $vswhere -version '[17.0,18.0)' -products * -requires Microsoft.Component.MSBuild -latest -property installationPath
-    if (-not $p) { $p = & $vswhere -products * -requires Microsoft.Component.MSBuild -latest -property installationPath }
+    $p = @(& $vswhere -version '[17.0,18.0)' -products * -requires Microsoft.Component.MSBuild -latest -property installationPath) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    if (-not $p) {
+        $p = @(& $vswhere -products * -requires Microsoft.Component.MSBuild -latest -property installationPath) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    }
     if (-not $p) { throw 'Visual Studio 2022 with MSBuild not found.' }
-    return $p.Trim()
+    return ([string]$p).Trim()
 }
 
 function Find-WdkTool {
@@ -90,7 +106,12 @@ if (-not (Test-Path -LiteralPath $ctest)) {
     if ($ctestCmd) { $ctest = $ctestCmd.Source }
     else { throw 'ctest.exe not found (install Visual Studio CMake tools or add standalone CMake to PATH).' }
 }
-$dumpbin   = (Get-ChildItem (Join-Path $vsInstall 'VC\Tools\MSVC') -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1).FullName
+$dumpbinItem = Get-ChildItem -LiteralPath (Join-Path $vsInstall 'VC\Tools\MSVC') -Recurse -Filter 'dumpbin.exe' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match 'Hostx64\\x64' } |
+    Sort-Object FullName -Descending |
+    Select-Object -First 1
+if ($null -eq $dumpbinItem) { throw "dumpbin.exe (Hostx64\x64) not found under $vsInstall\VC\Tools\MSVC" }
+$dumpbin   = $dumpbinItem.FullName
 $inf2cat   = Find-WdkTool -SubDir 'bin' -RelPaths @('x86\inf2cat.exe', 'x64\inf2cat.exe')
 $signtool  = Find-WdkTool -SubDir 'bin' -RelPaths @('x64\signtool.exe', 'x86\signtool.exe')
 $infverif  = Find-WdkTool -SubDir 'Tools' -RelPaths @('x64\infverif.exe', 'x86\infverif.exe')
@@ -103,7 +124,7 @@ if ($Clean) {
         if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
     }
 }
-New-Item -ItemType Directory -Force -Path $BuildRoot | Out-Null
+[void][System.IO.Directory]::CreateDirectory($BuildRoot)
 
 # 1. Build kernel drivers (x64 Release)
 Write-Step '1/7 Building Kernel Drivers (nuddc_drv.sys & nuddc_ks.sys)'
@@ -133,6 +154,7 @@ Invoke-Checked $ctest @('--test-dir', $x64Build, '-C', 'Release', '--output-on-f
 
 # 4. Build WPF GUI (/debug- clean binary) & run --self-test
 Write-Step '4/7 Building WPF Control Panel (gui\NuddcPanel.exe) & Self-Test'
+$global:LASTEXITCODE = 0
 & (Join-Path $RepoRoot 'gui\build_gui.ps1') -RunSelfTest
 if ($LASTEXITCODE -ne 0) { throw "GUI build/self-test failed (exit $LASTEXITCODE)" }
 $exeGui = Join-Path $RepoRoot 'gui\NuddcPanel.exe'
@@ -149,10 +171,13 @@ foreach ($inf in @($infDirect, $infHybrid, $infKs)) {
 Invoke-Checked $apival @("-DriverPackagePath:$sysParent", "-SupportedApiXmlFiles:$uniXml")
 Invoke-Checked $apival @("-DriverPackagePath:$sysKs", "-SupportedApiXmlFiles:$uniXml")
 
-# 6. Public Release Hygiene Gates (Static CRT, Zero Path Leakage, VersionInfo)
+# 6. Public Release Hygiene Gates (Static CRT, Zero Path Leakage, VersionInfo, INF/Script Parity)
 Write-Step '6/7 Running Public Release Hygiene Gates (Static CRT / Zero Path Leak / VersionInfo)'
 foreach ($uBin in @($dllAsio64, $dllAsio32, $exeCtl)) {
     $deps = (& $dumpbin /dependents $uBin 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $deps -notmatch '(?i)Image has the following dependencies:') {
+        throw ("dumpbin /dependents failed (exit {0}) for {1}:`n{2}" -f $LASTEXITCODE, (Split-Path -Leaf $uBin), $deps)
+    }
     if ($deps -match '(?i)(VCRUNTIME140|MSVCP140|CONCRT140)') {
         throw ("Dynamic VC++ runtime dependency detected in {0}:`n{1}" -f (Split-Path -Leaf $uBin), $deps)
     }
@@ -160,9 +185,11 @@ foreach ($uBin in @($dllAsio64, $dllAsio32, $exeCtl)) {
 }
 
 $allBins = @($sysParent, $sysKs, $dllAsio64, $dllAsio32, $exeCtl, $exeGui)
+$expectedFileVer = $ReleaseVersion + '.0'
+$expectedFileVerPattern = '^' + [regex]::Escape($expectedFileVer) + '$'
 foreach ($b in $allBins) {
     $vi = (Get-Item -LiteralPath $b).VersionInfo
-    if ($vi.FileVersion -notmatch '^1\.2\.0\.0' -or $vi.CompanyName -ne 'NU-DDC Unofficial Driver Project') {
+    if ($vi.FileVersion -notmatch $expectedFileVerPattern -or $vi.CompanyName -ne 'NU-DDC Unofficial Driver Project') {
         throw ("VersionInfo mismatch in {0}: FileVer='{1}', Company='{2}'" -f (Split-Path -Leaf $b), $vi.FileVersion, $vi.CompanyName)
     }
     $bytes = [System.IO.File]::ReadAllBytes($b)
@@ -177,6 +204,29 @@ foreach ($b in $allBins) {
     Write-Host ("[OK] Clean binary verified (v{0}, 0 path leaks): {1}" -f $vi.FileVersion, (Split-Path -Leaf $b)) -ForegroundColor Green
 }
 
+# Verify INF DriverVer, script version constant, and strict 7-bit ASCII on scripts\*.ps1
+$infVerRegex = '(?im)^\s*DriverVer\s*=\s*\d{2}/\d{2}/\d{4}\s*,\s*' + [regex]::Escape($expectedFileVer) + '\s*$'
+foreach ($inf in @($infDirect, $infHybrid, $infKs)) {
+    $infText = [System.IO.File]::ReadAllText($inf)
+    if ($infText -notmatch $infVerRegex) {
+        throw ("INF DriverVer mismatch in {0} (expected {1})" -f (Split-Path -Leaf $inf), $expectedFileVer)
+    }
+}
+$commonPsPath = Join-Path $RepoRoot 'scripts\_nuddc_public_common.ps1'
+$commonVerRegex = '(?m)^\s*\$script:NuddcPublicVersion\s*=\s*''' + [regex]::Escape($expectedFileVer) + ''''
+if ([System.IO.File]::ReadAllText($commonPsPath) -notmatch $commonVerRegex) {
+    throw ("scripts\_nuddc_public_common.ps1 NuddcPublicVersion mismatch (expected {0})" -f $expectedFileVer)
+}
+foreach ($psFile in @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'scripts') -Filter '*.ps1' -File)) {
+    $psBytes = [System.IO.File]::ReadAllBytes($psFile.FullName)
+    foreach ($pb in $psBytes) {
+        if ($pb -ge 0x80) {
+            throw ("Non-ASCII byte (0x{0:X2}) detected in scripts\{1}" -f $pb, $psFile.Name)
+        }
+    }
+}
+Write-Host ("[OK] INF DriverVer, script version (v{0}), and scripts\*.ps1 7-bit ASCII verified." -f $expectedFileVer) -ForegroundColor Green
+
 if (-not $CreateDisposableSignedRelease) {
     Write-Host "`n[PASS] Clean public build & all QA gates PASSED (no signed ZIP requested)." -ForegroundColor Green
     exit 0
@@ -184,7 +234,7 @@ if (-not $CreateDisposableSignedRelease) {
 
 # 7. Disposable One-Time Test Signing (Zero LocalMachine Store Pollution; Private Key Immediately Destroyed)
 Write-Step '7/7 Creating Disposable Test-Signed Release ZIP + GPLv3 Source ZIP + SHA256SUMS'
-New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+[void][System.IO.Directory]::CreateDirectory($ReleaseDir)
 
 $stageRoot  = Join-Path $BuildRoot '_release_stage'
 $distRoot   = Join-Path $stageRoot ("NU-DDC_Unofficial_Driver_v{0}_win64" -f $ReleaseVersion)
@@ -192,11 +242,11 @@ $srcStage   = Join-Path $stageRoot ("NU-DDC_Unofficial_Driver_v{0}_source" -f $R
 $tmpCertDir = Join-Path $BuildRoot '_disposable_cert'
 if (Test-Path -LiteralPath $stageRoot)  { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
 if (Test-Path -LiteralPath $tmpCertDir) { Remove-Item -LiteralPath $tmpCertDir -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $distRoot, $srcStage, $tmpCertDir | Out-Null
+foreach ($d in @($distRoot, $srcStage, $tmpCertDir)) { [void][System.IO.Directory]::CreateDirectory($d) }
 
 $pfxPath  = Join-Path $tmpCertDir 'disposable_key.pfx'
 $cerPath  = Join-Path $distRoot 'cert\nuddc_public_test.cer'
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $cerPath) | Out-Null
+[void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $cerPath))
 
 $certSubject = "CN=NUDDC-Unofficial-PublicTest-v$ReleaseVersion"
 $pfxPassStr  = [Guid]::NewGuid().ToString('N') + 'A1!'
@@ -205,7 +255,7 @@ $createdThumb = ''
 
 try {
     # Create temporary RSA-2048/SHA256 cert in CurrentUser\My (never touches LocalMachine),
-    # export PFX + public CER, then IMMEDIATELY remove from CurrentUser\My!
+    # export PFX + public CER, then IMMEDIATELY remove cert AND CNG private key from CurrentUser\My!
     $cert = New-SelfSignedCertificate `
         -Type CodeSigningCert `
         -Subject $certSubject `
@@ -217,10 +267,14 @@ try {
         -NotBefore (Get-Date).AddDays(-2) `
         -NotAfter (Get-Date).AddYears(10)
     $createdThumb = $cert.Thumbprint
-    Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pfxSecPass | Out-Null
-    Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
-    Remove-Item -LiteralPath ("Cert:\CurrentUser\My\{0}" -f $createdThumb) -Force
-    Write-Host ("[OK] Disposable cert exported & removed from CurrentUser\My (Thumbprint={0})" -f $createdThumb) -ForegroundColor Green
+    try {
+        Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pfxSecPass | Out-Null
+        Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
+    } finally {
+        $cert.Dispose()
+    }
+    Remove-Item -LiteralPath ("Cert:\CurrentUser\My\{0}" -f $createdThumb) -DeleteKey -Force
+    Write-Host ("[OK] Disposable cert & CNG private key exported & removed from CurrentUser\My (Thumbprint={0})" -f $createdThumb) -ForegroundColor Green
 
     function Sign-WithPfx {
         param([string]$FilePath)
@@ -230,7 +284,7 @@ try {
     # Sign shared binaries once (identical SHA-256 across Direct and Hybrid)
     $signedBinDir = Join-Path $BuildRoot '_signed_bins'
     if (Test-Path -LiteralPath $signedBinDir) { Remove-Item -LiteralPath $signedBinDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $signedBinDir | Out-Null
+    [void][System.IO.Directory]::CreateDirectory($signedBinDir)
 
     $sParent = Join-Path $signedBinDir 'nuddc_drv.sys'
     $sKs     = Join-Path $signedBinDir 'nuddc_ks.sys'
@@ -239,12 +293,12 @@ try {
     $sCtl    = Join-Path $signedBinDir 'nuddc-ctl.exe'
     $sGui    = Join-Path $signedBinDir 'NuddcPanel.exe'
 
-    Copy-Item $sysParent $sParent -Force
-    Copy-Item $sysKs     $sKs     -Force
-    Copy-Item $dllAsio64 $sAsio64 -Force
-    Copy-Item $dllAsio32 $sAsio32 -Force
-    Copy-Item $exeCtl    $sCtl    -Force
-    Copy-Item $exeGui    $sGui    -Force
+    Copy-Item -LiteralPath $sysParent -Destination $sParent -Force
+    Copy-Item -LiteralPath $sysKs     -Destination $sKs     -Force
+    Copy-Item -LiteralPath $dllAsio64 -Destination $sAsio64 -Force
+    Copy-Item -LiteralPath $dllAsio32 -Destination $sAsio32 -Force
+    Copy-Item -LiteralPath $exeCtl    -Destination $sCtl    -Force
+    Copy-Item -LiteralPath $exeGui    -Destination $sGui    -Force
 
     foreach ($f in @($sParent, $sKs, $sAsio64, $sAsio32, $sCtl, $sGui)) {
         Sign-WithPfx -FilePath $f
@@ -258,21 +312,21 @@ try {
     $stKs     = Join-Path $BuildRoot '_cat_ks'
     foreach ($d in @($stDirect, $stHybrid, $stKs)) {
         if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
-        New-Item -ItemType Directory -Force -Path $d | Out-Null
+        [void][System.IO.Directory]::CreateDirectory($d)
     }
 
-    Copy-Item $sParent   (Join-Path $stDirect 'nuddc_drv.sys') -Force
-    Copy-Item $infDirect (Join-Path $stDirect 'nuddc_direct.inf') -Force
+    Copy-Item -LiteralPath $sParent   -Destination (Join-Path $stDirect 'nuddc_drv.sys') -Force
+    Copy-Item -LiteralPath $infDirect -Destination (Join-Path $stDirect 'nuddc_direct.inf') -Force
     Invoke-Checked $inf2cat @("/driver:$stDirect", $osList, '/uselocaltime')
     Sign-WithPfx -FilePath (Join-Path $stDirect 'nuddc_direct.cat')
 
-    Copy-Item $sParent   (Join-Path $stHybrid 'nuddc_drv.sys') -Force
-    Copy-Item $infHybrid (Join-Path $stHybrid 'nuddc_hybrid.inf') -Force
+    Copy-Item -LiteralPath $sParent   -Destination (Join-Path $stHybrid 'nuddc_drv.sys') -Force
+    Copy-Item -LiteralPath $infHybrid -Destination (Join-Path $stHybrid 'nuddc_hybrid.inf') -Force
     Invoke-Checked $inf2cat @("/driver:$stHybrid", $osList, '/uselocaltime')
     Sign-WithPfx -FilePath (Join-Path $stHybrid 'nuddc_hybrid.cat')
 
-    Copy-Item $sKs   (Join-Path $stKs 'nuddc_ks.sys') -Force
-    Copy-Item $infKs (Join-Path $stKs 'nuddc_ks.inf') -Force
+    Copy-Item -LiteralPath $sKs   -Destination (Join-Path $stKs 'nuddc_ks.sys') -Force
+    Copy-Item -LiteralPath $infKs -Destination (Join-Path $stKs 'nuddc_ks.inf') -Force
     Invoke-Checked $inf2cat @("/driver:$stKs", $osList, '/uselocaltime')
     Sign-WithPfx -FilePath (Join-Path $stKs 'nuddc_ks.cat')
 
@@ -282,44 +336,53 @@ try {
     $dstGui     = Join-Path $distRoot 'gui'
     $dstScripts = Join-Path $distRoot 'scripts'
     $dstDocs    = Join-Path $distRoot 'docs'
-    New-Item -ItemType Directory -Force -Path $dstDirect, $dstHybrid, $dstGui, $dstScripts, $dstDocs | Out-Null
+    foreach ($d in @($dstDirect, $dstHybrid, $dstGui, $dstScripts, $dstDocs)) { [void][System.IO.Directory]::CreateDirectory($d) }
 
     foreach ($f in @('nuddc_drv.sys', 'nuddc_direct.inf', 'nuddc_direct.cat')) {
-        Copy-Item (Join-Path $stDirect $f) (Join-Path $dstDirect $f) -Force
+        Copy-Item -LiteralPath (Join-Path $stDirect $f) -Destination (Join-Path $dstDirect $f) -Force
     }
     foreach ($f in @($sAsio64, $sAsio32, $sCtl)) {
-        Copy-Item $f (Join-Path $dstDirect (Split-Path -Leaf $f)) -Force
-        Copy-Item $f (Join-Path $dstHybrid (Split-Path -Leaf $f)) -Force
+        Copy-Item -LiteralPath $f -Destination (Join-Path $dstDirect (Split-Path -Leaf $f)) -Force
+        Copy-Item -LiteralPath $f -Destination (Join-Path $dstHybrid (Split-Path -Leaf $f)) -Force
     }
     foreach ($f in @('nuddc_drv.sys', 'nuddc_hybrid.inf', 'nuddc_hybrid.cat')) {
-        Copy-Item (Join-Path $stHybrid $f) (Join-Path $dstHybrid $f) -Force
+        Copy-Item -LiteralPath (Join-Path $stHybrid $f) -Destination (Join-Path $dstHybrid $f) -Force
     }
     foreach ($f in @('nuddc_ks.sys', 'nuddc_ks.inf', 'nuddc_ks.cat')) {
-        Copy-Item (Join-Path $stKs $f) (Join-Path $dstHybrid $f) -Force
+        Copy-Item -LiteralPath (Join-Path $stKs $f) -Destination (Join-Path $dstHybrid $f) -Force
     }
 
-    Copy-Item $sGui (Join-Path $dstGui 'NuddcPanel.exe') -Force
-    Copy-Item (Join-Path $RepoRoot 'scripts\*') $dstScripts -Force
-    if (Test-Path -LiteralPath (Join-Path $RepoRoot 'docs\images')) {
-        Copy-Item (Join-Path $RepoRoot 'docs\images') (Join-Path $dstDocs 'images') -Recurse -Force
+    Copy-Item -LiteralPath $sGui -Destination (Join-Path $dstGui 'NuddcPanel.exe') -Force
+    Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'scripts') -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dstScripts $_.Name) -Force
     }
-    Copy-Item (Join-Path $RepoRoot 'LICENSE') (Join-Path $distRoot 'LICENSE.txt') -Force
-    Copy-Item (Join-Path $RepoRoot 'THIRD_PARTY_NOTICES.txt') (Join-Path $distRoot 'THIRD_PARTY_NOTICES.txt') -Force
-    Copy-Item (Join-Path $RepoRoot 'README.md') (Join-Path $distRoot 'README.md') -Force
-    Copy-Item (Join-Path $RepoRoot 'はじめに読んでください.txt') (Join-Path $distRoot 'はじめに読んでください.txt') -Force
+    $docsImagesSrc = Join-Path $RepoRoot 'docs\images'
+    if (Test-Path -LiteralPath $docsImagesSrc -PathType Container) {
+        Copy-Item -LiteralPath $docsImagesSrc -Destination (Join-Path $dstDocs 'images') -Recurse -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination (Join-Path $distRoot 'LICENSE.txt') -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'THIRD_PARTY_NOTICES.txt') -Destination (Join-Path $distRoot 'THIRD_PARTY_NOTICES.txt') -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'README.md') -Destination (Join-Path $distRoot 'README.md') -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'CHANGELOG.md') -Destination (Join-Path $distRoot 'CHANGELOG.md') -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'はじめに読んでください.txt') -Destination (Join-Path $distRoot 'はじめに読んでください.txt') -Force
     Get-ChildItem -LiteralPath $RepoRoot -Filter '*.cmd' -File | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $distRoot $_.Name) -Force
     }
 
     # Assemble clean GPLv3 source archive layout (ZERO binaries, ZERO asiosdk, ZERO personal files)
     foreach ($sub in @('driver', 'driver_ks', 'asio', 'ctl', 'include', 'inf', 'tests', 'scripts', 'docs')) {
-        Copy-Item -Path (Join-Path $RepoRoot $sub) -Destination (Join-Path $srcStage $sub) -Recurse -Force
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $sub) -Destination (Join-Path $srcStage $sub) -Recurse -Force
     }
-    New-Item -ItemType Directory -Force -Path (Join-Path $srcStage 'gui') | Out-Null
-    Copy-Item (Join-Path $RepoRoot 'gui\NuddcPanel.cs') (Join-Path $srcStage 'gui\NuddcPanel.cs') -Force
-    Copy-Item (Join-Path $RepoRoot 'gui\build_gui.ps1') (Join-Path $srcStage 'gui\build_gui.ps1') -Force
-    foreach ($rf in @('LICENSE', 'THIRD_PARTY_NOTICES.txt', 'README.md', 'BUILDING.md', 'はじめに読んでください.txt', 'CMakeLists.txt', 'CMakePresets.json', '.gitignore', 'build_public.ps1')) {
-        Copy-Item (Join-Path $RepoRoot $rf) (Join-Path $srcStage $rf) -Force
+    # Strip locally unpacked third-party Steinberg ASIO SDK if present under default path (asio\third_party\asiosdk)
+    $stagedAsioThirdParty = Join-Path $srcStage 'asio\third_party'
+    if (Test-Path -LiteralPath $stagedAsioThirdParty) {
+        Remove-Item -LiteralPath $stagedAsioThirdParty -Recurse -Force
+    }
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $srcStage 'gui'))
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'gui\NuddcPanel.cs') -Destination (Join-Path $srcStage 'gui\NuddcPanel.cs') -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'gui\build_gui.ps1') -Destination (Join-Path $srcStage 'gui\build_gui.ps1') -Force
+    foreach ($rf in @('LICENSE', 'THIRD_PARTY_NOTICES.txt', 'README.md', 'CHANGELOG.md', 'BUILDING.md', 'はじめに読んでください.txt', 'CMakeLists.txt', 'CMakePresets.json', '.gitattributes', '.gitignore', 'build_public.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $rf) -Destination (Join-Path $srcStage $rf) -Force
     }
     Get-ChildItem -LiteralPath $RepoRoot -Filter '*.cmd' -File | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $srcStage $_.Name) -Force
@@ -377,18 +440,17 @@ try {
     Write-Host "`n=== RELEASE ARTIFACTS GENERATED ===" -ForegroundColor Green
     Get-ChildItem -LiteralPath $ReleaseDir -File | Select-Object Name, @{N='SizeKB';E={[math]::Round($_.Length/1KB,1)}} | Format-Table -AutoSize
 } finally {
-    # Permanently shred disposable PFX private key and remove any leftover CurrentUser cert
+    # Permanently shred disposable PFX private key and remove any leftover CurrentUser cert + CNG key
     if ($createdThumb) {
         $rem = Get-Item -LiteralPath ("Cert:\CurrentUser\My\{0}" -f $createdThumb) -ErrorAction SilentlyContinue
-        if ($rem) { Remove-Item -LiteralPath $rem.PSPath -Force -ErrorAction SilentlyContinue }
+        if ($rem) { Remove-Item -LiteralPath $rem.PSPath -DeleteKey -Force -ErrorAction SilentlyContinue }
     }
     if (Test-Path -LiteralPath $pfxPath) {
         try {
             $len = (Get-Item -LiteralPath $pfxPath).Length
             $rnd = New-Object byte[] ([Math]::Max(4096, $len))
             $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-            $rng.GetBytes($rnd)
-            $rng.Dispose()
+            try { $rng.GetBytes($rnd) } finally { $rng.Dispose() }
             [System.IO.File]::WriteAllBytes($pfxPath, $rnd)
         } catch {}
         Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue

@@ -98,8 +98,8 @@ bool ParseUint32Strict(const std::string& text, uint32_t& outVal) {
     }
     errno = 0;
     char* end = nullptr;
-    unsigned long parsed = std::strtoul(text.c_str(), &end, 10);
-    if (errno == ERANGE || end == text.c_str() || *end != '\0') {
+    unsigned long long parsed = std::strtoull(text.c_str(), &end, 10);
+    if (errno == ERANGE || end == text.c_str() || *end != '\0' || parsed > 0xFFFFFFFFULL) {
         return false;
     }
     outVal = static_cast<uint32_t>(parsed);
@@ -126,7 +126,7 @@ std::string DiagnoseMissingInterface(uint32_t deviceIndex) {
             wchar_t instanceId[256] = {};
             if (SetupDiGetDeviceInstanceIdW(
                     usbInfo, &devData, instanceId,
-                    static_cast<DWORD>(_countof(instanceId)), nullptr) == FALSE) {
+                    static_cast<DWORD>(_countof(instanceId) - 1U), nullptr) == FALSE) {
                 continue;
             }
             if (!ContainsAsciiCaseInsensitive(instanceId, L"VID_20B1&PID_3066")) {
@@ -142,7 +142,7 @@ std::string DiagnoseMissingInterface(uint32_t deviceIndex) {
             if (SetupDiGetDeviceRegistryPropertyW(
                     usbInfo, &devData, SPDRP_SERVICE, &regType,
                     reinterpret_cast<PBYTE>(svcBuf),
-                    static_cast<DWORD>(sizeof(svcBuf)), nullptr) != FALSE &&
+                    static_cast<DWORD>(sizeof(svcBuf) - sizeof(wchar_t)), nullptr) != FALSE &&
                 svcBuf[0] != L'\0') {
                 serviceName = WideToUtf8(svcBuf);
             }
@@ -339,14 +339,15 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
     DWORD requiredSize = 0;
     SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, nullptr, 0, &requiredSize, nullptr);
     const DWORD sizeErr = GetLastError();
-    if (requiredSize == 0 || sizeErr != ERROR_INSUFFICIENT_BUFFER) {
+    if (requiredSize < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) ||
+        sizeErr != ERROR_INSUFFICIENT_BUFFER) {
         lastWin32Error_ = sizeErr;
         SetupDiDestroyDeviceInfoList(devInfo);
         outError = "SetupDiGetDeviceInterfaceDetailW(size) failed: " + FormatWin32Error(sizeErr);
         return false;
     }
 
-    std::vector<uint8_t> detailBuf(requiredSize, 0);
+    std::vector<uint8_t> detailBuf(static_cast<size_t>(requiredSize) + sizeof(wchar_t), 0);
     auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
     detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
 
@@ -1030,6 +1031,64 @@ std::string ExtFlagsToString(uint16_t extFlags) {
     return out;
 }
 
+bool ParseStatsArgs(int argc,
+                    const char* const* argv,
+                    bool& outWatch,
+                    uint32_t& outWatchMs,
+                    bool& outReset,
+                    std::string& outError) {
+    outWatch = false;
+    outWatchMs = 1000U;
+    outReset = false;
+    outError.clear();
+
+    if (argc < 0 || (argc > 0 && argv == nullptr)) {
+        outError = "Invalid stats argument array.";
+        return false;
+    }
+
+    bool watch = false;
+    uint32_t watchMs = 1000U;
+    bool reset = false;
+
+    for (int i = 0; i < argc; ++i) {
+        const char* arg = argv[i];
+        if (arg == nullptr) {
+            outError = "Null stats argument.";
+            return false;
+        }
+        if (std::strcmp(arg, "--watch") == 0) {
+            watch = true;
+            if (i + 1 < argc) {
+                const char* next = argv[i + 1];
+                if (next == nullptr) {
+                    outError = "Null stats argument.";
+                    return false;
+                }
+                if (!(next[0] == '-' && next[1] == '-')) {
+                    uint32_t parsedMs = 0U;
+                    if (!ParseUint32Strict(next, parsedMs) || parsedMs < 50U || parsedMs > 60000U) {
+                        outError = "--watch interval must be 50..60000 ms.";
+                        return false;
+                    }
+                    watchMs = parsedMs;
+                    ++i;
+                }
+            }
+        } else if (std::strcmp(arg, "--reset") == 0) {
+            reset = true;
+        } else {
+            outError = std::string("Unknown stats option: ") + arg;
+            return false;
+        }
+    }
+
+    outWatch = watch;
+    outWatchMs = watchMs;
+    outReset = reset;
+    return true;
+}
+
 bool ParseTuneArgs(int argc,
                    const char* const* argv,
                    NUDDC_TUNING_PARAMS& inOutParams,
@@ -1039,11 +1098,25 @@ bool ParseTuneArgs(int argc,
     outModified = false;
     outTouchedAsioOnly = false;
     outError.clear();
-    inOutParams.ExtFlags = static_cast<uint16_t>(
-        inOutParams.ExtFlags & static_cast<uint16_t>(~NUDDC_EXT_REQ_PREROLL_EXPLICIT));
+
+    if (argc < 0 || (argc > 0 && argv == nullptr)) {
+        outError = "Invalid tune argument array.";
+        return false;
+    }
+
+    NUDDC_TUNING_PARAMS working = inOutParams;
+    working.ExtFlags = static_cast<uint16_t>(
+        (working.ExtFlags & NUDDC_EXT_REQ_MASK) &
+        static_cast<uint16_t>(~NUDDC_EXT_REQ_PREROLL_EXPLICIT));
+    bool modified = false;
+    bool touchedAsioOnly = false;
 
     for (int i = 0; i < argc; ++i) {
         const char* opt = argv[i];
+        if (opt == nullptr) {
+            outError = "Null tune argument.";
+            return false;
+        }
         auto needVal = [&](const char*& val) -> bool {
             if (i + 1 >= argc || argv[i + 1] == nullptr) {
                 outError = std::string("Missing value for ") + opt;
@@ -1063,8 +1136,8 @@ bool ParseTuneArgs(int argc,
                 outError = "--urb must be 1, 2, 4, 8, or 16.";
                 return false;
             }
-            inOutParams.UrbMs = num;
-            outModified = true;
+            working.UrbMs = num;
+            modified = true;
         } else if (std::strcmp(opt, "--queue") == 0) {
             if (!needVal(val)) return false;
             if (!ParseUint32Strict(val, num) ||
@@ -1072,56 +1145,56 @@ bool ParseTuneArgs(int argc,
                 outError = "--queue must be 2..6.";
                 return false;
             }
-            inOutParams.UrbQueueCount = num;
-            outModified = true;
+            working.UrbQueueCount = num;
+            modified = true;
         } else if (std::strcmp(opt, "--zerocopy") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "0") || EqI(val, "off") || EqI(val, "copy")) {
-                inOutParams.ZeroCopyMode = 0U;
+                working.ZeroCopyMode = 0U;
             } else if (EqI(val, "1") || EqI(val, "on") || EqI(val, "zerocopy")) {
-                inOutParams.ZeroCopyMode = 1U;
+                working.ZeroCopyMode = 1U;
             } else {
                 outError = "--zerocopy must be 0 or 1.";
                 return false;
             }
-            outModified = true;
+            modified = true;
         } else if (std::strcmp(opt, "--fb-urb") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "auto") || std::strcmp(val, "0") == 0) {
-                inOutParams.FbUrbMs = NUDDC_FB_URB_MS_AUTO;
+                working.FbUrbMs = NUDDC_FB_URB_MS_AUTO;
             } else if (ParseUint32Strict(val, num) && (num == 4U || num == 8U || num == 16U)) {
-                inOutParams.FbUrbMs = num;
+                working.FbUrbMs = num;
             } else {
                 outError = "--fb-urb must be 0 (auto), 4, 8, or 16.";
                 return false;
             }
-            outModified = true;
+            modified = true;
         } else if (std::strcmp(opt, "--fb-align") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "0") || EqI(val, "off") || EqI(val, "asap")) {
-                inOutParams.FbPhaseAlign = 0U;
+                working.FbPhaseAlign = 0U;
             } else if (EqI(val, "1") || EqI(val, "on") || EqI(val, "explicit")) {
-                inOutParams.FbPhaseAlign = 1U;
+                working.FbPhaseAlign = 1U;
             } else {
                 outError = "--fb-align must be 0 or 1.";
                 return false;
             }
-            outModified = true;
+            modified = true;
         } else if (std::strcmp(opt, "--fb-filter") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "legacy") || std::strcmp(val, "0") == 0 || EqI(val, "1st")) {
-                inOutParams.FeedbackFilterMode = NUDDC_FB_FILTER_LEGACY_1ST;
+                working.FeedbackFilterMode = NUDDC_FB_FILTER_LEGACY_1ST;
             } else if (EqI(val, "ultra-pure") || EqI(val, "ultrapure") ||
                        std::strcmp(val, "1") == 0 || EqI(val, "2nd")) {
-                inOutParams.FeedbackFilterMode = NUDDC_FB_FILTER_ULTRAPURE_2;
+                working.FeedbackFilterMode = NUDDC_FB_FILTER_ULTRAPURE_2;
             } else {
                 outError = "--fb-filter must be 'legacy' or 'ultra-pure'.";
                 return false;
             }
-            outModified = true;
+            modified = true;
         } else if (std::strcmp(opt, "--fb-sparse") == 0) {
             if (!needVal(val)) return false;
-            uint16_t reqBits = static_cast<uint16_t>(inOutParams.ExtFlags & NUDDC_EXT_REQ_MASK);
+            uint16_t reqBits = static_cast<uint16_t>(working.ExtFlags & NUDDC_EXT_REQ_MASK);
             if (EqI(val, "0") || EqI(val, "off") || EqI(val, "contiguous")) {
                 reqBits = static_cast<uint16_t>(reqBits & ~NUDDC_EXT_REQ_FB_SPARSE_1PKT);
             } else if (EqI(val, "1") || EqI(val, "on") || EqI(val, "sparse")) {
@@ -1130,11 +1203,11 @@ bool ParseTuneArgs(int argc,
                 outError = "--fb-sparse must be 0 or 1.";
                 return false;
             }
-            inOutParams.ExtFlags = reqBits;
-            outModified = true;
+            working.ExtFlags = reqBits;
+            modified = true;
         } else if (std::strcmp(opt, "--chained-mdl") == 0) {
             if (!needVal(val)) return false;
-            uint16_t reqBits = static_cast<uint16_t>(inOutParams.ExtFlags & NUDDC_EXT_REQ_MASK);
+            uint16_t reqBits = static_cast<uint16_t>(working.ExtFlags & NUDDC_EXT_REQ_MASK);
             if (EqI(val, "0") || EqI(val, "off")) {
                 reqBits = static_cast<uint16_t>(reqBits & ~NUDDC_EXT_REQ_CHAINED_MDL);
             } else if (EqI(val, "1") || EqI(val, "on")) {
@@ -1143,11 +1216,11 @@ bool ParseTuneArgs(int argc,
                 outError = "--chained-mdl must be 0 or 1.";
                 return false;
             }
-            inOutParams.ExtFlags = reqBits;
-            outModified = true;
+            working.ExtFlags = reqBits;
+            modified = true;
         } else if (std::strcmp(opt, "--ppm-cache") == 0) {
             if (!needVal(val)) return false;
-            uint16_t reqBits = static_cast<uint16_t>(inOutParams.ExtFlags & NUDDC_EXT_REQ_MASK);
+            uint16_t reqBits = static_cast<uint16_t>(working.ExtFlags & NUDDC_EXT_REQ_MASK);
             if (EqI(val, "0") || EqI(val, "off")) {
                 reqBits = static_cast<uint16_t>(reqBits & ~NUDDC_EXT_REQ_PPM_CACHE);
             } else if (EqI(val, "1") || EqI(val, "on")) {
@@ -1156,8 +1229,8 @@ bool ParseTuneArgs(int argc,
                 outError = "--ppm-cache must be 0 or 1.";
                 return false;
             }
-            inOutParams.ExtFlags = reqBits;
-            outModified = true;
+            working.ExtFlags = reqBits;
+            modified = true;
         } else if (std::strcmp(opt, "--preroll") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "off")) {
@@ -1169,24 +1242,24 @@ bool ParseTuneArgs(int argc,
                 outError = msg;
                 return false;
             }
-            inOutParams.RateChangePrerollMs = static_cast<uint16_t>(num);
-            inOutParams.ExtFlags = static_cast<uint16_t>(
-                (inOutParams.ExtFlags & NUDDC_EXT_REQ_MASK) | NUDDC_EXT_REQ_PREROLL_EXPLICIT);
-            outModified = true;
+            working.RateChangePrerollMs = static_cast<uint16_t>(num);
+            working.ExtFlags = static_cast<uint16_t>(
+                (working.ExtFlags & NUDDC_EXT_REQ_MASK) | NUDDC_EXT_REQ_PREROLL_EXPLICIT);
+            modified = true;
         } else if (std::strcmp(opt, "--pacing") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "ds") || EqI(val, "delta-sigma") || std::strcmp(val, "0") == 0) {
-                inOutParams.PacingMode = NUDDC_PACING_DELTA_SIGMA_1ST;
+                working.PacingMode = NUDDC_PACING_DELTA_SIGMA_1ST;
             } else if (EqI(val, "simple") || std::strcmp(val, "1") == 0) {
-                inOutParams.PacingMode = NUDDC_PACING_SIMPLE_CHUNK;
+                working.PacingMode = NUDDC_PACING_SIMPLE_CHUNK;
             } else if (EqI(val, "blk16") || EqI(val, "infra-blk16") ||
                        EqI(val, "infra_blk16") || std::strcmp(val, "2") == 0) {
-                inOutParams.PacingMode = NUDDC_PACING_INFRA_BLK16;
+                working.PacingMode = NUDDC_PACING_INFRA_BLK16;
             } else {
                 outError = "--pacing must be 'ds', 'simple', or 'blk16'.";
                 return false;
             }
-            outModified = true;
+            modified = true;
         } else if (std::strcmp(opt, "--capture") == 0) {
             if (!needVal(val)) return false;
             if (!ParseUint32Strict(val, num) ||
@@ -1194,8 +1267,8 @@ bool ParseTuneArgs(int argc,
                 outError = "--capture must be 1..16.";
                 return false;
             }
-            inOutParams.FeedbackCaptureFrames = num;
-            outModified = true;
+            working.FeedbackCaptureFrames = num;
+            modified = true;
         } else if (std::strcmp(opt, "--k") == 0) {
             if (!needVal(val)) return false;
             if (!ParseUint32Strict(val, num) || num > NUDDC_MAX_IIR_SHIFT_K) {
@@ -1205,19 +1278,19 @@ bool ParseTuneArgs(int argc,
                 outError = msg;
                 return false;
             }
-            inOutParams.FeedbackIirShiftK = num;
-            outModified = true;
+            working.FeedbackIirShiftK = num;
+            modified = true;
         } else if (std::strcmp(opt, "--start") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "explicit") || std::strcmp(val, "0") == 0) {
-                inOutParams.StartMode = NUDDC_START_EXPLICIT_FRAME;
+                working.StartMode = NUDDC_START_EXPLICIT_FRAME;
             } else if (EqI(val, "asap") || std::strcmp(val, "1") == 0) {
-                inOutParams.StartMode = NUDDC_START_ASAP;
+                working.StartMode = NUDDC_START_ASAP;
             } else {
                 outError = "--start must be 'explicit' or 'asap'.";
                 return false;
             }
-            outModified = true;
+            modified = true;
         } else if (std::strcmp(opt, "--margin") == 0) {
             if (!needVal(val)) return false;
             if (!ParseUint32Strict(val, num) ||
@@ -1225,25 +1298,25 @@ bool ParseTuneArgs(int argc,
                 outError = "--margin must be 2..16.";
                 return false;
             }
-            inOutParams.StartMarginFrames = num;
-            outModified = true;
+            working.StartMarginFrames = num;
+            modified = true;
         } else if (std::strcmp(opt, "--ep0-poll") == 0) {
             if (!needVal(val)) return false;
             if (!ParseUint32Strict(val, num) || num != 0U) {
                 outError = "--ep0-poll has been removed (EP0 is always silent: 0).";
                 return false;
             }
-            inOutParams.DebugEp0PollMs = 0U;
-            outModified = true;
+            working.DebugEp0PollMs = 0U;
+            modified = true;
         } else if (std::strcmp(opt, "--asio-cpu") == 0) {
             if (!needVal(val)) return false;
             const uint32_t maxCpu = GetMaxAsioCpuIndex();
             if (EqI(val, "default") || EqI(val, "auto")) {
-                inOutParams.TargetAsioCpuIndex = NUDDC_CPU_UNCHANGED;
+                working.TargetAsioCpuIndex = NUDDC_CPU_UNCHANGED;
             } else if (EqI(val, "keep") || EqI(val, "unchanged")) {
-                /* Preserve current inOutParams.TargetAsioCpuIndex without altering pin/auto state */
+                /* Preserve current TargetAsioCpuIndex without altering pin/auto state */
             } else if (ParseUint32Strict(val, num) && num <= maxCpu) {
-                inOutParams.TargetAsioCpuIndex = num;
+                working.TargetAsioCpuIndex = num;
             } else {
                 char msg[96]{};
                 std::snprintf(msg, sizeof(msg),
@@ -1251,31 +1324,31 @@ bool ParseTuneArgs(int argc,
                 outError = msg;
                 return false;
             }
-            outModified = true;
-            outTouchedAsioOnly = true;
+            modified = true;
+            touchedAsioOnly = true;
         } else if (std::strcmp(opt, "--simd") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "sse2") || std::strcmp(val, "0") == 0) {
-                inOutParams.AsioSimdMode = NUDDC_SIMD_SSE2;
+                working.AsioSimdMode = NUDDC_SIMD_SSE2;
             } else if (EqI(val, "avx2") || std::strcmp(val, "1") == 0) {
-                inOutParams.AsioSimdMode = NUDDC_SIMD_AVX2;
+                working.AsioSimdMode = NUDDC_SIMD_AVX2;
             } else if (EqI(val, "sse2-nt") || EqI(val, "sse2_nt") ||
                        EqI(val, "sse2nt") || std::strcmp(val, "2") == 0) {
-                inOutParams.AsioSimdMode = NUDDC_SIMD_SSE2_NT;
+                working.AsioSimdMode = NUDDC_SIMD_SSE2_NT;
             } else if (EqI(val, "no-simd") || EqI(val, "no_simd") ||
                        EqI(val, "nosimd") || EqI(val, "0-simd") ||
                        EqI(val, "scalar") || std::strcmp(val, "3") == 0) {
-                inOutParams.AsioSimdMode = NUDDC_SIMD_NOSIMD;
+                working.AsioSimdMode = NUDDC_SIMD_NOSIMD;
             } else if (EqI(val, "no-simd-nt") || EqI(val, "nosimd-nt") ||
                        EqI(val, "no_simd_nt") || EqI(val, "0-simd-nt") ||
                        EqI(val, "movnti") || std::strcmp(val, "4") == 0) {
-                inOutParams.AsioSimdMode = NUDDC_SIMD_NOSIMD_NT;
+                working.AsioSimdMode = NUDDC_SIMD_NOSIMD_NT;
             } else {
                 outError = "--simd must be 'sse2', 'avx2', 'sse2-nt', 'no-simd', or 'no-simd-nt'.";
                 return false;
             }
-            outModified = true;
-            outTouchedAsioOnly = true;
+            modified = true;
+            touchedAsioOnly = true;
         } else if (std::strcmp(opt, "--batch") == 0) {
             if (!needVal(val)) return false;
             uint32_t batchCode = NUDDC_ASIO_BATCH_1X;
@@ -1291,26 +1364,30 @@ bool ParseTuneArgs(int argc,
                 outError = "--batch must be 1, 2, 4, or 8 (or 1x, 2x, 4x, 8x).";
                 return false;
             }
-            const uint16_t reqBits = static_cast<uint16_t>(inOutParams.ExtFlags & NUDDC_EXT_REQ_MASK);
-            inOutParams.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(reqBits, batchCode);
-            outModified = true;
-            outTouchedAsioOnly = true;
+            const uint16_t reqBits = static_cast<uint16_t>(working.ExtFlags & NUDDC_EXT_REQ_MASK);
+            working.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(reqBits, batchCode);
+            modified = true;
+            touchedAsioOnly = true;
         } else if (std::strcmp(opt, "--telem") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "0") || EqI(val, "silent") || EqI(val, "off")) {
-                inOutParams.TelemetryMode = NUDDC_TELEM_SILENT;
+                working.TelemetryMode = NUDDC_TELEM_SILENT;
             } else if (EqI(val, "1") || EqI(val, "full") || EqI(val, "on")) {
-                inOutParams.TelemetryMode = NUDDC_TELEM_FULL;
+                working.TelemetryMode = NUDDC_TELEM_FULL;
             } else {
                 outError = "--telem must be 0 or 1.";
                 return false;
             }
-            outModified = true;
+            modified = true;
         } else {
             outError = std::string("Unknown tune option: ") + opt;
             return false;
         }
     }
+
+    inOutParams = working;
+    outModified = modified;
+    outTouchedAsioOnly = touchedAsioOnly;
     return true;
 }
 
@@ -1405,7 +1482,7 @@ bool ParsePresetArgs(int argc,
         } else if (!hasPreset) {
             if (!ParseTuningPreset(arg, outPreset)) {
                 outError = std::string("Unknown preset '") + arg +
-                           "'. Expected: ultra-quiet|balanced|low-latency|v334-like.";
+                           "'. Expected: ultra-quiet|balanced|low-latency|compat|v334-like.";
                 return false;
             }
             hasPreset = true;
@@ -1416,7 +1493,7 @@ bool ParsePresetArgs(int argc,
     }
 
     if (!hasPreset) {
-        outError = "Usage: nuddc-ctl preset <ultra-quiet|balanced|low-latency|v334-like> [--save-buffer] [--keep-telemetry]";
+        outError = "Usage: nuddc-ctl preset <ultra-quiet|balanced|low-latency|compat|v334-like> [--save-buffer] [--keep-telemetry]";
         return false;
     }
     return true;
@@ -1520,6 +1597,21 @@ void BuildPresetTuning(TuningPreset preset, uint32_t sampleRateHz, NUDDC_TUNING_
     }
 }
 
+void BuildLivePresetRequest(TuningPreset preset,
+                            uint32_t sampleRateHz,
+                            const NUDDC_TUNING_PARAMS& currentTuning,
+                            bool keepTelemetry,
+                            NUDDC_TUNING_PARAMS& outParams) {
+    BuildPresetTuning(preset, sampleRateHz, outParams);
+    /* Preserve user's explicit ASIO CPU pin (or auto default) across Sound Mode preset switches. */
+    outParams.TargetAsioCpuIndex = currentTuning.TargetAsioCpuIndex;
+    if (keepTelemetry) {
+        outParams.TelemetryMode = currentTuning.TelemetryMode;
+    }
+    outParams.ExtFlags = static_cast<uint16_t>(
+        (outParams.ExtFlags & NUDDC_EXT_REQ_MASK) | NUDDC_EXT_REQ_PREROLL_EXPLICIT);
+}
+
 uint32_t PresetRecommendedBufferFrames(TuningPreset preset) {
     switch (preset) {
         case TuningPreset::UltraQuiet: return 0U;    /* auto: 1024/2048/4096 */
@@ -1566,7 +1658,7 @@ KernelIoctlProbeResult ClassifyKernelIoctlProbes(bool leaseProbeOk,
     if (leaseProbeOk && hasAsioInfo) {
         res.status = KernelIoctlProbeStatus::BothActive;
         res.ok = true;
-        res.message = "Kernel IOCTLs: B-2 TelemetryLease (0x807) + Live ASIO Info (0x808) ACTIVE.";
+        res.message = "Kernel IOCTLs: TelemetryLease (0x807) + Live ASIO Info (0x808) ACTIVE.";
         return res;
     }
 
@@ -1580,7 +1672,7 @@ KernelIoctlProbeResult ClassifyKernelIoctlProbes(bool leaseProbeOk,
     if (leaseProbeOk && !hasAsioInfo) {
         res.status = KernelIoctlProbeStatus::OnlyLeaseActive;
         res.ok = false;
-        res.message = "Kernel IOCTLs: B-2 TelemetryLease (0x807) active, but IOCTL 0x808 (GetAsioInfo) unavailable (older driver build).";
+        res.message = "Kernel IOCTLs: TelemetryLease (0x807) active, but IOCTL 0x808 (GetAsioInfo) unavailable (older driver build).";
         return res;
     }
 

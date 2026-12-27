@@ -10,8 +10,8 @@ or Steinberg Media Technologies GmbH.
 1. Project License (GNU GPL v3.0)
 ---------------------------------
 All original source files in this distribution are licensed under the
-GNU General Public License, Version 3.0 (GPL-3.0-only). See LICENSE for
-the complete license text.
+GNU General Public License, Version 3.0 (GPL-3.0-only). See LICENSE /
+LICENSE.txt for the complete license text.
 
 2. Steinberg ASIO SDK
 ---------------------

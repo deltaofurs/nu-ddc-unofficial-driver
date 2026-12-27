@@ -32,7 +32,7 @@ NuddcStreamStopAndDrain(
     _In_ BOOLEAN KeepPoolsForReuse
 );
 
-/* C-3: S3/D3 power-suspend drain (Caller MUST hold DevCtx->ControlLock) */
+/* S3/D3 power-suspend drain (Caller MUST hold DevCtx->ControlLock) */
 _IRQL_requires_(PASSIVE_LEVEL)
 void
 NuddcStreamSuspendAndDrain(
@@ -40,7 +40,7 @@ NuddcStreamSuspendAndDrain(
     _In_ BOOLEAN ReturnToAlt0
 );
 
-/* B-2 + K-P1-1: WDFFILEOBJECT lifetime-bound telemetry lease (auto-released in EvtFileCleanup) */
+/* WDFFILEOBJECT lifetime-bound telemetry lease (auto-released in EvtFileCleanup) */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 NuddcStreamSetTelemetryLease(
@@ -49,7 +49,7 @@ NuddcStreamSetTelemetryLease(
     _In_ BOOLEAN Enable
 );
 
-/* K-P1-1: Mark FileObject cleaned up & release TelemetryLease under SpinLock (caller holds ControlLock) */
+/* Mark FileObject cleaned up & release TelemetryLease under SpinLock (caller holds ControlLock) */
 void
 NuddcStreamCleanupFileLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,

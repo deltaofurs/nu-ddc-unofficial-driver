@@ -65,11 +65,7 @@ install_manifest.txt
 # --- Third-party Steinberg ASIO SDK (downloaded locally under GPLv3) ---
 asio/third_party/asiosdk/
 
-# --- Local backups, measurements, temporary files ---
-backup/
-measurements/
-tools/bench/out/
-tools/installers/
+# --- Local temporary files ---
 *.tmp
 *.bak
 Thumbs.db

@@ -91,6 +91,9 @@ __declspec(noinline) void FillSilenceContiguousNoSimdNt(int32_t* dst,
 // explicit 0-SIMD / 0-SIMD-NT modes dispatch to FillSilenceContiguousNoSimd* above).
 inline void FillSilenceContiguous(int32_t* dst, uint32_t frames, uint32_t silenceWord) noexcept
 {
+    if (dst == nullptr || frames == 0U) {
+        return;
+    }
     const int32_t word = static_cast<int32_t>(silenceWord);
     const size_t totalWords = static_cast<size_t>(frames) * 2U;
     size_t i = 0;
@@ -179,7 +182,7 @@ inline void InterleaveNullSafe_Scalar(int32_t* dst,
                                       uint32_t frames) noexcept
 {
     if (ch0 == nullptr && ch1 == nullptr) {
-        FillSilenceContiguous(dst, frames, 0U);
+        FillSilenceContiguousNoSimd(dst, frames, 0U);
         return;
     }
     if (ch0 != nullptr) {
@@ -543,7 +546,7 @@ void NuddcInterleavePcmS32Sse2Nt(int32_t* dstInterleaved,
     }
 
     // Flush Write-Combining buffers once per call so weakly-ordered MOVNTDQ stores are
-    // globally visible to CPU #1 and ASM2142 xHCI DMA before WriteFrameIndex is published.
+    // globally visible to the xHCI DPC core and USB DMA before WriteFrameIndex is published.
     if (issuedNtStore) {
         _mm_sfence();
     }
@@ -734,16 +737,19 @@ void WriteSilenceToRingForMode(int32_t* ringBase,
     }
 
     // Default fill uses SSE2 temporal stores (SSE2 is baseline on Win10 x86/x64);
-    // explicit 0-SIMD and 0-SIMD-NT modes dispatch to pure-integer no-vector helpers.
+    // explicit 0-SIMD / 0-SIMD-NT modes and pre-SSE2 Scalar fallback dispatch to pure-integer helpers.
     using FillFn = void (*)(int32_t*, uint32_t, uint32_t) noexcept;
-    FillFn fillFn = &FillSilenceContiguous;
+    const SimdLevel maxLevel = GetMaxSupportedSimdLevel();
+    FillFn fillFn = (maxLevel == SimdLevel::Scalar)
+        ? &FillSilenceContiguousNoSimd
+        : &FillSilenceContiguous;
     if (simdMode == NUDDC_SIMD_NOSIMD) {
         fillFn = &FillSilenceContiguousNoSimd;
     } else if (simdMode == NUDDC_SIMD_NOSIMD_NT) {
-        fillFn = (GetMaxSupportedSimdLevel() != SimdLevel::Scalar)
+        fillFn = (maxLevel != SimdLevel::Scalar)
             ? &FillSilenceContiguousNoSimdNt
             : &FillSilenceContiguousNoSimd;
-    } else if (simdMode == NUDDC_SIMD_SSE2_NT && GetMaxSupportedSimdLevel() != SimdLevel::Scalar) {
+    } else if (simdMode == NUDDC_SIMD_SSE2_NT && maxLevel != SimdLevel::Scalar) {
         fillFn = &FillSilenceContiguousNt;
     }
 

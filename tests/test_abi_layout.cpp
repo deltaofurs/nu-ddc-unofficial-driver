@@ -44,7 +44,7 @@ static_assert(offsetof(NUDDC_STATS_OUT, StreamOwner) == 12, "NUDDC_STATS_OUT.Str
  * include/nuddc_ks_bus.h is kernel-only (#ifndef _KERNEL_MODE #error + <ntddk.h>)
  * and already enforces live NUDDC_STATIC_ASSERT checks in both nuddc_drv.sys and
  * nuddc_ks.sys. Mirror NUDDC_KS_POSITION here to verify the identical 48B scalar
- * layout (Reserved0 @ 42, Reserved1 @ 44, no uint8_t[6] /GS array) in user-mode CTest.
+ * layout (StreamError @ 42, Reserved0 @ 43, Reserved1 @ 44, no /GS array) in CTest.
  */
 struct NuddcKsPositionAbiMirror {
     uint64_t PlayByteOffset;
@@ -54,11 +54,13 @@ struct NuddcKsPositionAbiMirror {
     uint64_t LastCompletedQpcTicks;
     uint8_t  HardwarePresent;
     uint8_t  IsRunning;
-    uint16_t Reserved0;
+    uint8_t  StreamError;
+    uint8_t  Reserved0;
     uint32_t Reserved1;
 };
 static_assert(sizeof(NuddcKsPositionAbiMirror) == 48, "NUDDC_KS_POSITION must be 48B");
-static_assert(offsetof(NuddcKsPositionAbiMirror, Reserved0) == 42, "NUDDC_KS_POSITION.Reserved0 offset must be 42");
+static_assert(offsetof(NuddcKsPositionAbiMirror, StreamError) == 42, "NUDDC_KS_POSITION.StreamError offset must be 42");
+static_assert(offsetof(NuddcKsPositionAbiMirror, Reserved0) == 43, "NUDDC_KS_POSITION.Reserved0 offset must be 43");
 static_assert(offsetof(NuddcKsPositionAbiMirror, Reserved1) == 44, "NUDDC_KS_POSITION.Reserved1 offset must be 44");
 
 NUDDC_TEST(ShmCacheLineIsolationAndOffsets) {
@@ -135,7 +137,7 @@ NUDDC_TEST(ShmRingGeometryAndFlags) {
     NUDDC_EXPECT_EQ(NUDDC_PROD_FLAG_WAITING, (1U << 2));
     NUDDC_EXPECT_EQ(NUDDC_SET_FORMAT_FLAG_COMPACT_RING, (1U << 0));
 
-    /* Feature, owner, clamp, DMA, ExtFlags, and mode enum constants (including Batch 1+2 upgrades) */
+    /* Feature, owner, clamp, DMA, ExtFlags, and mode enum constants */
     NUDDC_EXPECT_EQ(NUDDC_FEAT_V1_PCM_384K_MAX, (1U << 0));
     NUDDC_EXPECT_EQ(NUDDC_FEAT_DSD_RAW_ALT_DETECTED, (1U << 1));
     NUDDC_EXPECT_EQ(NUDDC_FEAT_WASAPI_CHILD_ENABLED, (1U << 2));
@@ -271,7 +273,7 @@ NUDDC_TEST(IoctlPayloadOffsets) {
     NUDDC_EXPECT_EQ(offsetof(NUDDC_SET_FORMAT_IN, AsioBufferFrames), static_cast<size_t>(8));
     NUDDC_EXPECT_EQ(offsetof(NUDDC_SET_FORMAT_IN, Flags), static_cast<size_t>(12));
 
-    /* NUDDC_KS_POSITION ABI layout mirror (48B, scalar Reserved0 @ 42, Reserved1 @ 44) */
+    /* NUDDC_KS_POSITION ABI layout mirror (48B, StreamError @ 42, Reserved0 @ 43, Reserved1 @ 44) */
     NUDDC_EXPECT_EQ(sizeof(NuddcKsPositionAbiMirror), static_cast<size_t>(48));
     NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, PlayByteOffset), static_cast<size_t>(0));
     NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, WriteByteOffset), static_cast<size_t>(8));
@@ -280,7 +282,8 @@ NUDDC_TEST(IoctlPayloadOffsets) {
     NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, LastCompletedQpcTicks), static_cast<size_t>(32));
     NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, HardwarePresent), static_cast<size_t>(40));
     NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, IsRunning), static_cast<size_t>(41));
-    NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, Reserved0), static_cast<size_t>(42));
+    NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, StreamError), static_cast<size_t>(42));
+    NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, Reserved0), static_cast<size_t>(43));
     NUDDC_EXPECT_EQ(offsetof(NuddcKsPositionAbiMirror, Reserved1), static_cast<size_t>(44));
 
     /* NUDDC_TUNING_PARAMS (88B, 8-byte aligned, zero implicit padding) */

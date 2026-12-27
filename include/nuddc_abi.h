@@ -114,8 +114,6 @@ DEFINE_GUID(GUID_DEVINTERFACE_NUDDC,
 #define NUDDC_MIN_START_MARGIN           2U
 #define NUDDC_MAX_START_MARGIN           16U
 #define NUDDC_DEFAULT_START_MARGIN       6U
-#define NUDDC_MIN_EP0_POLL_MS            50U
-#define NUDDC_MAX_EP0_POLL_MS            2000U
 #define NUDDC_FB_URB_MS_AUTO             0U
 #define NUDDC_MIN_FB_URB_MS              4U
 #define NUDDC_MAX_FB_URB_MS              16U
@@ -219,7 +217,7 @@ DEFINE_GUID(GUID_DEVINTERFACE_NUDDC,
 #define NUDDC_DMA_FLAG_SHM_CONTIGUOUS       (1U << 0) /* SharedRing allocated via MmAllocateContiguousNodeMemory */
 #define NUDDC_DMA_FLAG_OUT_CONTIGUOUS       (1U << 1) /* All OUT fallback DmaBufs allocated contiguously */
 #define NUDDC_DMA_FLAG_WASAPI_CONTIGUOUS    (1U << 2) /* WaveRT cyclic buffer allocated contiguously */
-#define NUDDC_DMA_FLAG_SHM_BELOW_4GB        (1U << 3) /* SharedRing physically allocated < 4 GB (ASM2142 32-bit DMA safe) */
+#define NUDDC_DMA_FLAG_SHM_BELOW_4GB        (1U << 3) /* SharedRing physically allocated < 4 GB (32-bit xHCI DMA safe) */
 #define NUDDC_DMA_FLAG_OUT_BELOW_4GB        (1U << 4) /* All OUT fallback DmaBufs physically allocated < 4 GB */
 #define NUDDC_DMA_FLAG_WASAPI_BELOW_4GB     (1U << 5) /* WaveRT cyclic buffer physically allocated < 4 GB */
 #define NUDDC_DMA_FLAG_FB_BELOW_4GB         (1U << 6) /* Feedback IN DmaBuf page physically allocated < 4 GB */
@@ -546,7 +544,7 @@ typedef struct _NUDDC_STATS_OUT {
     uint32_t DpcLastUs;
     uint32_t DpcMaxUs;
     uint32_t DpcAvgUs_x100;         /* 0.01us resolution interval average */
-    uint32_t LastDpcCpuCore;        /* Expected on target PC: 1 (ASMedia xHCI MSI core) */
+    uint32_t LastDpcCpuCore;        /* Logical CPU core that ran the last xHCI DPC */
     uint32_t CoreMigrationCount;
     uint32_t Ep0DebugPollsSent;
     /* Zero-Copy DMA, Hampel spike gate, and contiguous memory diagnostics */

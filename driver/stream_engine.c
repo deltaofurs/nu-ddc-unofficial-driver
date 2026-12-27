@@ -4,7 +4,7 @@
  * KMDF 1.31 streaming engine:
  *   - Runtime 64B-aligned hot state (DevCtx->Hot) with branchless ZcStartFrames[6]
  *   - 100% Zero-Copy Partial-MDL + Chained Partial-MDL wraparound (URB_FUNCTION_ISOCH_TRANSFER_USING_CHAINED_MDL)
- *   - ASM2142 <4 GB contiguous DMA preference (OUT fallback DmaBufs + single 4KB FB page)
+ *   - 32-bit xHCI <4 GB contiguous DMA preference (OUT fallback DmaBufs + single 4KB FB page)
  *   - Mandatory 16 ms Feedback deduplication (62.5 Hz) + Sparse 1-pkt OUT-end coalesced FB IN
  *     with 3-way auto-fallback and live UrbMs re-phase
  *   - Per-rate converged crystal ppm seed cache + rate-change-only digital-zero pre-roll
@@ -411,7 +411,7 @@ NuddcReleaseActiveUrbRef(
     }
 }
 
-/* K-OPT-1: Batch release of execution pin + retired slot ref(s) in a single LOCK XADD */
+/* Batch release of execution pin + retired slot ref(s) in a single LOCK XADD */
 static __forceinline void
 NuddcReleaseActiveUrbRefs(
     _In_ PNUDDC_HOT_RUNTIME Hot,
@@ -461,7 +461,7 @@ NuddcIsFatalUsbIoStatus(
 
 /*
  * Unlink PartialMdl->Next BEFORE MmPrepareMdlForReuse on EVERY exit path
- * (Skeptic #129 Sec. 2.6 mandatory safety rule against 0x40 / 0x50 / Verifier Bug Checks).
+ * to prevent MDL list corruption / Verifier Bug Checks (0x40 / 0x50).
  */
 static __declspec(noinline) void
 NuddcCleanupPartialMdls(
@@ -631,6 +631,8 @@ NuddcLatchOffSparseFbLocked(
     }
     Eng->FbWindowMsAccum         = 0U;
     Eng->FbWindowHasValid        = 0U;
+    Eng->FbContigConsecEmptyWin  = 0U;
+    NuddcPacingClearCrystalLock(&Eng->Pacing);
 }
 
 /* Shared 0-DIV WASAPI completion cursor & packet counter advance under SpinLock */
@@ -705,7 +707,7 @@ NuddcStorePpmCacheLocked(
 }
 #pragma optimize("", on)
 
-/* Feed one deduplicated 62.5 Hz feedback sample, handle P5a seed reject & S3/S1-A cache flush */
+/* Feed one deduplicated 62.5 Hz feedback sample, handle seed reject & PPM cache flush */
 static __declspec(noinline) void
 NuddcCommitFeedbackSampleLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -721,7 +723,7 @@ NuddcCommitFeedbackSampleLocked(
     if (NuddcPacingUpdateFeedbackEx(&eng->Pacing, Fb16_16, EffK, FilterMode) != 0) {
         int8_t rateSlot = eng->ActiveRateSlot;
 
-        /* P5a: Invalidate all stale sibling slots & family base immediately when 2-sample verify fails */
+        /* Invalidate all stale sibling slots & family base immediately when 2-sample verify fails */
         if (eng->Pacing.SeedRejected != 0U) {
             eng->Pacing.SeedRejected = 0U;
             eng->PpmCacheHit         = 0U;
@@ -738,7 +740,7 @@ NuddcCommitFeedbackSampleLocked(
         }
 
         /*
-         * S3 + S1-A: Flush converged crystal ppm (exact slot + isolated 44.1x/48x family)
+         * Flush converged crystal ppm (exact slot + isolated 44.1x/48x family)
          * into cold DevCtx tail once every 64 valid FB ticks (~1.024 s) and once on clean stop.
          */
         if (eng->Pacing.CaptureRemaining == 0U &&
@@ -1316,7 +1318,7 @@ NuddcStreamAllocPools(
     }
 
     lowAddr.QuadPart     = 0LL;
-    highAddr4GB.QuadPart = 0xFFFFFFFFLL; /* ASM2142 < 4 GB physical preference */
+    highAddr4GB.QuadPart = 0xFFFFFFFFLL; /* 32-bit xHCI < 4 GB physical preference */
     highAddrAny.QuadPart = -1LL;
     /* Keep <=64KB fallback DMA buffers strictly inside a single 64KB xHCI TRB boundary (0% splits) */
     outBoundary.QuadPart = (outBufBytes <= 0x10000U) ? 0x10000LL : 0LL;
@@ -1439,7 +1441,7 @@ NuddcStreamAllocPools(
                 goto Fail;
             }
 
-            /* K-OPT-6 Tier C1: Pre-init invariant OUT URB fields once (preserving USBD hca) */
+            /* Pre-init invariant OUT URB fields once (preserving USBD hca) */
             u                                          = slot->UrbPtr[v];
             u->UrbHeader.Length                        = (USHORT)GET_ISO_URB_SIZE(nPkts);
             u->UrbHeader.Function                      = URB_FUNCTION_ISOCH_TRANSFER;
@@ -1544,7 +1546,7 @@ NuddcStreamAllocPools(
                 goto Fail;
             }
 
-            /* K-OPT-6 Tier C1: Pre-init invariant FB URB fields & static IsoPacket[].Offset */
+            /* Pre-init invariant FB URB fields & static IsoPacket[].Offset */
             u                                               = slot->UrbPtr[v];
             u->UrbHeader.Length                             = (USHORT)GET_ISO_URB_SIZE(nPkts);
             u->UrbHeader.Function                           = URB_FUNCTION_ISOCH_TRANSFER;
@@ -1634,7 +1636,7 @@ Fail:
 }
 
 /* =========================================================================
- * K-OPT-5 & A4: Non-Paged Cold DPC Helpers (__declspec(noinline))
+ * Non-Paged Cold DPC Helpers (__declspec(noinline))
  * Outlined outside the hot /Ot region so steady-state DPC .text stays tiny
  * and Sparse 1-pkt FB avoids multi-packet loop Spectre lfence stalls.
  * ========================================================================= */
@@ -1910,7 +1912,7 @@ NuddcPrepareWasapiCopyFallbackLockedCold(
 }
 
 /*
- * A4 + S3-A: Prepare one graceful click-free stop post-roll URB into Slot->DmaBuf.
+ * Prepare one graceful click-free stop post-roll URB into Slot->DmaBuf.
  * - PCM: ~2 ms 0-DIV pure-integer Q30 C1 cubic smoothstep fade from
  *        (PostrollLastL, PostrollLastR) to (0, 0) followed by pure 0x00000000
  *        silence for remaining 14-22 ms.
@@ -1937,7 +1939,7 @@ NuddcPrepareOutPostrollLockedCold(
     uint32_t             fadeRem;
     uint32_t             fadeStep;
 
-    /* K-P1-2 / K-OPT-1: Explicit scalar init avoids transitive call memset (XMM0) */
+    /* Explicit scalar init avoids transitive call memset (XMM0) */
     Plan->Slot          = Slot;
     Plan->UseZeroCopy   = 0U;
     Plan->UseChainedMdl = 0U;
@@ -2039,7 +2041,7 @@ NuddcPrepareOutPostrollLockedCold(
 }
 
 /*
- * K-OPT-5: Outlined contiguous multi-packet FB deduplication loop (keeps Sparse 1-pkt
+ * Outlined contiguous multi-packet FB deduplication loop (keeps Sparse 1-pkt
  * hot completion free of loop bounds Spectre lfence barriers).
  */
 static __declspec(noinline) void
@@ -2066,7 +2068,9 @@ NuddcProcessContiguousFbLockedCold(
             if (pktLen == 4UL &&
                 pktOff <= Slot->DmaBufBytes &&
                 (Slot->DmaBufBytes - pktOff) >= 4UL) {
-                eng->FbWindowLastValid16_16 = NuddcReadLe32(((const uint8_t*)Slot->DmaBuf) + pktOff);
+                uint32_t rawFb;
+                RtlCopyMemory(&rawFb, ((const uint8_t*)Slot->DmaBuf) + pktOff, sizeof(rawFb));
+                eng->FbWindowLastValid16_16 = rawFb;
                 eng->FbWindowHasValid       = 1U;
             } else if (pktLen != 0UL) {
                 eng->Pacing.FeedbackInvalidCount++;
@@ -2080,15 +2084,18 @@ NuddcProcessContiguousFbLockedCold(
             eng->FbWindowMsAccum = 0U;
             if (eng->FbWindowHasValid != 0U) {
                 uint32_t fb16_16 = eng->FbWindowLastValid16_16;
-                eng->FbWindowHasValid = 0U;
+                eng->FbWindowHasValid       = 0U;
+                eng->FbContigConsecEmptyWin = 0U;
                 NuddcCommitFeedbackSampleLocked(DevCtx, Hdr, fb16_16, EffK, FilterMode, TelemFull);
+            } else {
+                NuddcPacingOnContiguousEmptyWindow(&eng->Pacing, &eng->FbContigConsecEmptyWin);
             }
         }
     }
 }
 
 /*
- * K-OPT-2: Outlined cold fallback for non-zero Sparse 1-pkt IsoPacket[0].Offset
+ * Outlined cold fallback for non-zero Sparse 1-pkt IsoPacket[0].Offset
  * (or out-of-bounds offset), keeping hot NuddcFbUrbCompletion free of Spectre lfence.
  */
 static __declspec(noinline) void
@@ -2106,7 +2113,8 @@ NuddcHandleSparseFbOffsetCold(
 
     if (PktOff <= Slot->DmaBufBytes &&
         (Slot->DmaBufBytes - PktOff) >= 4UL) {
-        uint32_t rawFb = NuddcReadLe32(((const uint8_t*)Slot->DmaBuf) + PktOff);
+        uint32_t rawFb;
+        RtlCopyMemory(&rawFb, ((const uint8_t*)Slot->DmaBuf) + PktOff, sizeof(rawFb));
         eng->FbSparseConsecZeroLen = 0U;
         NuddcCommitFeedbackSampleLocked(DevCtx, Hdr, rawFb, EffK, FilterMode, TelemFull);
     } else {
@@ -2125,8 +2133,8 @@ NuddcHandleSparseFbOffsetCold(
  * - Zero steady-state QueryBusTime calls (uses CurBusFrame only when ExplicitFrameSeeded == 0).
  * - Rate-change-only digital-zero pre-roll (PrerollFramesRemaining > 0) sends silent DmaBuf
  *   URBs without advancing stream cursors or CopyFallbackUrbCount.
- * - True Zero-Copy Partial-MDL (direct) + Chained Partial-MDL wraparound (Tier S6).
- * - WASAPI reads lock-free ProdLine.WriteStatePacked (zero SpinLock contention with CPU #2).
+ * - True Zero-Copy Partial-MDL (direct) + Chained Partial-MDL wraparound.
+ * - WASAPI reads lock-free ProdLine.WriteStatePacked (zero SpinLock contention with audio thread).
  */
 /* Outlined cold helper: seed Explicit OUT StartFrame clearing any in-flight ASAP slots */
 static __declspec(noinline) void
@@ -2150,7 +2158,7 @@ NuddcSeedExplicitOutFrameLockedCold(
 
     {
         uint32_t leadMargin = eng->ActiveTuning.StartMarginFrames;
-        /* M2(a): Progressively widen lead margin on repeated BAD_START_FRAME (USB4/hub IST) */
+        /* Progressively widen lead margin on repeated BAD_START_FRAME (USB4/hub IST) */
         if (eng->ConsecutiveBadStartFrames > 0U) {
             uint32_t extra = eng->ConsecutiveBadStartFrames * 2U;
             if (extra > 16U) {
@@ -2294,7 +2302,7 @@ NuddcPrepareOutSlotLocked(
     uint32_t             ringFill;
     uint32_t             lowWaterMark;
 
-    /* K-P1-2 / K-OPT-1: Explicit scalar init avoids transitive call memset (XMM0) in Hot-6 DPC */
+    /* Explicit scalar init avoids transitive call memset (XMM0) in Hot-6 DPC */
     Plan->Slot          = Slot;
     Plan->UseZeroCopy   = 0U;
     Plan->UseChainedMdl = 0U;
@@ -2328,7 +2336,7 @@ NuddcPrepareOutSlotLocked(
     }
     urbMs = targetUrbMs;
 
-    /* Smooth live URB-growth ramp for ASIO (K5, outlined cold helper) */
+    /* Smooth live URB-growth ramp for ASIO (outlined cold helper) */
     if (Owner == NUDDC_OWNER_ASIO &&
         eng->PrerollFramesRemaining == 0U &&
         eng->AsioUrbRampHoldCount > 0U &&
@@ -2378,7 +2386,7 @@ NuddcPrepareOutSlotLocked(
     }
     Slot->UsedExplicitFrame = ((transferFlags & USBD_START_ISO_TRANSFER_ASAP) != 0UL) ? 0U : 1U;
 
-    /* M3(a): If a packet-based WaveRT client sends SetWritePacket after KSSTATE_RUN while
+    /* If a packet-based WaveRT client sends SetWritePacket after KSSTATE_RUN while
      * preroll is still active, cancel remaining preroll immediately to avoid notification stall. */
     if (Owner == NUDDC_OWNER_WASAPI &&
         eng->PrerollFramesRemaining > 0U &&
@@ -2386,7 +2394,7 @@ NuddcPrepareOutSlotLocked(
         eng->PrerollFramesRemaining = 0U;
     }
 
-    /* Tier B1: Rate-Change-Only Digital-Zero Pre-Roll (outlined cold helper) */
+    /* Rate-Change-Only Digital-Zero Pre-Roll (outlined cold helper) */
     if (eng->PrerollFramesRemaining > 0U) {
         NuddcPrepareOutPrerollLockedCold(hot, Owner, Hdr, Slot, targetUrbMs, totalFrames, Plan);
     } else if (Owner == NUDDC_OWNER_ASIO) {
@@ -2617,7 +2625,7 @@ NuddcDispatchPreparedOutSlot(
             return FALSE;
         }
         /*
-         * K-P0-1: Always derive IoBuildPartialMdl source VAs from the source MDL's
+         * Always derive IoBuildPartialMdl source VAs from the source MDL's
          * own virtual address (SectionSystemVa + 4096 for ASIO; WaveRtKernelVa for
          * WASAPI), never from the non-paged SystemPTE CPU alias ShmKernelVa.
          */
@@ -2659,7 +2667,7 @@ NuddcDispatchPreparedOutSlot(
         urbFunction = URB_FUNCTION_ISOCH_TRANSFER;
     }
 
-    /* K-OPT-6 + v1.1.0.8: IsoPacket[0..numPackets-1] already populated in 1 pass during Prepare */
+    /* IsoPacket[0..numPackets-1] already populated in 1 pass during Prepare */
     numPackets = Plan->NumPackets;
     urb->UrbHeader.Function = urbFunction;
     urb->UrbHeader.Status   = 0;
@@ -2706,10 +2714,10 @@ NuddcDispatchPreparedOutSlot(
     WdfRequestSetCompletionRoutine(slot->Request, NuddcOutUrbCompletion, slot);
 
     /*
-     * K-OPT-1: Every caller holds either [K-P0-2] completion pin or RunningBiasActive
+     * Every caller holds either the completion execution pin or RunningBiasActive
      * PLUS this slot's active ref (TotalActiveUrbCount >= 2 invariant), eliminating
      * redundant inner InterlockedIncrement/InterlockedDecrement around WdfRequestSend.
-     * v1.1.0.8: Stamp current stack pointer before send for 0-call sync-recursion detection.
+     * Stamp current stack pointer before send for 0-call sync-recursion detection.
      */
     NT_ASSERT(ReadNoFence(&devCtx->Hot->DrainLine.TotalActiveUrbCount) >= 2L);
     slot->SubmitSp           = (ULONG_PTR)&sent;
@@ -2739,7 +2747,7 @@ NuddcDispatchPreparedOutSlot(
  * Feedback IN URB Preparation (Inside SpinLock), Dispatch & Completion
  * - Mandatory 16 ms deduplication in contiguous mode (true 62.5 Hz)
  * - Sparse 1-pkt 16 ms Explicit-StartFrame FB IN coalesced to OUT_end + 1
- * - A2 single pktLen==0 phase hop + 3-way auto-fallback + merged SpinLock
+ * - Single pktLen==0 phase hop + 3-way auto-fallback + merged SpinLock
  * ========================================================================= */
 
 /* Outlined cold helper: deduplicated FB Explicit-StartFrame peer-clearance seed (0 DIVs in hot path) */
@@ -2925,7 +2933,7 @@ NuddcDispatchPreparedFbSlot(
     }
 
     /*
-     * K-OPT-6 Tier C1: Length, Function, PipeHandle, TransferBuffer, TransferBufferMDL,
+     * Length, Function, PipeHandle, TransferBuffer, TransferBufferMDL,
      * UrbLink, NumberOfPackets, and static IsoPacket[i].Offset are pre-initialized once in
      * NuddcStreamAllocPools. Restore TransferBufferLength (xHCI mutates it on short/0-byte IN)
      * and clear per-packet Length/Status with zero per-DPC imul loop!
@@ -2981,7 +2989,7 @@ NuddcDispatchPreparedFbSlot(
 
     WdfRequestSetCompletionRoutine(slot->Request, NuddcFbUrbCompletion, slot);
 
-    /* K-OPT-1: Caller holds [K-P0-2] completion pin or RunningBiasActive + slot ref (>= 2) */
+    /* Caller holds completion execution pin or RunningBiasActive + slot ref (>= 2) */
     NT_ASSERT(ReadNoFence(&devCtx->Hot->DrainLine.TotalActiveUrbCount) >= 2L);
     slot->SubmitSp           = (ULONG_PTR)&sent;
     slot->SyncRecursionDepth = ParentSyncDepth;
@@ -2994,9 +3002,9 @@ NuddcDispatchPreparedFbSlot(
 }
 
 /*
- * Outlined cold K7 fault handler for Feedback IN loss (fatal I/O, low stack, or
+ * Outlined cold fault handler for Feedback IN loss (fatal I/O, low stack, or
  * both FB slots retired while RUNNING). Prevents silent open-loop clock drift
- * while shrinking hot NuddcFbUrbCompletion (.text Hot-6 DPC <= 0 B delta).
+ * while keeping hot NuddcFbUrbCompletion compact.
  */
 static __declspec(noinline) void
 NuddcFailStreamOnFbLossLockedCold(
@@ -3010,7 +3018,7 @@ NuddcFailStreamOnFbLossLockedCold(
 {
     PNUDDC_STREAM_ENGINE eng = &DevCtx->Hot->Engine;
 
-    eng->Pacing.CrystalLocked = 0U;
+    NuddcPacingClearCrystalLock(&eng->Pacing);
     if (*InOutStreamState == NUDDC_STATE_RUNNING) {
         WriteRelease(&DevCtx->StreamState, NUDDC_STATE_ERROR);
         *InOutStreamState = NUDDC_STATE_ERROR;
@@ -3068,13 +3076,13 @@ NuddcFbUrbCompletion(
     UNREFERENCED_PARAMETER(Target);
 
     /*
-     * K-P0-2: Hold a dedicated +1 execution pin on TotalActiveUrbCount from entry
+     * Hold a dedicated +1 execution pin on TotalActiveUrbCount from entry
      * until the very last line before return so AllUrbsDrainedEvent can NEVER fire
      * while this FB completion DPC is still running.
      */
     InterlockedIncrement(&hot->DrainLine.TotalActiveUrbCount);
 
-    /* v1.1.0.8: Zero-call sync-recursion guard (falls back to IoGetRemainingStackSize only at depth >= 4) */
+    /* Zero-call sync-recursion guard (falls back to IoGetRemainingStackSize only at depth >= 4) */
     if (slot->SubmitSp > curSp && (slot->SubmitSp - curSp) < 8192U) {
         syncDepth = (slot->SyncRecursionDepth < 255U)
                   ? (uint8_t)(slot->SyncRecursionDepth + 1U)
@@ -3102,7 +3110,7 @@ NuddcFbUrbCompletion(
             uint32_t effK       = eng->ActiveTuning.EffectiveIirShiftK;
 
             if (wasSparse) {
-                /* Sparse 1-packet 16 ms FB IN completion (Skeptic #129 Sec. 2.1 3-way auto-fallback) */
+                /* Sparse 1-packet 16 ms FB IN completion (with 3-way auto-fallback) */
                 USBD_STATUS pktStatus = urb->UrbIsochronousTransfer.IsoPacket[0].Status;
                 ULONG       pktLen    = urb->UrbIsochronousTransfer.IsoPacket[0].Length;
                 ULONG       pktOff    = urb->UrbIsochronousTransfer.IsoPacket[0].Offset;
@@ -3113,7 +3121,7 @@ NuddcFbUrbCompletion(
                     NuddcLatchOffSparseFbLocked(eng, TRUE);
                 } else if (pktLen == 4UL) {
                     if (pktOff == 0UL && slot->DmaBufBytes >= 4U) {
-                        /* K-OPT-2: Direct 4B LE load at 64B-aligned base (0 Spectre lfence in steady state) */
+                        /* Direct 4B LE load at 64B-aligned base (0 Spectre lfence in steady state) */
                         uint32_t rawFb = *(const uint32_t*)slot->DmaBuf;
                         eng->FbSparseConsecZeroLen = 0U;
                         NuddcCommitFeedbackSampleLocked(devCtx, hdr, rawFb, effK, filterMode, telemFull);
@@ -3122,11 +3130,11 @@ NuddcFbUrbCompletion(
                     }
                 } else if (pktLen == 0UL) {
                     /*
-                     * A1: Single pktLen==0 Sparse FB phase hop away from XMOS sofCount==128 edge.
+                     * Single pktLen==0 Sparse FB phase hop away from XMOS sofCount==128 edge.
                      * Hop +stepMs if EffectiveUrbMs <= 8 (preserving OUT_end+1 alignment), else +1
-                     * (at 16 ms URB, +1 avoids splitting 62.5 Hz OUT+FB into permanent 125 Hz wakes
-                     * while keeping +0 B .text). Guarded by mod-16 phase match so the pre-hop
-                     * in-flight peer slot never double-hops; 4-miss fallback remains safety net.
+                     * (at 16 ms URB, +1 avoids splitting 62.5 Hz OUT+FB into permanent 125 Hz wakes).
+                     * Guarded by mod-16 phase match so the pre-hop in-flight peer slot never
+                     * double-hops; 4-miss fallback remains safety net.
                      */
                     eng->FbSparseConsecZeroLen++;
                     if (eng->FbSparseConsecZeroLen >= NUDDC_FB_SPARSE_MAX_ZERO_LEN) {
@@ -3141,7 +3149,7 @@ NuddcFbUrbCompletion(
                     eng->Pacing.FeedbackInvalidCount++;
                 }
             } else {
-                /* K-OPT-5: Contiguous multi-pkt 16 ms deduplication outlined into cold helper */
+                /* Contiguous multi-pkt 16 ms deduplication outlined into cold helper */
                 NuddcProcessContiguousFbLockedCold(devCtx, hdr, slot, urb, effK, filterMode, telemFull);
             }
         }
@@ -3225,7 +3233,7 @@ NuddcFbUrbCompletion(
         }
     }
 
-    /* K-OPT-1: Batch release retired slot ref (if any) + execution pin in 1 LOCK XADD */
+    /* Batch release retired slot ref (if any) + execution pin in 1 LOCK XADD */
     NuddcReleaseActiveUrbRefs(hot, refsToRelease);
 }
 
@@ -3397,7 +3405,7 @@ NuddcClassifyOutErrorLockedCold(
         if (eng->ConsecutiveBadStartFrames >= NUDDC_MAX_CONSEC_BAD_START) {
             return TRUE;
         }
-        /* M2(a): After 4 consecutive BAD_START_FRAMEs (even after margin widening),
+        /* After 4 consecutive BAD_START_FRAMEs (even after margin widening),
          * fall back to ASAP even when HasBusInterface == TRUE so high-IST USB4/hub
          * controllers keep streaming cleanly instead of faulting into ERROR. */
         if (!DevCtx->HasBusInterface || eng->ConsecutiveBadStartFrames >= 4U) {
@@ -3460,14 +3468,14 @@ NuddcOutUrbCompletion(
     waveRtPack.Count = 0U;
 
     /*
-     * K-P0-2: Hold a dedicated +1 execution pin on TotalActiveUrbCount from entry
+     * Hold a dedicated +1 execution pin on TotalActiveUrbCount from entry
      * until the very last line before return so AllUrbsDrainedEvent can NEVER fire
      * while this OUT completion DPC is still running (even after all prepared plans
      * are dispatched and cancelled/drained before KeSetEvent / TELEM_FULL finishes).
      */
     InterlockedIncrement(&hot->DrainLine.TotalActiveUrbCount);
 
-    /* v1.1.0.8: Zero-call sync-recursion guard (falls back to IoGetRemainingStackSize only at depth >= 4) */
+    /* Zero-call sync-recursion guard (falls back to IoGetRemainingStackSize only at depth >= 4) */
     if (slot->SubmitSp > curSp && (slot->SubmitSp - curSp) < 8192U) {
         syncDepth = (slot->SyncRecursionDepth < 255U)
                   ? (uint8_t)(slot->SyncRecursionDepth + 1U)
@@ -3538,7 +3546,7 @@ NuddcOutUrbCompletion(
             hot->ZcLine.ZcStartFrames[slot->SlotIndex] = ~0ULL;
         }
 
-        /* Tier S6 / M2(b) runtime circuit-breaker: latch off Chained-MDL on reject status */
+        /* Runtime circuit-breaker: latch off Chained-MDL on reject status */
         if (wasChained &&
             streamState == NUDDC_STATE_RUNNING &&
             NuddcIsChainedMdlRejectStatus(ioStatus, urbStatus)) {
@@ -3546,7 +3554,7 @@ NuddcOutUrbCompletion(
         }
 
         /*
-         * K4: During NUDDC_STATE_STOPPING, WdfIoTargetPurge sends xHCI Stop Endpoint, which
+         * During NUDDC_STATE_STOPPING, WdfIoTargetPurge sends xHCI Stop Endpoint, which
          * can complete a mid-transfer Isoch URB with STATUS_SUCCESS/ISOCH_REQUEST_FAILED and
          * >=1 aborted IsoPacket[]. Treat any non-clean completion in STOPPING (or post-ERROR
          * cancellation) as an intentional stop-drain cancel so DroppedPacketCount,
@@ -3595,7 +3603,7 @@ NuddcOutUrbCompletion(
                 !isBadStart) {
                 /*
                  * TimingSeq seqlock protecting (PresentedFrames, LastDpcQpcTicks).
-                 * K11: Maintained in kernel-private engine state (always even at rest)
+                 * Maintained in kernel-private engine state (always even at rest)
                  * and published write-only into UserMode-writable Page 0.
                  */
                 LONG tSeq = eng->TimingSeq;
@@ -3655,7 +3663,7 @@ NuddcOutUrbCompletion(
                            devCtx->Ks.WaveRtKernelVa != NULL &&
                            devCtx->Ks.BufferFrames > 0U);
 
-        /* A4: Graceful click-free stop post-roll submits 16-24 ms fade+silence while STOPPING */
+        /* Graceful click-free stop post-roll submits 16 ms fade+silence while STOPPING */
         if (!stopOnErr &&
             !isStopCancel &&
             !isFatalIo &&
@@ -3740,7 +3748,7 @@ NuddcOutUrbCompletion(
         }
         NT_ASSERT(planCount <= 2U);
 
-        /* K7: If prepare failure left 0 active OUT URBs while RUNNING, fail cleanly into ERROR */
+        /* If prepare failure left 0 active OUT URBs while RUNNING, fail cleanly into ERROR */
         if (eng->ActiveOutCount == 0U && streamState == NUDDC_STATE_RUNNING) {
             WriteRelease(&devCtx->StreamState, NUDDC_STATE_ERROR);
             streamState = NUDDC_STATE_ERROR;
@@ -3786,9 +3794,9 @@ NuddcOutUrbCompletion(
     NuddcReleaseEngineLock(&hot->LockLine.SpinLock, atDpc, oldIrql);
 
     /*
-     * Tier A1: Dispatch ALL prepared OUT URBs BEFORE KeSetEvent so cross-core IPIs
+     * Dispatch ALL prepared OUT URBs BEFORE KeSetEvent so cross-core IPIs
      * never add latency to the USB xHCI Isoch submission path. Cold failure recovery
-     * is outlined into NuddcHandleOutDispatchFailCold (K-OPT-5).
+     * is outlined into NuddcHandleOutDispatchFailCold.
      */
     for (i = 0U; i < planCount; ++i) {
         NUDDC_OUT_SUBMIT_PLAN* pCur = (i == 0U) ? &plan0 : &plan1;
@@ -3822,17 +3830,17 @@ NuddcOutUrbCompletion(
         NuddcKsSignalAllNotifyEvents(devCtx);
     }
 
-    /* K-OPT-5: Full telemetry mode outlined into cold helper (disabled by default during listening) */
+    /* Full telemetry mode outlined into cold helper (disabled by default during listening) */
     if (telemFull) {
         NuddcRecordOutTelemFullCold(devCtx, qpcStart);
     }
 
-    /* K-OPT-1: Batch release retired slot ref(s) + execution pin in 1 LOCK XADD */
+    /* Batch release retired slot ref(s) + execution pin in 1 LOCK XADD */
     NuddcReleaseActiveUrbRefs(hot, refsToRelease);
 }
 
 /* =========================================================================
- * K-OPT-5: Post-Hot-Block Outlined Cold DPC Recovery & Telemetry Helpers
+ * Post-Hot-Block Outlined Cold DPC Recovery & Telemetry Helpers
  * (Strictly non-paged .text; never placed in PAGE section)
  * ========================================================================= */
 
@@ -3931,8 +3939,14 @@ NuddcHandleOutDispatchFailCold(
 
     NuddcUpdateSafeReadLocked(hot, curHdr);
 
-    /* Preserve WASAPI CompletedFrames / PlayRingCursorFrames / CompletedPackets invariant */
+    /*
+     * Preserve WASAPI CompletedFrames / PlayRingCursorFrames / CompletedPackets invariant
+     * ONLY while the stream remains RUNNING with other OUT URBs still in flight; never
+     * advance completed frames on STOPPING purge cancellations or fatal last-slot failure.
+     */
     if (curOwner == NUDDC_OWNER_WASAPI &&
+        curState == NUDDC_STATE_RUNNING &&
+        eng->ActiveOutCount > 0U &&
         Plan->IsPreroll == 0U &&
         Plan->TotalFrames > 0U) {
         if (NuddcAdvanceWasapiCompletedLocked(
@@ -3943,7 +3957,7 @@ NuddcHandleOutDispatchFailCold(
         }
     }
 
-    /* K7: Never leave StreamState == RUNNING with 0 active OUT URBs */
+    /* Never leave StreamState == RUNNING with 0 active OUT URBs */
     if (eng->ActiveOutCount == 0U && curState == NUDDC_STATE_RUNNING) {
         WriteRelease(&DevCtx->StreamState, NUDDC_STATE_ERROR);
         curState = NUDDC_STATE_ERROR;
@@ -4217,7 +4231,7 @@ NuddcStreamStartInitStateLocked(
     eng->PrerollFramesRemaining = PrecomputedPrerollFrames;
 
     /*
-     * S5: For WASAPI PAUSE->RUN, resume seamlessly at CompletedFrames (0 on fresh STOP->RUN)
+     * For WASAPI PAUSE->RUN, resume seamlessly at CompletedFrames (0 on fresh STOP->RUN)
      * and explicitly clear stale LastCompletedQpcTicks (synced to PosSnap via seqlock) so
      * GetOutputStreamPresentationPosition pairs CompletedFrames with fresh QPC until the
      * first post-resume URB completes.
@@ -4295,7 +4309,7 @@ NuddcStreamStartSeedFramesLocked(
     eng->OutFrameEverSeeded  = (eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME)
                              ? 1U : 0U;
     /*
-     * S2: Sparse 1-pkt FB IN (bInterval=4, ESIT at uFrame 0) aligns to
+     * Sparse 1-pkt FB IN (bInterval=4, ESIT at uFrame 0) aligns to
      * (baseFrame + initUrbMs, uFrame 0) -- ~50-125 us AFTER OUT URB #0 ends at
      * (baseFrame + initUrbMs - 1, uFrame 7) for clean MSI coalescing;
      * contiguous FB aligns to baseFrame.
@@ -4480,7 +4494,7 @@ NuddcStreamStopBeginLocked(
     prevState = ReadAcquire(&DevCtx->StreamState);
 
     /*
-     * A4: Graceful click-free stop post-roll (16 ms fade+silence) runs ONLY on clean
+     * Graceful click-free stop post-roll (16 ms fade+silence) runs ONLY on clean
      * user STOP / WASAPI STOP/PAUSE while hardware is attached and OUT URBs are in flight.
      */
     doGraceful = (GracefulPostroll &&
@@ -4567,8 +4581,8 @@ NuddcStreamStopBeginLocked(
 
     if (prevState == NUDDC_STATE_RUNNING || prevState == NUDDC_STATE_STOPPING || eng->RunningBiasActive != 0U) {
         /*
-         * Keep DevCtx->StreamState == STOPPING internally so Hot DPC cancel guards stay
-         * untouched (+0 B Hot-6). On S3 suspend (ForSuspend), publish SUSPENDED to ASIO SHM
+         * Keep DevCtx->StreamState == STOPPING internally so hot DPC cancel guards stay
+         * uniform. On S3 suspend (ForSuspend), publish SUSPENDED to ASIO SHM
          * so mmcss_thread parks quietly instead of firing kAsioResetRequest during D0Exit.
          */
         WriteRelease(&DevCtx->StreamState, NUDDC_STATE_STOPPING);
@@ -4577,8 +4591,7 @@ NuddcStreamStopBeginLocked(
                 ForSuspend ? NUDDC_STATE_SUSPENDED : NUDDC_STATE_STOPPING);
         }
     }
-    eng->Pacing.CrystalLocked      = 0U;
-    eng->Pacing.CrystalStableCount = 0U;
+    NuddcPacingClearCrystalLock(&eng->Pacing);
     eng->FbSparseActive            = 0U;
     eng->PrerollFramesRemaining    = 0U;
     if (PrevOwner == NUDDC_OWNER_WASAPI) {
@@ -4726,7 +4739,7 @@ NuddcStreamStart(
     }
 
     /*
-     * Critical Bug 2 Fix:
+     * Clock & active Alt selection:
      *   - Reprogram Clock Source 41 + IF 1 Alt 1 on resume or rate change.
      *   - On same-rate start, run fast CS_CLOCK_VALID check before selecting Alt 1
      *     (reprogramming cleanly if hardware clock unlocked, e.g. external input switch).
@@ -4776,7 +4789,7 @@ NuddcStreamStart(
         }
     }
 
-    /* Ensure both USB pipe I/O targets are in Started state (return to Alt 0 on failure: K10) */
+    /* Ensure both USB pipe I/O targets are in Started state (return to Alt 0 on failure) */
     status = WdfIoTargetStart(WdfUsbTargetPipeGetIoTarget(DevCtx->OutIsochPipe));
     if (!NT_SUCCESS(status)) {
         goto FailReturnAlt0;
@@ -5134,7 +5147,7 @@ NuddcStreamStopAndDrainInternal(
     }
 
     /*
-     * 2. A4 Graceful post-roll natural drain (dynamic bounded [60..200] ms wait):
+     * 2. Graceful post-roll natural drain (dynamic bounded [60..200] ms wait):
      *    Drop RunningBiasActive so TotalActiveUrbCount reaches 0 once all post-roll OUT
      *    and remaining FB URBs complete naturally (ZERO WdfIoTargetPurge mid-TRB abort!).
      *    If timeout expires (e.g., surprise unplug raced in), immediately fall through to
@@ -5201,7 +5214,7 @@ NuddcStreamStopAndDrainInternal(
         }
     }
 
-    /* S3: Flush final converged crystal ppm into cold DevCtx tail once on clean stop */
+    /* Flush final converged crystal ppm into cold DevCtx tail once on clean stop */
     if (!MarkErrorState && ReadAcquire(&DevCtx->HardwarePresent) != 0) {
         NuddcStreamStopFlushPpmCacheLocked(DevCtx);
     }
@@ -5240,20 +5253,23 @@ NuddcStreamStopAndDrainInternal(
     /*
      * 8. Sync paused WASAPI submission frontier & 0-DIV cursor, publish PosSnap
      *    (IsRunning=0, rewound SubmitRingCursorFrames), preserving ResetEpoch & ProdLine,
-     *    and restore unclamped RequestedPrerollMs / idle tuning (K6) so idle GET_STATS
-     *    never displays stale WaveRT clamps or causes RMW to wipe RequestedPrerollMs.
+     *    release ActiveStreamOwner = NONE BEFORE idle reclamp so concurrent SET_TUNING_LIVE
+     *    cannot race in and re-apply WaveRT clamps after idle reclamp completes, then
+     *    restore unclamped RequestedPrerollMs / idle tuning.
      */
     if (prevOwner == NUDDC_OWNER_WASAPI) {
         NuddcStreamStopRestoreWasapiIdleLocked(DevCtx);
-        NuddcStreamReclampIdleTuning(DevCtx, TRUE);
     }
     WriteRelease(&DevCtx->ActiveStreamOwner, NUDDC_OWNER_NONE);
+    if (prevOwner == NUDDC_OWNER_WASAPI) {
+        NuddcStreamReclampIdleTuning(DevCtx, TRUE);
+    }
 
     /* 9. Finalize stream state and wake waiting ASIO / WASAPI clients */
     {
         NUDDC_SHM_HEADER* asioHdr = (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa;
         if (ForSuspend && !MarkErrorState && DevCtx->Shm.StreamOwnerFile != NULL) {
-            /* C-3: Park ASIO cleanly in SUSPENDED without signaling NotifyEvent until D0Entry */
+            /* Park ASIO cleanly in SUSPENDED without signaling NotifyEvent until D0Entry */
             WriteRelease(&DevCtx->StreamState, NUDDC_STATE_SUSPENDED);
             if (asioHdr != NULL) {
                 WriteRelease((volatile LONG*)&asioHdr->Consumer.StreamState, NUDDC_STATE_SUSPENDED);
@@ -5328,6 +5344,20 @@ NuddcStreamSuspendAndDrain(
  * Non-paged minimal SpinLock helpers + PAGE-resident PASSIVE_LEVEL bodies.
  * ========================================================================= */
 
+typedef struct _NUDDC_LIVE_TUNING_COMMIT_OUT {
+    PKEVENT WakeEvent;
+    LONG    StreamState;
+    uint8_t FbSparseActive;
+    uint8_t FbSparseFallback;
+    uint8_t ActiveZeroCopyAllowed;
+    uint8_t ChainedMdlFallback;
+    uint8_t PpmCacheHit;
+    uint8_t CrystalLocked;
+    uint8_t EffectiveActiveShiftK;
+    uint8_t TelemLeaseActive;
+} NUDDC_LIVE_TUNING_COMMIT_OUT;
+
+#pragma optimize("s", on)
 static __declspec(noinline) BOOLEAN
 NuddcStreamLiveTuningCommitLocked(
     _In_    PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -5335,20 +5365,13 @@ NuddcStreamLiveTuningCommitLocked(
     _Inout_ NUDDC_TUNING_PARAMS* Updated,
     _In_    uint16_t NewRequestedPrerollMs,
     _In_    int64_t NewMaxRateDot16_48,
-    _Out_   LONG* OutStreamState,
-    _Out_   uint8_t* OutFbSparseActive,
-    _Out_   uint8_t* OutFbSparseFallback,
-    _Out_   uint8_t* OutActiveZeroCopyAllowed,
-    _Out_   uint8_t* OutChainedMdlFallback,
-    _Out_   uint8_t* OutPpmCacheHit,
-    _Out_   uint8_t* OutCrystalLocked,
-    _Out_   uint8_t* OutEffectiveActiveShiftK,
-    _Out_   uint8_t* OutTelemLeaseActive,
-    _Out_   PKEVENT* OutWakeEvent
+    _Out_   NUDDC_LIVE_TUNING_COMMIT_OUT* Out
 )
 {
     PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
     PNUDDC_STREAM_ENGINE eng = &hot->Engine;
+    LONG                 curStreamState;
+    LONG                 curOwner;
     uint32_t             curRateHz;
     uint8_t              curWasapiBuf;
     uint8_t              curKsStride;
@@ -5360,31 +5383,27 @@ NuddcStreamLiveTuningCommitLocked(
     uint32_t             prevSimdMode;
     uint16_t             prevExtReq;
     uint16_t             newExtReq;
-    PKEVENT              wakeEvent = NULL;
     KIRQL                oldIrql;
 
-    *OutStreamState           = NUDDC_STATE_CLOSED;
-    *OutFbSparseActive        = 0U;
-    *OutFbSparseFallback      = 0U;
-    *OutActiveZeroCopyAllowed = 1U;
-    *OutChainedMdlFallback    = 0U;
-    *OutPpmCacheHit           = 0U;
-    *OutCrystalLocked         = 0U;
-    *OutEffectiveActiveShiftK = 0U;
-    *OutTelemLeaseActive      = 0U;
-    *OutWakeEvent             = NULL;
+    RtlZeroMemory(Out, sizeof(*Out));
+    Out->ActiveZeroCopyAllowed = 1U;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
 
-    curRateHz    = (eng->SampleRateHz != 0U) ? eng->SampleRateHz : 44100U;
-    curWasapiBuf = (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_WASAPI &&
-                    DevCtx->Ks.BufferAttached != 0U &&
-                    DevCtx->Ks.BufferFrames > 0U) ? 1U : 0U;
-    curKsStride  = (DevCtx->Ks.BufferAttached != 0U && DevCtx->Ks.FrameStrideBytes != 0U)
-                 ? DevCtx->Ks.FrameStrideBytes
-                 : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
+    curOwner       = ReadAcquire(&DevCtx->ActiveStreamOwner);
+    curStreamState = ReadAcquire(&DevCtx->StreamState);
+    curRateHz      = (eng->SampleRateHz != 0U) ? eng->SampleRateHz : 44100U;
+    curWasapiBuf   = (curOwner == NUDDC_OWNER_WASAPI &&
+                      DevCtx->Ks.BufferAttached != 0U &&
+                      DevCtx->Ks.BufferFrames > 0U) ? 1U : 0U;
+    curKsStride    = (DevCtx->Ks.BufferAttached != 0U && DevCtx->Ks.FrameStrideBytes != 0U)
+                   ? DevCtx->Ks.FrameStrideBytes
+                   : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
 
     if (eng->ActiveTuning.TuningGeneration != ExpectedSnap->ActiveTuning.TuningGeneration ||
+        curStreamState != ExpectedSnap->StreamState ||
+        eng->RequestedPrerollMs != ExpectedSnap->RequestedPrerollMs ||
+        eng->ActiveTuning.ClampedFlags != ExpectedSnap->ActiveTuning.ClampedFlags ||
         curRateHz != ExpectedSnap->RateHz ||
         curWasapiBuf != ExpectedSnap->IsWasapiWithBuf ||
         (curWasapiBuf != 0U &&
@@ -5423,10 +5442,14 @@ NuddcStreamLiveTuningCommitLocked(
         eng->FbFrameSeeded = 0U;
     }
     if (Updated->EffectiveUrbMs != prevEffUrbMs ||
-        ((newExtReq ^ prevExtReq) & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U) {
-        eng->FbFrameSeeded    = 0U;
-        eng->FbWindowMsAccum  = 0U;
-        eng->FbWindowHasValid = 0U;
+        ((newExtReq ^ prevExtReq) & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U ||
+        (eng->FbSparseActive != 0U &&
+         (Updated->StartMode != NUDDC_START_EXPLICIT_FRAME ||
+          Updated->FbPhaseAlign == 0U))) {
+        eng->FbFrameSeeded          = 0U;
+        eng->FbWindowMsAccum        = 0U;
+        eng->FbWindowHasValid       = 0U;
+        eng->FbContigConsecEmptyWin = 0U;
     }
     if ((prevExtReq & NUDDC_EXT_REQ_FB_SPARSE_1PKT) == 0U &&
         (newExtReq & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U) {
@@ -5443,8 +5466,7 @@ NuddcStreamLiveTuningCommitLocked(
         eng->ChainedMdlFallbackLatched = 0U;
     }
 
-    if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_ASIO &&
-        ReadAcquire(&DevCtx->StreamState) == NUDDC_STATE_RUNNING) {
+    if (curOwner == NUDDC_OWNER_ASIO && curStreamState == NUDDC_STATE_RUNNING) {
         if (Updated->EffectiveUrbMs > prevEffUrbMs) {
             eng->AsioUrbRampHoldCount = 64U;
         } else if (Updated->EffectiveUrbMs < prevEffUrbMs) {
@@ -5458,9 +5480,7 @@ NuddcStreamLiveTuningCommitLocked(
     eng->Pacing.MaxRateDot16_48     = NewMaxRateDot16_48;
     if (Updated->EffectiveIirShiftK != prevEffK ||
         Updated->FeedbackFilterMode != prevFilterMode) {
-        eng->Pacing.CrystalLocked         = 0U;
-        eng->Pacing.CrystalStableCount    = 0U;
-        eng->Pacing.RateDot16_48          = 0LL;
+        NuddcPacingClearCrystalLock(&eng->Pacing);
         eng->Pacing.EffectiveActiveShiftK = (uint8_t)Updated->EffectiveIirShiftK;
     } else if (eng->Pacing.RateDot16_48 > NewMaxRateDot16_48) {
         eng->Pacing.RateDot16_48 = NewMaxRateDot16_48;
@@ -5468,38 +5488,38 @@ NuddcStreamLiveTuningCommitLocked(
         eng->Pacing.RateDot16_48 = -NewMaxRateDot16_48;
     }
 
-    eng->ActiveTuning         = *Updated;
+    eng->ActiveTuning          = *Updated;
     NuddcRefreshEffectiveTelemLocked(eng);
-    *OutStreamState           = ReadAcquire(&DevCtx->StreamState);
-    *OutFbSparseActive        = eng->FbSparseActive;
-    *OutFbSparseFallback      = eng->FbSparseFallbackLatched;
-    *OutActiveZeroCopyAllowed = (curWasapiBuf != 0U && curKsStride != NUDDC_FRAME_STRIDE_BYTES) ? 0U : 1U;
-    *OutChainedMdlFallback    = eng->ChainedMdlFallbackLatched;
-    *OutPpmCacheHit           = eng->PpmCacheHit;
-    *OutCrystalLocked         = eng->Pacing.CrystalLocked;
-    *OutEffectiveActiveShiftK = eng->Pacing.EffectiveActiveShiftK;
-    *OutTelemLeaseActive      = (eng->TelemetryLeaseCount > 0U) ? 1U : 0U;
+    Out->StreamState           = curStreamState;
+    Out->FbSparseActive        = eng->FbSparseActive;
+    Out->FbSparseFallback      = eng->FbSparseFallbackLatched;
+    Out->ActiveZeroCopyAllowed = (curWasapiBuf != 0U && curKsStride != NUDDC_FRAME_STRIDE_BYTES) ? 0U : 1U;
+    Out->ChainedMdlFallback    = eng->ChainedMdlFallbackLatched;
+    Out->PpmCacheHit           = eng->PpmCacheHit;
+    Out->CrystalLocked         = eng->Pacing.CrystalLocked;
+    Out->EffectiveActiveShiftK = eng->Pacing.EffectiveActiveShiftK;
+    Out->TelemLeaseActive      = (eng->TelemetryLeaseCount > 0U) ? 1U : 0U;
 
     NuddcPublishTuningToShmLocked(DevCtx, TRUE);
 
-    if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_ASIO &&
-        ReadAcquire(&DevCtx->StreamState) == NUDDC_STATE_RUNNING &&
+    if (curOwner == NUDDC_OWNER_ASIO &&
+        curStreamState == NUDDC_STATE_RUNNING &&
         DevCtx->Shm.NotifyEvent != NULL &&
         (Updated->EffectiveUrbMs != prevEffUrbMs ||
          Updated->EffectiveQueueCount != prevEffQueue ||
          Updated->AsioSimdMode != prevSimdMode ||
          ((newExtReq ^ prevExtReq) & NUDDC_EXT_REQ_BATCH_MASK) != 0U ||
          Updated->TargetAsioCpuIndex != prevAsioCpu)) {
-        wakeEvent = DevCtx->Shm.NotifyEvent;
-        ObReferenceObject(wakeEvent);
+        Out->WakeEvent = DevCtx->Shm.NotifyEvent;
+        ObReferenceObject(Out->WakeEvent);
         eng->LastNotifiedWriteIdx  = ~0ULL;
         eng->LastNotifiedThreshold = 0U;
     }
 
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
-    *OutWakeEvent = wakeEvent;
     return TRUE;
 }
+#pragma optimize("", on)
 
 _IRQL_requires_(PASSIVE_LEVEL)
 void
@@ -5571,7 +5591,7 @@ NuddcComposeExtStatusFlags(
 
     PAGED_CODE();
 
-    /* H8(b): Report FB_SPARSE_ACTIVE strictly from live runtime eng->FbSparseActive while RUNNING */
+    /* Report FB_SPARSE_ACTIVE strictly from live runtime eng->FbSparseActive while RUNNING */
     if (StreamState == NUDDC_STATE_RUNNING &&
         (req & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U &&
         FbSparseFallbackLatched == 0U &&
@@ -5581,7 +5601,7 @@ NuddcComposeExtStatusFlags(
     if (FbSparseFallbackLatched != 0U) {
         st |= NUDDC_EXT_STAT_FB_SPARSE_FALLBACK;
     }
-    /* H8(a): Never report CHAINED_MDL_ACTIVE on non-32-bit packed WASAPI streams (copy fallback) */
+    /* Never report CHAINED_MDL_ACTIVE on non-32-bit packed WASAPI streams (copy fallback) */
     if (ChainedMdlsSupported &&
         (req & NUDDC_EXT_REQ_CHAINED_MDL) != 0U &&
         ChainedMdlFallbackLatched == 0U &&
@@ -5665,7 +5685,7 @@ NuddcAssignPersistedBlobToKey(
  * + PLUGPLAY_REGKEY_DRIVER mirror for USB port swaps on iSerialNumber == 0 devices).
  * Loaded once during NuddcEvtDeviceAdd (before any stream can start), and written
  * best-effort from NuddcStreamApplyLiveTuning ONLY when persisted audio fields change
- * (H7: LastPersistedBlob is seeded from defaults when absent so toggling TelemetryMode
+ * (LastPersistedBlob is seeded from defaults when absent so toggling TelemetryMode
  * triggers strictly zero registry I/O even on a fresh install).
  */
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -5690,7 +5710,7 @@ NuddcStreamLoadPersistedTuning(
     RtlZeroMemory(&blob, sizeof(blob));
     RtlZeroMemory(&loaded, sizeof(loaded));
 
-    /* 1. M2(c) Primary: driver-wide persistent state key (KMDF 1.25+, survives USB port swaps
+    /* 1. Primary: driver-wide persistent state key (KMDF 1.25+, survives USB port swaps
      *    on iSerialNumber==0 units without stale earlier-port DEVICE blobs shadowing new saves) */
     status = WdfDriverOpenPersistentStateRegistryKey(
         WdfGetDriver(),
@@ -5711,7 +5731,7 @@ NuddcStreamLoadPersistedTuning(
         hKey = NULL;
     }
 
-    /* 2. Fallback 1: device instance hardware key (PLUGPLAY_REGKEY_DEVICE; seamless v1.1.x upgrade) */
+    /* 2. Fallback 1: device instance hardware key (PLUGPLAY_REGKEY_DEVICE; seamless upgrade) */
     if (!loadedOk) {
         status = WdfDeviceOpenRegistryKey(
             DevCtx->Device,
@@ -5768,7 +5788,7 @@ NuddcStreamLoadPersistedTuning(
             loaded.AsioSimdMode, (unsigned)loadedPreroll, (unsigned)loaded.ExtFlags);
     } else {
         /*
-         * H7: Seed LastPersistedBlob from initial defaults when no persisted blob exists so
+         * Seed LastPersistedBlob from initial defaults when no persisted blob exists so
          * telemetry-only SET_TUNING_LIVE never writes PersistedTuningV1 or bumps boot Gen to 2.
          */
         NuddcTuningPackPersistedV1(
@@ -5827,7 +5847,7 @@ NuddcStreamPersistTuningIfChanged(
             NUDDC_LOG_WARN("WdfDeviceOpenRegistryKey(DEVICE, KEY_SET_VALUE) failed: 0x%08X", status);
         }
 
-        /* 2. M2(c) Mirror to driver software key (PLUGPLAY_REGKEY_DRIVER) */
+        /* 2. Mirror to driver software key (PLUGPLAY_REGKEY_DRIVER) */
         status = WdfDeviceOpenRegistryKey(
             DevCtx->Device,
             PLUGPLAY_REGKEY_DRIVER,
@@ -5843,7 +5863,7 @@ NuddcStreamPersistTuningIfChanged(
             hKey = NULL;
         }
 
-        /* 3. M2(c) Mirror to driver-wide persistent state key (survives USB port swaps) */
+        /* 3. Mirror to driver-wide persistent state key (survives USB port swaps) */
         status = WdfDriverOpenPersistentStateRegistryKey(
             WdfGetDriver(),
             KEY_WRITE,
@@ -5875,25 +5895,18 @@ NuddcStreamApplyLiveTuning(
     _Out_ NUDDC_TUNING_PARAMS* EffectiveOut
 )
 {
-    NUDDC_TUNING_PARAMS updated;
-    PKEVENT             wakeEvent             = NULL;
-    LONG                curStreamState        = NUDDC_STATE_CLOSED;
-    uint8_t             fbSparseActive        = 0U;
-    uint8_t             fbSparseFallback      = 0U;
-    uint8_t             activeZeroCopyAllowed = 1U;
-    uint8_t             chainedMdlFallback    = 0U;
-    uint8_t             ppmCacheHit           = 0U;
-    uint8_t             crystalLocked         = 0U;
-    uint8_t             effActiveShiftK       = 0U;
-    uint8_t             telemLeaseActive      = 0U;
-    BOOLEAN             explicitPreroll;
-    BOOLEAN             committed             = FALSE;
-    uint32_t            attempt;
+    NUDDC_TUNING_PARAMS          updated;
+    NUDDC_LIVE_TUNING_COMMIT_OUT commitOut;
+    BOOLEAN                      explicitPreroll;
+    BOOLEAN                      committed = FALSE;
+    uint32_t                     attempt;
 
     PAGED_CODE();
 
     explicitPreroll = ((Requested->ExtFlags & NUDDC_EXT_REQ_PREROLL_EXPLICIT) != 0U) ? TRUE : FALSE;
     RtlZeroMemory(&updated, sizeof(updated));
+    RtlZeroMemory(&commitOut, sizeof(commitOut));
+    commitOut.ActiveZeroCopyAllowed = 1U;
 
     for (attempt = 0U; attempt < 16U; ++attempt) {
         NUDDC_LIVE_TUNING_SNAPSHOT snap;
@@ -5910,7 +5923,7 @@ NuddcStreamApplyLiveTuning(
             reqPreroll = (uint16_t)NUDDC_MAX_PREROLL_MS;
         }
 
-        /* K6: Preserve RequestedPrerollMs on GET_STATS RMW echoes while WASAPI Shared clamps preroll */
+        /* Preserve RequestedPrerollMs on GET_STATS RMW echoes while WASAPI Shared clamps preroll */
         if (explicitPreroll) {
             newRequestedPreroll = reqPreroll;
         } else if (snap.IsWasapiWithBuf != 0U &&
@@ -5977,16 +5990,7 @@ NuddcStreamApplyLiveTuning(
                     &updated,
                     newRequestedPreroll,
                     newMaxRateDot,
-                    &curStreamState,
-                    &fbSparseActive,
-                    &fbSparseFallback,
-                    &activeZeroCopyAllowed,
-                    &chainedMdlFallback,
-                    &ppmCacheHit,
-                    &crystalLocked,
-                    &effActiveShiftK,
-                    &telemLeaseActive,
-                    &wakeEvent)) {
+                    &commitOut)) {
                 committed = TRUE;
                 break;
             }
@@ -6000,29 +6004,29 @@ NuddcStreamApplyLiveTuning(
         return STATUS_RETRY;
     }
 
-    /* H8(d): Reflect live 16 ms Sparse FB stride on EffectiveFbUrbMs/ClampedFlags when active on wire */
+    /* Reflect live 16 ms Sparse FB stride on EffectiveFbUrbMs/ClampedFlags when active on wire */
     NuddcTuningApplySparseFbEffective(
         &updated,
-        (curStreamState == NUDDC_STATE_RUNNING && fbSparseActive != 0U) ? 1U : 0U
+        (commitOut.StreamState == NUDDC_STATE_RUNNING && commitOut.FbSparseActive != 0U) ? 1U : 0U
     );
 
     updated.ExtFlags = NuddcComposeExtStatusFlags(
         &updated,
         DevCtx->ChainedMdlsSupported,
-        curStreamState,
-        fbSparseActive,
-        fbSparseFallback,
-        activeZeroCopyAllowed,
-        chainedMdlFallback,
-        ppmCacheHit,
-        crystalLocked,
-        effActiveShiftK,
-        telemLeaseActive
+        commitOut.StreamState,
+        commitOut.FbSparseActive,
+        commitOut.FbSparseFallback,
+        commitOut.ActiveZeroCopyAllowed,
+        commitOut.ChainedMdlFallback,
+        commitOut.PpmCacheHit,
+        commitOut.CrystalLocked,
+        commitOut.EffectiveActiveShiftK,
+        commitOut.TelemLeaseActive
     );
 
-    if (wakeEvent != NULL) {
-        KeSetEvent(wakeEvent, IO_NO_INCREMENT, FALSE);
-        ObDereferenceObjectDeferDelete(wakeEvent);
+    if (commitOut.WakeEvent != NULL) {
+        KeSetEvent(commitOut.WakeEvent, IO_NO_INCREMENT, FALSE);
+        ObDereferenceObjectDeferDelete(commitOut.WakeEvent);
     }
 
     /* Best-effort PAGE registry persistence (skips I/O if only TelemetryMode changed) */

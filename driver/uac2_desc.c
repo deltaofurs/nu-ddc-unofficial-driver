@@ -28,7 +28,7 @@ NuddcDescFetchAndParse(
     WdfUsbTargetDeviceGetDeviceDescriptor(DevCtx->UsbDevice, &DevCtx->UsbDeviceDesc);
 
     /*
-     * Quirk #1 (device_profile.md): NU-DDC declares bNumConfigurations=2, but
+     * Hardware quirk: NU-DDC declares bNumConfigurations=2, but
      * Config Index 0 (bConfigurationValue=1, 231 bytes) is the sole real config.
      * WdfUsbTargetDeviceRetrieveConfigDescriptor always retrieves Config Index 0.
      */

@@ -1,6 +1,14 @@
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    cmake_minimum_required(VERSION 3.20)
-    project(nuddc_ctl LANGUAGES CXX)
+    cmake_minimum_required(VERSION 3.21)
+    cmake_policy(SET CMP0091 NEW)
+    project(nuddc_ctl
+        VERSION 1.2.1.0
+        DESCRIPTION "NU-DDC Unofficial Driver Control and Diagnostics CLI"
+        LANGUAGES CXX
+    )
+    if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
 endif()
 
 add_executable(nuddc-ctl

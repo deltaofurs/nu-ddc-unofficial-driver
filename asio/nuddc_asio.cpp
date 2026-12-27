@@ -18,7 +18,7 @@ namespace nuddc::asio {
 
 namespace {
 
-constexpr ASIOInt32 kDriverVersionV10    = 0x00010200;
+constexpr ASIOInt32 kDriverVersion       = 0x00010201;
 constexpr ASIOInt32 kBufferGranularity   = static_cast<ASIOInt32>(NUDDC_ASIO_BUFFER_GRANULARITY);
 constexpr uint32_t  kDefaultLockDelay    = 8;
 
@@ -336,6 +336,8 @@ NuddcAsioDriver::NuddcAsioDriver() noexcept
     : m_interleaveFn(ResolvePcmS32InterleaverForMode(NUDDC_SIMD_SSE2))
 {
     InitializeCriticalSection(&m_lifecycleLock);
+    m_channelActive[0].store(false, std::memory_order_relaxed);
+    m_channelActive[1].store(false, std::memory_order_relaxed);
     DllAddRef();
     m_errorMessage[0] = '\0';
 }
@@ -343,6 +345,7 @@ NuddcAsioDriver::NuddcAsioDriver() noexcept
 NuddcAsioDriver::~NuddcAsioDriver() noexcept
 {
     Shutdown();
+    m_persistentPins.Release();
     DeleteCriticalSection(&m_lifecycleLock);
     DllRelease();
 }
@@ -384,7 +387,7 @@ bool NuddcAsioDriver::OnPrefBufCheckThunk(void* ctx) noexcept
         return false;
     }
     return driver->CheckAndNotifyPreferredBufferChange(
-        driver->m_bufferGen.load(std::memory_order_acquire));
+        driver->m_activeStreamBufGen.load(std::memory_order_acquire));
 }
 
 void NuddcAsioDriver::LaunchAsyncLatenciesChangedNotifier(AsioMessageFn asioMsg) noexcept
@@ -394,18 +397,31 @@ void NuddcAsioDriver::LaunchAsyncLatenciesChangedNotifier(AsioMessageFn asioMsg)
     }
 
     const uint64_t expectedGen = m_activeStreamResetGen.load(std::memory_order_acquire);
-    if (m_resetGen.load(std::memory_order_acquire) != expectedGen) {
+    if (expectedGen == 0ULL || m_resetGen.load(std::memory_order_acquire) != expectedGen) {
         return;
     }
 
     m_latencyNotifyPending.store(true, std::memory_order_release);
-    if (m_latencyNotifyInFlight.exchange(true, std::memory_order_acq_rel)) {
-        // Coalesce burst live tuning edits onto the already-active detached notifier thread.
-        return;
+    uint64_t curInFlight = m_latencyNotifyInFlightGen.load(std::memory_order_acquire);
+    for (;;) {
+        if (curInFlight == expectedGen) {
+            // Coalesce burst live tuning edits onto the active notifier for this stream run.
+            return;
+        }
+        if (m_latencyNotifyInFlightGen.compare_exchange_weak(
+                curInFlight, expectedGen, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
     }
 
+    auto releaseInFlight = [&]() noexcept {
+        uint64_t expectedInFlight = expectedGen;
+        (void)m_latencyNotifyInFlightGen.compare_exchange_strong(
+            expectedInFlight, 0ULL, std::memory_order_acq_rel, std::memory_order_acquire);
+    };
+
     if (!TryAddRef()) {
-        m_latencyNotifyInFlight.store(false, std::memory_order_release);
+        releaseInFlight();
         return;
     }
 
@@ -418,7 +434,7 @@ void NuddcAsioDriver::LaunchAsyncLatenciesChangedNotifier(AsioMessageFn asioMsg)
     auto* ctx = static_cast<ResetNotifierContext*>(
         HeapAlloc(GetProcessHeap(), 0, sizeof(ResetNotifierContext)));
     if (ctx == nullptr) {
-        m_latencyNotifyInFlight.store(false, std::memory_order_release);
+        releaseInFlight();
         Release();
         if (hModSelf != nullptr) {
             FreeLibrary(hModSelf);
@@ -439,7 +455,7 @@ void NuddcAsioDriver::LaunchAsyncLatenciesChangedNotifier(AsioMessageFn asioMsg)
                                   nullptr);
     if (hThread == nullptr) {
         HeapFree(GetProcessHeap(), 0, ctx);
-        m_latencyNotifyInFlight.store(false, std::memory_order_release);
+        releaseInFlight();
         Release();
         if (hModSelf != nullptr) {
             FreeLibrary(hModSelf);
@@ -464,28 +480,41 @@ DWORD WINAPI NuddcAsioDriver::LatencyNotifierThreadProc(LPVOID param) noexcept
     HeapFree(GetProcessHeap(), 0, ctx);
 
     if (driver != nullptr) {
-        bool clearedInFlight = false;
+        bool releasedInFlight = false;
         for (;;) {
-            driver->m_latencyNotifyPending.store(false, std::memory_order_release);
             if (driver->m_resetGen.load(std::memory_order_acquire) != expectedGen ||
                 !driver->m_running.load(std::memory_order_acquire)) {
                 break;
             }
+            driver->m_latencyNotifyPending.store(false, std::memory_order_release);
             if (asioMessage != nullptr) {
                 (void)asioMessage(kAsioLatenciesChanged, 0, nullptr, nullptr);
             }
             if (!driver->m_latencyNotifyPending.load(std::memory_order_acquire)) {
-                driver->m_latencyNotifyInFlight.store(false, std::memory_order_release);
-                clearedInFlight = true;
-                if (!driver->m_latencyNotifyPending.load(std::memory_order_acquire) ||
-                    driver->m_latencyNotifyInFlight.exchange(true, std::memory_order_acq_rel)) {
+                uint64_t expectedInFlight = expectedGen;
+                if (!driver->m_latencyNotifyInFlightGen.compare_exchange_strong(
+                        expectedInFlight, 0ULL, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    releasedInFlight = true;
                     break;
                 }
-                clearedInFlight = false;
+                releasedInFlight = true;
+                if (driver->m_resetGen.load(std::memory_order_acquire) != expectedGen ||
+                    !driver->m_running.load(std::memory_order_acquire) ||
+                    !driver->m_latencyNotifyPending.load(std::memory_order_acquire)) {
+                    break;
+                }
+                uint64_t zeroGen = 0ULL;
+                if (!driver->m_latencyNotifyInFlightGen.compare_exchange_strong(
+                        zeroGen, expectedGen, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    break;
+                }
+                releasedInFlight = false;
             }
         }
-        if (!clearedInFlight) {
-            driver->m_latencyNotifyInFlight.store(false, std::memory_order_release);
+        if (!releasedInFlight) {
+            uint64_t expectedInFlight = expectedGen;
+            (void)driver->m_latencyNotifyInFlightGen.compare_exchange_strong(
+                expectedInFlight, 0ULL, std::memory_order_acq_rel, std::memory_order_acquire);
         }
         driver->Release();
     }
@@ -696,11 +725,16 @@ DWORD WINAPI NuddcAsioDriver::PanelWatcherThreadProc(LPVOID param) noexcept
                 return false;
             }
         }
-        return RegNotifyChangeKeyValue(hRegKey,
-                                       FALSE,
-                                       REG_NOTIFY_CHANGE_LAST_SET,
-                                       hRegEvent,
-                                       TRUE) == ERROR_SUCCESS;
+        if (RegNotifyChangeKeyValue(hRegKey,
+                                    FALSE,
+                                    REG_NOTIFY_CHANGE_LAST_SET,
+                                    hRegEvent,
+                                    TRUE) != ERROR_SUCCESS) {
+            RegCloseKey(hRegKey);
+            hRegKey = nullptr;
+            return false;
+        }
+        return true;
     };
 
     bool regArmed = armRegNotify();
@@ -929,8 +963,11 @@ ULONG STDMETHODCALLTYPE NuddcAsioDriver::Release()
             m_workerThread.RequestAsyncStop();
             return 0;
         }
+        // Keep DLL lock count >= 1 across destructor + VirtualFree to narrow DllCanUnloadNow races.
+        DllAddRef();
         this->~NuddcAsioDriver();
         FreeAlignedHeap(this);
+        DllRelease();
         return 0;
     }
     return static_cast<ULONG>(remaining);
@@ -1185,22 +1222,16 @@ void NuddcAsioDriver::FreeDoubleBuffers(bool releaseBackingVa) noexcept
     for (int ch = 0; ch < 2; ++ch) {
         m_channelBuffers[ch][0] = nullptr;
         m_channelBuffers[ch][1] = nullptr;
-        m_channelActive[ch]     = false;
+        m_channelActive[ch].store(false, std::memory_order_release);
     }
     if (releaseBackingVa) {
         m_doubleBuf.ReleaseAndFree();
+        m_persistentPins.Release();
     } else {
-        // Keep backing VA alive across disposeBuffers() -> createBuffers() rate switches
-        // (eliminating cross-core VirtualFree TLB Shootdown IPIs) while releasing VirtualLock.
+        // Keep 192 KB backing VA and persistent object/.text pins alive across
+        // disposeBuffers() -> createBuffers() rate switches (0 TLB Shootdown IPIs,
+        // 0 PE re-parse/VirtualUnlock/VirtualLock churn) while releasing buffer lock.
         m_doubleBuf.ReleaseActiveKeepVa();
-    }
-    if (m_driverObjLocked) {
-        (void)VirtualUnlock(this, sizeof(NuddcAsioDriver));
-        m_driverObjLocked = false;
-    }
-    if (m_dllTextPinHeld) {
-        GetGlobalDllCodePin().Release();
-        m_dllTextPinHeld = false;
     }
     m_doubleBufNeedsZero.store(false, std::memory_order_release);
     m_bufferSize.store(0U, std::memory_order_release);
@@ -1242,10 +1273,9 @@ void NuddcAsioDriver::ReleaseStreamAndReopenHandle() noexcept
     // SignalPendingIoCancel() calls on MTA hosts never race with CloseHandle.
     CloseNotifyEvent();
 
-    if (m_initialized.load(std::memory_order_acquire)) {
-        if (!OpenDeviceHandle()) {
-            m_initialized.store(false, std::memory_order_release);
-        }
+    if (!m_initialized.load(std::memory_order_acquire) || !OpenDeviceHandle()) {
+        m_initialized.store(false, std::memory_order_release);
+        FreeDoubleBuffers(/*releaseBackingVa=*/true);
     }
 }
 
@@ -1681,7 +1711,7 @@ void NuddcAsioDriver::getDriverName(char* name)
 // 3. getDriverVersion
 ASIOInt32 NuddcAsioDriver::getDriverVersion()
 {
-    return kDriverVersionV10;
+    return kDriverVersion;
 }
 
 // 4. getErrorMessage
@@ -1818,9 +1848,10 @@ ASIOError NuddcAsioDriver::start()
          static_cast<uint64_t>(rateHz) + 999ULL) / 1000ULL) + 8U;
     const uint32_t desiredPreroll =
         ((std::max)(targetFill, queueFrames + lowWaterMark) + 7U) & ~7U;
+    const uint32_t halfRing     = (m_ringCapacityFrames / 2U) & ~7U;
     const uint32_t maxPreroll   = (m_ringCapacityFrames > bufFrames * 2U)
-        ? ((m_ringCapacityFrames / 2U) & ~7U)
-        : (bufFrames & ~7U);
+        ? halfRing
+        : (std::min)(bufFrames & ~7U, halfRing);
     const uint32_t prerollFrames = (std::min)(desiredPreroll, maxPreroll);
 
     const uint32_t silenceWord = (m_shmHeader->Meta.FormatTag == NUDDC_FMT_PCM_S32LE)
@@ -1908,9 +1939,9 @@ ASIOError NuddcAsioDriver::start()
     }
 
     // 3. Read post-IOCTL_NUDDC_START Consumer.ActiveUrbMs/ActiveQueueCount, reset monotonic
-    //    position tracker, launch Pro Audio MMCSS worker thread (public default: auto CPU scheduling),
-    //    and publish m_running=true ONLY AFTER Start() succeeds so getSamplePosition() never
-    //    races with m_lastReportedSamplePos reset.
+    //    position tracker, and launch Pro Audio MMCSS worker thread (public default: auto CPU
+    //    scheduling). Start() publishes m_running=true right before ResumeThread() so neither
+    //    getSamplePosition() nor the first bufferSwitch() can race with startup.
     uint32_t postStartUrbMs = ShmLoadAcquire32(&m_shmHeader->Consumer.ActiveUrbMs);
     if (postStartUrbMs < NUDDC_MIN_URB_MS || postStartUrbMs > NUDDC_MAX_URB_MS) {
         postStartUrbMs = effectiveUrbMs;
@@ -1924,10 +1955,11 @@ ASIOError NuddcAsioDriver::start()
 
     m_workerThread.ResetPositionTracking();
 
-    // Advance reset generation for this stream run so any stale detached reset notifier
-    // from an earlier run is guaranteed to self-cancel before invoking asioMessage.
+    // Advance reset generation and snapshot active buffer generation for this stream run so
+    // any stale detached notifier or post-disposeBuffers() prefBuf check self-cancels cleanly.
     const uint64_t streamResetGen = m_resetGen.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
     m_activeStreamResetGen.store(streamResetGen, std::memory_order_release);
+    m_activeStreamBufGen.store(m_bufferGen.load(std::memory_order_acquire), std::memory_order_release);
 
     const bool hostSupportsLatencies = m_hostSupportsLatenciesChanged.load(std::memory_order_acquire);
     const bool hostSupportsReset     = m_hostSupportsResetRequest.load(std::memory_order_acquire);
@@ -1958,8 +1990,10 @@ ASIOError NuddcAsioDriver::start()
     cfg.prefBufCheckCtx        = this;
     cfg.onWorkerExitFinal      = &NuddcAsioDriver::DeferredDestroyTrampoline;
     cfg.workerExitCtx          = this;
+    cfg.externalRunningFlag    = &m_running;
 
     if (!m_workerThread.Start(cfg)) {
+        m_running.store(false, std::memory_order_release);
         DWORD stopBytes = 0;
         (void)DeviceIoControl(m_hDevice, IOCTL_NUDDC_STOP, nullptr, 0U, nullptr, 0U, &stopBytes, nullptr);
         ShmStoreRelease32(&m_shmHeader->Producer.ProducerFlags, 0U);
@@ -1968,7 +2002,6 @@ ASIOError NuddcAsioDriver::start()
         SetErrorMessage("Failed to create MMCSS audio worker thread");
         return ASE_HWMalfunction;
     }
-    m_running.store(true, std::memory_order_release);
 
     return ASE_OK;
 }
@@ -2279,7 +2312,7 @@ ASIOError NuddcAsioDriver::setSampleRate(ASIOSampleRate sampleRate)
 
     m_sampleRateHz.store(newRateHz, std::memory_order_release);
 
-    // M6: If buffers are already allocated under a rate-adaptive PreferredBufferFrames mode
+    // If buffers are already allocated under a rate-adaptive PreferredBufferFrames mode
     // (Auto / Harmonic / Harmonic-Long), the host followed our preferred size, and the new
     // rate recommends a different block size, asynchronously request kAsioResetRequest so
     // hosts that cache getBufferSize() across rate switches cleanly reconfigure buffers.
@@ -2387,7 +2420,7 @@ ASIOError NuddcAsioDriver::getChannelInfo(ASIOChannelInfo* info)
         return ASE_InvalidParameter;
     }
 
-    info->isActive     = m_channelActive[info->channel] ? ASIOTrue : ASIOFalse;
+    info->isActive     = m_channelActive[info->channel].load(std::memory_order_acquire) ? ASIOTrue : ASIOFalse;
     info->channelGroup = 0;
     info->type         = ASIOSTInt32LSB;
     CopyStringBounded(info->name,
@@ -2581,10 +2614,10 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
 
     // 4. Allocate a single contiguous VirtualAlloc block (64B-aligned slots) and pin it in
     //    physical RAM with best-effort VirtualLock (1..17 pages, well within non-admin quota)
-    //    to eliminate soft page faults and minimize D-TLB footprint on CPU #2.
+    //    to eliminate soft page faults and minimize D-TLB footprint on the audio worker core.
     //    Insert a +128 B (2 cache lines, 64B-aligned) anti-4K-aliasing skew before channel 1
-    //    so ch0[i] and ch1[i] never share identical (addr % 4096) offsets on Raptor Lake
-    //    Golden Cove (eliminating MOB/L1d set conflicts at 512/1024/2048/4096-frame sizes).
+    //    so ch0[i] and ch1[i] never share identical (addr % 4096) offsets on modern x86 CPUs
+    //    (eliminating MOB/L1d set conflicts at 512/1024/2048/4096-frame sizes).
     constexpr size_t kAnti4kAliasSkewBytes = 128U;
     const size_t rawBufBytes   = static_cast<size_t>(bufferSize) * sizeof(int32_t);
     const size_t strideBytes   = (rawBufBytes + 63U) & ~static_cast<size_t>(63U);
@@ -2600,22 +2633,18 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
     const size_t totalBytes    = strideBytes * totalBufSlots + channelSkewBytes;
 
     if (!m_doubleBuf.Acquire(totalBytes)) {
+        const DWORD allocErr = GetLastError();
         ReleaseStreamAndReopenHandle();
-        SetErrorMessage("VirtualAlloc failed for ASIO double buffers (err=%lu)", GetLastError());
+        SetErrorMessage("VirtualAlloc failed for ASIO double buffers (err=%lu)", allocErr);
         return ASE_NoMemory;
     }
     void* const basePtr = m_doubleBuf.Data();
     m_doubleBufNeedsZero.store(false, std::memory_order_release);
 
     // Pin our dedicated private page(s) for NuddcAsioDriver (`this`) and the DLL's
-    // executable `.text` section (refcounted across COM instances) so Windows never
-    // trims ASIO code/state pages to Standby List or NVMe while audio buffers are live.
-    if (!m_driverObjLocked) {
-        m_driverObjLocked = TryVirtualLockWithWsExpand(this, sizeof(NuddcAsioDriver));
-    }
-    if (!m_dllTextPinHeld) {
-        m_dllTextPinHeld = GetGlobalDllCodePin().AcquireForModule(DllGetModuleHandle());
-    }
+    // executable `.text` section (idempotent; kept across disposeBuffers() rate switches
+    // and released on Shutdown(), device disconnect, or destruction).
+    m_persistentPins.Acquire(this, sizeof(NuddcAsioDriver), DllGetModuleHandle());
 
     auto* slotBase    = static_cast<uint8_t*>(basePtr);
     size_t slotOffset = 0U;
@@ -2630,7 +2659,7 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
             m_channelBuffers[ch][idx] = ptr;
             bufferInfos[i].buffers[idx] = ptr;
         }
-        m_channelActive[ch] = true;
+        m_channelActive[ch].store(true, std::memory_order_release);
     }
 
     const uint32_t curPrefRegVal    = ReadPreferredBufferRegRaw();

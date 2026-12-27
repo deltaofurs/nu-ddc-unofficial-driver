@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * ks_bus.c - Static child PDO enumeration (NUDDC_ENUM\VID_20B1&PID_3066&KS)
- * gated by Hardware Key EnableWasapiChild (0=ASIO-Only, 1=Hybrid) and
+ * gated by Hardware Key EnableWasapiChild (0=Direct Mode, 1=Hybrid Mode) and
  * direct 12-function kernel bus interface (GUID_NUDDC_KS_BUS_INTERFACE).
  *
  * - All lifetime/hardware control methods serialize on DevCtx->ControlLock.
- * - Hot CPU #2 GetPosition reads 64B PosSnap lock-free via seqlock (16 retries, SpinLock fallback).
- * - Hot CPU #2 SetWritePacket updates 64B ProdLine.WriteStatePacked lock-free via epoch-checked
- *   64-bit CAS (zero SpinLock contention with CPU #1 xHCI DPC).
+ * - Hot GetPosition reads 64B PosSnap lock-free via seqlock (16 retries, SpinLock fallback).
+ * - Hot SetWritePacket updates 64B ProdLine.WriteStatePacked lock-free via epoch-checked
+ *   64-bit CAS (zero SpinLock contention with the xHCI DPC).
  * - PAUSE (ResetPosition==FALSE) strictly preserves ResetEpoch & ProdLine.WriteStatePacked so
  *   PAUSE->RUN and pre-RUN SetWritePacket packets survive intact.
  * - Parent WDFDEVICE is real-referenced via InterfaceReference/InterfaceDereference
@@ -90,8 +90,8 @@ NuddcKsValidateHandleLocked(
 }
 
 /*
- * K-OPT-4: Natural-alignment (8B) stack copy of hot PosSnap fields, avoiding
- * 64B dynamic stack realignment (and rsp, -64) in CPU #2 GetPosition/SetWritePacket.
+ * Natural-alignment (8B) stack copy of hot PosSnap fields, avoiding
+ * 64B dynamic stack realignment (and rsp, -64) in hot GetPosition/SetWritePacket.
  */
 typedef struct _NUDDC_KS_POS_SNAP_COPY {
     uint64_t CompletedFrames;
@@ -111,8 +111,8 @@ typedef struct _NUDDC_KS_POS_SNAP_COPY {
 } NUDDC_KS_POS_SNAP_COPY, *PNUDDC_KS_POS_SNAP_COPY;
 
 /*
- * Lock-free seqlock reader for 64B PosSnap (CPU #2 GetPosition & SetWritePacket).
- * Enforces mandatory compiler barrier BEFORE closing Seq read (Skeptic #129 Sec. 2.3).
+ * Lock-free seqlock reader for 64B PosSnap (hot GetPosition & SetWritePacket).
+ * Enforces mandatory compiler barrier BEFORE closing Seq read.
  */
 static __declspec(noinline) BOOLEAN
 NuddcKsReadPosSnapLockFree(
@@ -159,7 +159,7 @@ NuddcKsReadPosSnapLockFree(
 }
 
 /*
- * Publish consistent 64B WASAPI PosSnap cache line for lock-free CPU #2 readers.
+ * Publish consistent 64B WASAPI PosSnap cache line for lock-free audio-thread readers.
  * Caller MUST hold DevCtx->Hot->LockLine.SpinLock (single non-paged .text instance).
  *
  * Opening odd Seq store uses WriteNoFence + _ReadWriteBarrier() so payload stores
@@ -437,7 +437,7 @@ NuddcKsBusInitInDeviceAdd(
     if (NT_SUCCESS(status)) {
         status = WdfRegistryQueryULong(hKey, &valEnableWasapi, &enableWasapi);
         if (!NT_SUCCESS(status)) {
-            enableWasapi = 0UL; /* Fail-safe to ASIO-Only when value is absent */
+            enableWasapi = 0UL; /* Fail-safe to Direct Mode when value is absent */
         }
         WdfRegistryClose(hKey);
         hKey = NULL;
@@ -446,7 +446,7 @@ NuddcKsBusInitInDeviceAdd(
     }
 
     if (enableWasapi == 0UL) {
-        NUDDC_LOG_INFO("EnableWasapiChild=0: ASIO-Only mode (zero child PDO)");
+        NUDDC_LOG_INFO("EnableWasapiChild=0: Direct Mode (zero child PDO)");
         return STATUS_SUCCESS;
     }
 
@@ -700,7 +700,8 @@ NuddcKsOpenWaveRtStream(
         goto Exit;
     }
 
-    if (devCtx->Ks.StreamOpen) {
+    if (devCtx->Ks.StreamOpen ||
+        ReadAcquire(&devCtx->ActiveStreamOwner) == NUDDC_OWNER_ASIO) {
         status = STATUS_DEVICE_BUSY;
         goto Exit;
     }
@@ -1059,7 +1060,7 @@ NuddcKsStartWaveRtStream(
                     uint32_t periodFrames = snap.KsBufferFrames / snap.KsNotificationCount;
                     uint32_t periodMs     = (uint32_t)(((uint64_t)periodFrames * 1000ULL) / (uint64_t)SampleRateHz);
                     if (periodMs == 10U) {
-                        /* M3(a): Guard Shared 10 ms streams when KSSTATE_RUN precedes SetWritePacket */
+                        /* Guard Shared 10 ms streams when KSSTATE_RUN precedes SetWritePacket */
                         effPacketMode = 1U;
                     }
                 }
@@ -1148,12 +1149,12 @@ NuddcKsStopWaveRtStream(
     if (ReadAcquire(&devCtx->ActiveStreamOwner) == NUDDC_OWNER_WASAPI) {
         canTalkToHw = (ReadAcquire(&devCtx->HardwarePresent) != 0 &&
                        ReadAcquire(&devCtx->DeviceInD0) != 0) ? TRUE : FALSE;
-        /* A4: Clean WASAPI STOP/PAUSE uses graceful 16-24 ms click-free post-roll & retains pools */
+        /* Clean WASAPI STOP/PAUSE uses graceful 16 ms click-free post-roll & retains pools */
         NuddcStreamStopAndDrain(devCtx, canTalkToHw, FALSE, canTalkToHw, canTalkToHw);
     }
 
     /*
-     * PAUSE -> RUN preservation (Skeptic #129 Sec. 2.3):
+     * PAUSE -> RUN preservation:
      *   ONLY bump ResetEpoch and wipe ProdLine.WriteStatePacked on STOP (ResetPosition==TRUE).
      *   On PAUSE (ResetPosition==FALSE), ValidWriteFrames/PacketModeActive survive intact.
      */
@@ -1215,7 +1216,7 @@ NuddcKsCloseWaveRtStream(
     }
 }
 
-/* K-OPT-4: Outlined SpinLock fallback for NuddcKsGetPosition (non-paged .text) */
+/* Outlined SpinLock fallback for NuddcKsGetPosition (non-paged .text) */
 static __declspec(noinline) NTSTATUS
 NuddcKsGetPositionFallbackCold(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -1270,8 +1271,8 @@ NuddcKsGetPositionFallbackCold(
 #endif
 
 /*
- * Lock-free seqlock GetPosition (CPU #2 fast path, 0 SpinLock / 0 IRQL raise).
- * K-OPT-4: Uses 8B-aligned NUDDC_KS_POS_SNAP_COPY (zero 64B stack realignment) and
+ * Lock-free seqlock GetPosition (audio-thread fast path, 0 SpinLock / 0 IRQL raise).
+ * Uses 8B-aligned NUDDC_KS_POS_SNAP_COPY (zero 64B stack realignment) and
  * writes all 48 output bytes directly on success (dropping redundant RtlZeroMemory).
  * Always reads HardwarePresent live so SurpriseRemoval reports removal immediately.
  */
@@ -1329,7 +1330,7 @@ NuddcKsGetPosition(
 #pragma optimize("", on)
 #endif
 
-/* K-OPT-4: Outlined SpinLock fallback for NuddcKsSetWritePacket (non-paged .text) */
+/* Outlined SpinLock fallback for NuddcKsSetWritePacket (non-paged .text) */
 static __declspec(noinline) NTSTATUS
 NuddcKsSetWritePacketFallbackCold(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -1427,7 +1428,7 @@ FallbackExit:
 #endif
 
 /*
- * Lock-free epoch-checked 64-bit CAS SetWritePacket (CPU #2 fast path).
+ * Lock-free epoch-checked 64-bit CAS SetWritePacket (audio-thread fast path).
  * Reads PosSnap via seqlock into 8B-aligned NUDDC_KS_POS_SNAP_COPY (zero 64B stack
  * realignment) and updates ProdLine.WriteStatePacked via CAS matching snap.ResetEpoch.
  */

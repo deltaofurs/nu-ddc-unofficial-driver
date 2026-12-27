@@ -241,7 +241,7 @@ CMiniportWaveRTStream::OnPowerResumeLocked()
                     WriteRelease(&m_RunningForPoll, 0L);
                     WriteRelease(&m_ResumeFailed, 1L);
                     m_State = (status == STATUS_DEVICE_REMOVED) ? KSSTATE_STOP : KSSTATE_PAUSE;
-                    /* M3(b): Wake waiting WaveRT clients immediately so audiodg/apps never hang */
+                    /* Wake waiting WaveRT clients immediately so audiodg/apps never hang */
                     SignalLocalNotifyEvents();
                 }
             }
@@ -362,7 +362,7 @@ CMiniportWaveRTStream::AllocateBufferInternal(
     NTSTATUS status      = STATUS_SUCCESS;
 
     /*
-     * ASMedia ASM2142 <4 GB physical contiguous preference + 64 KB physical
+     * 32-bit xHCI <4 GB physical contiguous preference + 64 KB physical
      * boundary guard (0% xHCI TRB splits on <= 64 KB WaveRT buffers).
      * Strictly PASSIVE_LEVEL allocation priority waterfall:
      *   1. <4 GB contiguous (+ 64 KB boundary if allocBytes <= 64 KB)
@@ -1053,6 +1053,9 @@ CMiniportWaveRTStream::SetWritePacket(
         m_pDeviceRemoved == NULL ||
         ReadAcquire(m_pDeviceRemoved) != 0L) {
         return STATUS_DEVICE_REMOVED;
+    }
+    if (ReadAcquire(&m_ResumeFailed) != 0L) {
+        return STATUS_DEVICE_NOT_CONNECTED;
     }
 
     const ULONG busFlags = ((Flags & KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM) != 0UL)

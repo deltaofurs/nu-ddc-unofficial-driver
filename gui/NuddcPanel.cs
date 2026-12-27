@@ -40,16 +40,17 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyCompany("NU-DDC Unofficial Driver Project")]
 [assembly: AssemblyProduct("NU-DDC Unofficial Minimal Driver")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 NU-DDC Unofficial Driver Project (GPL-3.0-only)")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace NuddcPanel
 {
     // =========================================================================
-    // Win32 Native Interop (PnP, WinVerifyTrust, Single-Instance, Console/Footprint)
+    // Win32 Native Interop (PnP, TelemetryLease IOCTL, Single-Instance, Console/Footprint)
     // =========================================================================
     internal static class NativeMethods
     {
+        public static readonly Guid NuddcDeviceInterfaceGuid = new Guid("6E3D7A41-9B12-4F8C-A310-20B130660001");
         public const uint CM_LOCATE_DEVNODE_NORMAL = 0x00000000;
         public const uint CM_GET_DEVICE_INTERFACE_LIST_PRESENT = 0x00000000;
         public const uint CR_SUCCESS = 0x00000000;
@@ -145,7 +146,7 @@ namespace NuddcPanel
 
         public static string FindFirstNuddcDeviceInterfacePath()
         {
-            Guid ifaceGuid = new Guid("6E3D7A41-9B12-4F8C-A310-20B130660001");
+            Guid ifaceGuid = NuddcDeviceInterfaceGuid;
             uint len = 0U;
             if (CM_Get_Device_Interface_List_SizeW(out len, ref ifaceGuid, null, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || len <= 1U)
             {
@@ -235,17 +236,24 @@ namespace NuddcPanel
         public string ErrorMessage = string.Empty;
     }
 
-    // B-2: Persistent WDFFILEOBJECT telemetry lease holder (auto-released by kernel on close/crash/taskkill)
+    // Persistent WDFFILEOBJECT telemetry lease holder (auto-released by kernel on close/crash/taskkill)
     internal sealed class TelemetryLeaseHandle : IDisposable
     {
         private readonly object _sync = new object();
         private SafeFileHandle _handle;
+        private bool _disposed;
 
         public TelemetryLeaseAcquireResult Acquire()
         {
             TelemetryLeaseAcquireResult res = new TelemetryLeaseAcquireResult();
             lock (_sync)
             {
+                if (_disposed)
+                {
+                    res.Status = TelemetryLeaseAcquireStatus.Failed;
+                    res.ErrorMessage = "TelemetryLeaseHandle already disposed.";
+                    return res;
+                }
                 if (_handle != null && !_handle.IsInvalid && !_handle.IsClosed)
                 {
                     res.Status = TelemetryLeaseAcquireStatus.Acquired;
@@ -315,37 +323,46 @@ namespace NuddcPanel
         {
             lock (_sync)
             {
-                if (_handle == null) { return; }
-                SafeFileHandle h = _handle;
-                _handle = null;
-                try
+                ReleaseLocked();
+            }
+        }
+
+        private void ReleaseLocked()
+        {
+            if (_handle == null) { return; }
+            SafeFileHandle h = _handle;
+            _handle = null;
+            try
+            {
+                if (!h.IsInvalid && !h.IsClosed)
                 {
-                    if (!h.IsInvalid && !h.IsClosed)
-                    {
-                        uint disable = 0U;
-                        uint bytesRet = 0U;
-                        NativeMethods.DeviceIoControl(
-                            h,
-                            NativeMethods.IOCTL_NUDDC_SET_TELEMETRY_LEASE,
-                            ref disable,
-                            4U,
-                            IntPtr.Zero,
-                            0U,
-                            out bytesRet,
-                            IntPtr.Zero);
-                    }
+                    uint disable = 0U;
+                    uint bytesRet = 0U;
+                    NativeMethods.DeviceIoControl(
+                        h,
+                        NativeMethods.IOCTL_NUDDC_SET_TELEMETRY_LEASE,
+                        ref disable,
+                        4U,
+                        IntPtr.Zero,
+                        0U,
+                        out bytesRet,
+                        IntPtr.Zero);
                 }
-                catch (Exception) { }
-                finally
-                {
-                    try { h.Dispose(); } catch (Exception) { }
-                }
+            }
+            catch (Exception) { }
+            finally
+            {
+                try { h.Dispose(); } catch (Exception) { }
             }
         }
 
         public void Dispose()
         {
-            Release();
+            lock (_sync)
+            {
+                _disposed = true;
+                ReleaseLocked();
+            }
         }
     }
 
@@ -426,11 +443,9 @@ namespace NuddcPanel
         public int FbAlign = 1;
         public string FbFilter = "ultra-pure";
         public string Pacing = "ds";
-        public int CaptureFrames = 4;
         public int IirShiftKReq = 6;
         public int IirShiftKEff = 6;
         public string StartMode = "explicit";
-        public int StartMarginMs = 6;
         public string TargetAsioCpuArg = "auto";
         public string SimdMode = "sse2";
         public int BatchMultiplier = 1;
@@ -894,7 +909,14 @@ namespace NuddcPanel
         private static string ReadStr(RegistryKey key, string name, string fallback)
         {
             object val = key.GetValue(name);
-            return (val != null) ? Convert.ToString(val, CultureInfo.InvariantCulture) : fallback;
+            if (val == null) { return fallback; }
+            string str = val as string;
+            if (str != null) { return str; }
+            if (val is int || val is uint || val is long || val is ulong)
+            {
+                return Convert.ToString(val, CultureInfo.InvariantCulture);
+            }
+            return fallback;
         }
     }
 
@@ -971,7 +993,11 @@ namespace NuddcPanel
                 using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"Software\NuddcUnofficial", false))
                 {
                     string installDir = (key != null) ? (key.GetValue("InstallDir") as string) : null;
-                    if (!string.IsNullOrEmpty(installDir)) { return installDir.TrimEnd('\\', '/'); }
+                    if (!string.IsNullOrEmpty(installDir))
+                    {
+                        string trimmed = installDir.Trim().TrimEnd('\\', '/');
+                        if (!string.IsNullOrEmpty(trimmed)) { return trimmed; }
+                    }
                 }
             }
             catch (Exception) { }
@@ -1024,8 +1050,6 @@ namespace NuddcPanel
             {
                 System.IO.Path.Combine(repoRoot, "drivers", "hybrid", "nuddc-ctl.exe"),
                 System.IO.Path.Combine(repoRoot, "drivers", "direct", "nuddc-ctl.exe"),
-                System.IO.Path.Combine(repoRoot, "build", "pkg_hybrid", "nuddc-ctl.exe"),
-                System.IO.Path.Combine(repoRoot, "build", "pkg_direct", "nuddc-ctl.exe"),
                 System.IO.Path.Combine(repoRoot, "build", "vs2022-x64", "bin", "Release", "nuddc-ctl.exe"),
                 System.IO.Path.Combine(exeDir, "nuddc-ctl.exe"),
                 System.IO.Path.Combine(installDir, "nuddc-ctl.exe")
@@ -1069,13 +1093,12 @@ namespace NuddcPanel
         private const string HkcuBufferSubKey = @"Software\NuddcUnofficial";
         private const string HkcuBufferValueName = "PreferredBufferFrames";
         private const uint USBD_STATUS_CANCELED = 0xC0010000U;
-        private static readonly Guid NuddcDeviceInterfaceGuid = new Guid("6E3D7A41-9B12-4F8C-A310-20B130660001");
 
         public static bool IsCustomDriverInterfacePresent()
         {
             try
             {
-                Guid guid = NuddcDeviceInterfaceGuid;
+                Guid guid = NativeMethods.NuddcDeviceInterfaceGuid;
                 uint listLen;
                 if (NativeMethods.CM_Get_Device_Interface_List_SizeW(
                     out listLen, ref guid, null, NativeMethods.CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == NativeMethods.CR_SUCCESS)
@@ -1357,15 +1380,6 @@ namespace NuddcPanel
             return string.Empty;
         }
 
-        public static string DetectPresetOrCustom(TuningSnapshot t, int sampleRateHz, CustomPresetData savedCustom)
-        {
-            if (t == null || !t.HasValues) { return string.Empty; }
-            string builtIn = DetectMatchingPreset(t, sampleRateHz);
-            if (!string.IsNullOrEmpty(builtIn)) { return builtIn; }
-            if (savedCustom != null && savedCustom.MatchesTuning(t)) { return "custom"; }
-            return string.Empty;
-        }
-
         public static string FormatSampleRateKhz(int hz)
         {
             if (hz <= 0) { return string.Empty; }
@@ -1421,18 +1435,20 @@ namespace NuddcPanel
                 body = "WASAPI（普段使いの音）用の子ドライバの接続確認が完了しませんでした。\n" +
                        "音楽アプリを閉じて NU-DDC の USB ケーブルを一度抜き差しし、もう一度「Hybrid版」を押してください。";
             }
-            else if (ContainsCI(combined, "Test Signing") ||
-                     ContainsCI(combined, "TESTSIGNING") ||
-                     ContainsCI(combined, "0xE000022F") ||
-                     ContainsCI(combined, "0xE0000242"))
+            else if (ContainsCI(combined, "ProblemCode=52") ||
+                     (!HasNon52ProblemCode(combined) &&
+                      (ContainsCI(combined, "Test Signing") ||
+                       ContainsCI(combined, "TESTSIGNING") ||
+                       ContainsCI(combined, "0xE000022F") ||
+                       ContainsCI(combined, "0xE0000242"))))
             {
                 body = "Windows のテスト署名モードが無効のため、カスタムドライバを読み込めませんでした。\n" +
                        "テスト署名を有効にして Windows を再起動してから、もう一度お試しください。";
             }
-            else if (ContainsCI(combined, "not currently connected") ||
+            else if (ContainsCI(combined, "is not connected") ||
+                     ContainsCI(combined, "not currently connected") ||
                      ContainsCI(combined, "ERROR_NO_SUCH_DEVINST") ||
-                     ContainsCI(combined, "0xE000020B") ||
-                     ContainsCI(combined, "Parent USB\\VID_20B1&PID_3066 device is not present"))
+                     ContainsCI(combined, "0xE000020B"))
             {
                 body = "WATERFALL NU-DDC がパソコンに認識されていません。\n" +
                        "USB ケーブルの接続と電源を確認してから、もう一度お試しください。";
@@ -1447,13 +1463,12 @@ namespace NuddcPanel
             }
             else if (ContainsCI(combined, "ERROR_SHARING_VIOLATION") ||
                      ContainsCI(combined, "0x00000020") ||
-                     ContainsCI(combined, "being used by another process") ||
-                     ContainsCI(combined, "locked by an open audio app"))
+                     ContainsCI(combined, "being used by another process"))
             {
                 body = "音楽アプリがドライバを使用中のため、切り替えを完了できませんでした。\n" +
                        "foobar2000・Qobuz・Spotify・ブラウザ等を一度閉じてから、もう一度お試しください。";
             }
-            else if (ContainsCI(combined, "Catalog signature is not Valid") ||
+            else if (ContainsCI(combined, "Signature validation failed") ||
                      ContainsCI(combined, "CERT_E_UNTRUSTEDROOT") ||
                      ContainsCI(combined, "0x800B0109") ||
                      ContainsCI(combined, "0xE0000243") ||
@@ -1462,7 +1477,8 @@ namespace NuddcPanel
                 body = "ドライバの署名またはテスト証明書の検証に失敗しました。\n" +
                        "もう一度ボタンを押して再実行するか、詳細ログをご確認ください。";
             }
-            else if (ContainsCI(combined, "Built driver binary not found") || ContainsCI(combined, "Required package file missing"))
+            else if (ContainsCI(combined, "Driver package directory for Edition") ||
+                     ContainsCI(combined, "Required package file missing"))
             {
                 body = "切り替えに必要なドライバファイルが見つかりませんでした。\n" +
                        "ドライバパッケージが揃っているかご確認ください。";
@@ -1492,6 +1508,25 @@ namespace NuddcPanel
                    haystack.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        private static bool HasNon52ProblemCode(string text)
+        {
+            if (string.IsNullOrEmpty(text)) { return false; }
+            int pos = 0;
+            while (pos < text.Length)
+            {
+                int idx = text.IndexOf("ProblemCode=", pos, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) { break; }
+                int valStart = idx + "ProblemCode=".Length;
+                int code;
+                if (valStart < text.Length && TryParseLeadingInt(text.Substring(valStart), out code))
+                {
+                    if (code != 0 && code != 52) { return true; }
+                }
+                pos = valStart;
+            }
+            return false;
+        }
+
         private static bool IsNoiseOrStackLine(string line)
         {
             if (string.IsNullOrEmpty(line)) { return true; }
@@ -1516,7 +1551,8 @@ namespace NuddcPanel
         {
             if (string.IsNullOrEmpty(raw)) { return string.Empty; }
             string s = raw.Trim();
-            if (s.StartsWith("[FAIL]", StringComparison.OrdinalIgnoreCase)) { s = s.Substring(6).Trim(); }
+            if (s.StartsWith("[FAILED]", StringComparison.OrdinalIgnoreCase)) { s = s.Substring(8).Trim(); }
+            else if (s.StartsWith("[FAIL]", StringComparison.OrdinalIgnoreCase)) { s = s.Substring(6).Trim(); }
             else if (s.StartsWith("[ERROR]", StringComparison.OrdinalIgnoreCase)) { s = s.Substring(7).Trim(); }
             else if (s.StartsWith("[ERR]", StringComparison.OrdinalIgnoreCase)) { s = s.Substring(5).Trim(); }
             else if (s.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
@@ -1526,6 +1562,13 @@ namespace NuddcPanel
             }
             if (s.Length > 150) { s = s.Substring(0, 147) + "..."; }
             return s;
+        }
+
+        private static bool IsGenericFailedBanner(string cleaned)
+        {
+            return !string.IsNullOrEmpty(cleaned) &&
+                   cleaned.StartsWith("Install / Switch", StringComparison.OrdinalIgnoreCase) &&
+                   cleaned.EndsWith("failed!", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string ExtractCleanErrorReason(string errorMessage, string capturedLog)
@@ -1560,6 +1603,17 @@ namespace NuddcPanel
                 }
             }
 
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string ln = lines[i].Trim();
+                if (IsNoiseOrStackLine(ln)) { continue; }
+                if (ln.StartsWith("[FAILED]", StringComparison.OrdinalIgnoreCase))
+                {
+                    string c = CleanSingleReason(ln);
+                    if (c.Length > 0 && !IsGenericFailedBanner(c)) { return c; }
+                }
+            }
+
             if (!string.IsNullOrEmpty(errorMessage))
             {
                 string[] errLines = errorMessage.Replace("\r\n", "\n").Split('\n');
@@ -1569,7 +1623,7 @@ namespace NuddcPanel
                     if (!IsNoiseOrStackLine(ln))
                     {
                         string c = CleanSingleReason(ln);
-                        if (c.Length > 0) { return c; }
+                        if (c.Length > 0 && !IsGenericFailedBanner(c)) { return c; }
                     }
                 }
             }
@@ -1584,7 +1638,7 @@ namespace NuddcPanel
                 if (v != null) { return v.ToString(4); }
             }
             catch (Exception) { }
-            return "1.2.0.0";
+            return "1.2.1.0";
         }
 
         public static string ParseInfDriverVersion(string infContent)
@@ -1602,9 +1656,10 @@ namespace NuddcPanel
                 if (line.Length == 0 || line[0] == ';') { continue; }
                 int semi = line.IndexOf(';');
                 if (semi >= 0) { line = line.Substring(0, semi).Trim(); }
-                if (!line.StartsWith("DriverVer", StringComparison.OrdinalIgnoreCase)) { continue; }
                 int eq = line.IndexOf('=');
-                if (eq < 0) { continue; }
+                if (eq <= 0) { continue; }
+                string lhs = line.Substring(0, eq).Trim();
+                if (!string.Equals(lhs, "DriverVer", StringComparison.OrdinalIgnoreCase)) { continue; }
                 string rhs = line.Substring(eq + 1).Trim();
                 int comma = rhs.IndexOf(',');
                 if (comma >= 0 && comma + 1 < rhs.Length)
@@ -1616,6 +1671,26 @@ namespace NuddcPanel
             return string.Empty;
         }
 
+        public static bool IsNewerDriverVersion(string liveVer, string pkgVer)
+        {
+            if (string.IsNullOrEmpty(liveVer) || string.IsNullOrEmpty(pkgVer)) { return false; }
+            string liveTrim = liveVer.Trim();
+            string pkgTrim = pkgVer.Trim();
+            if (string.Equals(liveTrim, pkgTrim, StringComparison.OrdinalIgnoreCase)) { return false; }
+
+            Version vLive;
+            Version vPkg;
+            if (Version.TryParse(liveTrim, out vLive) && Version.TryParse(pkgTrim, out vPkg))
+            {
+                Version normLive = new Version(vLive.Major, vLive.Minor,
+                    vLive.Build < 0 ? 0 : vLive.Build, vLive.Revision < 0 ? 0 : vLive.Revision);
+                Version normPkg = new Version(vPkg.Major, vPkg.Minor,
+                    vPkg.Build < 0 ? 0 : vPkg.Build, vPkg.Revision < 0 ? 0 : vPkg.Revision);
+                return normPkg > normLive;
+            }
+            return false;
+        }
+
         public static string ReadPackagedDriverVersion(string repoRoot)
         {
             if (!string.IsNullOrEmpty(repoRoot))
@@ -1624,8 +1699,6 @@ namespace NuddcPanel
                 {
                     System.IO.Path.Combine(repoRoot, "drivers", "hybrid", "nuddc_hybrid.inf"),
                     System.IO.Path.Combine(repoRoot, "drivers", "direct", "nuddc_direct.inf"),
-                    System.IO.Path.Combine(repoRoot, "build", "pkg_hybrid", "nuddc_hybrid.inf"),
-                    System.IO.Path.Combine(repoRoot, "build", "pkg_direct", "nuddc_direct.inf"),
                     System.IO.Path.Combine(repoRoot, "inf", "nuddc_hybrid.inf"),
                     System.IO.Path.Combine(repoRoot, "inf", "nuddc_direct.inf")
                 };
@@ -1635,7 +1708,7 @@ namespace NuddcPanel
                     {
                         if (File.Exists(candidates[i]))
                         {
-                            string ver = ParseInfDriverVersion(File.ReadAllText(candidates[i], Encoding.ASCII));
+                            string ver = ParseInfDriverVersion(File.ReadAllText(candidates[i], Encoding.UTF8));
                             if (!string.IsNullOrEmpty(ver)) { return ver; }
                         }
                     }
@@ -1988,6 +2061,10 @@ namespace NuddcPanel
             if (!line.StartsWith(keyPrefix, StringComparison.Ordinal)) { return false; }
             int colon = line.IndexOf(':', keyPrefix.Length);
             if (colon < 0) { return false; }
+            for (int i = keyPrefix.Length; i < colon; i++)
+            {
+                if (!char.IsWhiteSpace(line[i])) { return false; }
+            }
             value = line.Substring(colon + 1).Trim();
             return true;
         }
@@ -2338,10 +2415,6 @@ namespace NuddcPanel
                 {
                     t.Pacing = CustomPresetData.NormalizePacing(FirstToken(val));
                 }
-                else if (TryGetKeyValue(line, "FB Capture", out val))
-                {
-                    if (TryParseLeadingInt(val, out n1)) { t.CaptureFrames = n1; }
-                }
                 else if (TryGetKeyValue(line, "FB IIR Shift k", out val))
                 {
                     if (TryParseLeadingInt(ExtractAfterMarker(val, "req "), out n1)) { t.IirShiftKReq = n1; }
@@ -2350,7 +2423,6 @@ namespace NuddcPanel
                 else if (TryGetKeyValue(line, "Start Mode", out val))
                 {
                     t.StartMode = string.Equals(FirstToken(val), "asap", StringComparison.OrdinalIgnoreCase) ? "asap" : "explicit";
-                    if (TryParseLeadingInt(ExtractAfterMarker(val, "margin "), out n1)) { t.StartMarginMs = n1; }
                 }
                 else if (TryGetKeyValue(line, "Target ASIO CPU", out val))
                 {
@@ -2521,6 +2593,7 @@ namespace NuddcPanel
         {
             if (string.IsNullOrEmpty(text) || snap == null) { return; }
             snap.DiagRaw = text;
+            snap.DiagOverall = string.Empty;
 
             int pos = 0;
             int len = text.Length;
@@ -2582,7 +2655,14 @@ namespace NuddcPanel
                 if (frames == 0) { snap.AsioBufferDisplay = "自動 (1024/2048/4096)"; }
                 else if (frames == 1) { snap.AsioBufferDisplay = "自動 (URB同期: 3528/3072/7056)"; }
                 else if (frames == 2) { snap.AsioBufferDisplay = "自動 (URB同期・長: 7056/6144)"; }
-                else { snap.AsioBufferDisplay = string.Format(CultureInfo.InvariantCulture, "{0} サンプル (固定)", frames); }
+                else if (frames >= 64 && frames <= 8192 && (frames % 8) == 0)
+                {
+                    snap.AsioBufferDisplay = string.Format(CultureInfo.InvariantCulture, "{0} サンプル (固定)", frames);
+                }
+                else
+                {
+                    snap.AsioBufferDisplay = string.Format(CultureInfo.InvariantCulture, "{0} サンプル (範囲外)", frames);
+                }
             }
             else if (raw.Length > 0) { snap.AsioBufferDisplay = raw; }
         }
@@ -2657,6 +2737,21 @@ namespace NuddcPanel
             return sb.ToString();
         }
 
+        internal static string ResolvePowerShellExePath()
+        {
+            try
+            {
+                string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                if (!string.IsNullOrEmpty(sysDir))
+                {
+                    string fullPs = System.IO.Path.Combine(sysDir, @"WindowsPowerShell\v1.0\powershell.exe");
+                    if (File.Exists(fullPs)) { return fullPs; }
+                }
+            }
+            catch (Exception) { }
+            return "powershell.exe";
+        }
+
         public static ElevatedScriptResult RunElevatedScript(
             string scriptPath,
             string extraArgs,
@@ -2690,7 +2785,7 @@ namespace NuddcPanel
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "powershell.exe";
+                psi.FileName = ResolvePowerShellExePath();
                 psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encoded;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
@@ -2782,17 +2877,26 @@ namespace NuddcPanel
         {
             if (string.IsNullOrEmpty(text)) { return "(詳細なし)"; }
             string[] lines = text.Replace("\r\n", "\n").Split('\n');
+            string firstNonEmpty = string.Empty;
             for (int i = 0; i < lines.Length; i++)
             {
                 string ln = lines[i].Trim();
-                if (ln.Length > 0) { return ln; }
+                if (ln.Length == 0) { continue; }
+                if (firstNonEmpty.Length == 0) { firstNonEmpty = ln; }
+                if (ln.StartsWith("[ERR]", StringComparison.OrdinalIgnoreCase) ||
+                    ln.StartsWith("[ERROR]", StringComparison.OrdinalIgnoreCase) ||
+                    ln.StartsWith("[FAIL]", StringComparison.OrdinalIgnoreCase) ||
+                    ln.StartsWith("[FAILED]", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ln;
+                }
             }
-            return "(詳細なし)";
+            return (firstNonEmpty.Length > 0) ? firstNonEmpty : "(詳細なし)";
         }
 
         public static string BuildTechnicalSummaryLine(DriverStatusSnapshot snap)
         {
-            if (snap == null || !snap.CustomDriverResponding) { return "詳細ステータス: カスタムドライバ未接続"; }
+            if (snap == null || !snap.CustomDriverResponding || snap.Tuning == null) { return "詳細ステータス: カスタムドライバ未接続"; }
             int batchReq = CustomPresetData.NormalizeBatchMultiplier(snap.Tuning.BatchMultiplier);
             int batchEff = (snap.Tuning.BatchMultiplierEff > 0)
                 ? CustomPresetData.NormalizeBatchMultiplier(snap.Tuning.BatchMultiplierEff)
@@ -2996,7 +3100,7 @@ namespace NuddcPanel
                 "割り込み回数が増えるため、重い作業中は音切れに注意してください。");
 
             map["preset-v334-like"] = new GuideEntry(
-                "preset-v334-like", "音質モード：互換・比較用", "compat / v334-like", "標準挙動との比較用",
+                "preset-v334-like", "音質モード：互換・比較用", "compat", "標準挙動との比較用",
                 "メモリ直結OFF・省通信OFF・標準フィルタ・フル計測（TelemetryMode=1）など、一般的な標準ドライバに近い動作条件を一括適用します。",
                 "「極限静音」と切り替えながら、各最適化の違いを手軽に聴き比べできます。",
                 "比較互換のため計測（TelemetryMode=1）が有効になります。「極限静音」等へ戻すと自動で静音（OFF）に復帰します。");
@@ -3495,6 +3599,7 @@ namespace NuddcPanel
             Padding = new Thickness(2);
             Height = 26;
             Width = 114;
+            Focusable = true;
             SnapsToDevicePixels = true;
 
             Grid grid = new Grid();
@@ -3537,6 +3642,33 @@ namespace NuddcPanel
             grid.Children.Add(_segA);
             grid.Children.Add(_segB);
             Child = grid;
+
+            KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (!_enabledVisual) { return; }
+                if (e.Key == Key.Left && !_isA)
+                {
+                    e.Handled = true;
+                    _isA = true;
+                    UpdateVisuals();
+                    if (ValueChanged != null) { ValueChanged(this, ValueA); }
+                }
+                else if (e.Key == Key.Right && _isA)
+                {
+                    e.Handled = true;
+                    _isA = false;
+                    UpdateVisuals();
+                    if (ValueChanged != null) { ValueChanged(this, ValueB); }
+                }
+                else if (e.Key == Key.Space || e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    _isA = !_isA;
+                    UpdateVisuals();
+                    if (ValueChanged != null) { ValueChanged(this, _isA ? ValueA : ValueB); }
+                }
+            };
+
             UpdateVisuals();
         }
 
@@ -3775,6 +3907,7 @@ namespace NuddcPanel
             {
                 _hovered = false;
                 _pressed = false;
+                if (IsMouseCaptured) { ReleaseMouseCapture(); }
             }
             Cursor = enabled ? Cursors.Hand : Cursors.Arrow;
             UpdateVisuals();
@@ -3996,8 +4129,11 @@ namespace NuddcPanel
         private TextBlock _txtLiveStrip;
         private TextBox _txtViewer;
         private bool _showingOpLog = true;
+        private bool _isClosing;
 
         public bool IsShowingOpLog { get { return _showingOpLog; } }
+        public bool IsClosing { get { return _isClosing; } }
+        internal void MarkClosingForTest() { _isClosing = true; }
         public FrameworkElement RootContent { get { return _rootContent; } }
 
         public DiagnosticsWindow(MainWindow ownerMain)
@@ -4011,6 +4147,7 @@ namespace NuddcPanel
 
             Closing += delegate(object s, CancelEventArgs e)
             {
+                _isClosing = true;
                 if (_ownerMain != null)
                 {
                     _ownerMain.OnDiagnosticsWindowClosing();
@@ -4275,7 +4412,7 @@ namespace NuddcPanel
                 _btnLiveToggle.Background = isOn ? UiTheme.AmberBg : UiTheme.CardBg;
                 _btnLiveToggle.Foreground = isOn ? UiTheme.AmberText : UiTheme.TextPrimary;
                 _btnLiveToggle.BorderBrush = isOn ? UiTheme.AmberBorder : UiTheme.SegTrackBorder;
-                _btnLiveToggle.IsEnabled = !busy && customReady;
+                _btnLiveToggle.IsEnabled = !busy && (isOn || customReady);
             }
             if (_txtLiveStrip != null && !string.IsNullOrEmpty(readoutText))
             {
@@ -4602,21 +4739,20 @@ namespace NuddcPanel
         private TextBlock _txtGuideImpact;
         private Grid _rowGuideNote;
         private TextBlock _txtGuideNote;
-        private Button _btnOpenAllHelp;
 
         // Bottom Status Bar
         private Ellipse _dotBottomStatus;
         private TextBlock _txtBottomStatus;
-        private Button _btnBottomDiagLink;
 
         // Sub-windows (created ONLY on click)
         private DiagnosticsWindow _diagWindow;
         private HelpReferenceWindow _helpWindow;
+        private HwndSource _hwndSource;
 
         // Live Monitor Timer (STRICTLY OFF by default — created/started ONLY inside DiagnosticsWindow)
         private DispatcherTimer _liveTimer;
         private bool _livePollInFlight;
-        private bool _liveMonitorStartInFlight;
+        private bool _legacyTelemStartInFlight;
         private bool _stopLiveMonitorInFlight;
         private bool _pendingTelemetryStopAfterBusy;
         private bool _telemetryEnabledByUser;
@@ -4653,6 +4789,8 @@ namespace NuddcPanel
         internal bool IsTelemetryLeaseActive { get { return _telemetryLeaseActive; } }
         internal string CurrentLiveMonitorReadout { get { return _liveMonitorReadout; } }
         internal SelectableCard CardDriverHybrid { get { return _cardDriverHybrid; } }
+        internal SelectableCard CardDriverAsio { get { return _cardDriverAsio; } }
+        internal string CurrentDriverPillText { get { return _txtPillDriver != null ? _txtPillDriver.Text : string.Empty; } }
 
         internal void SetTelemetryEnabledByUserForTest(bool enabled)
         {
@@ -4786,8 +4924,8 @@ namespace NuddcPanel
             base.OnSourceInitialized(e);
             if (_showMeMessageId != 0U)
             {
-                HwndSource src = HwndSource.FromVisual(this) as HwndSource;
-                if (src != null) { src.AddHook(WndProcHook); }
+                _hwndSource = HwndSource.FromVisual(this) as HwndSource;
+                if (_hwndSource != null) { _hwndSource.AddHook(WndProcHook); }
             }
         }
 
@@ -5507,12 +5645,12 @@ namespace NuddcPanel
             // Guide Header
             DockPanel header = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
 
-            _btnOpenAllHelp = UiTheme.CreateStyledButton("全15項目の説明一覧", "LightButtonStyle", 25);
-            _btnOpenAllHelp.FontSize = 11.2;
-            _btnOpenAllHelp.Padding = new Thickness(10, 0, 10, 0);
-            _btnOpenAllHelp.Click += delegate { OpenHelpReferenceWindow(); };
-            DockPanel.SetDock(_btnOpenAllHelp, Dock.Right);
-            header.Children.Add(_btnOpenAllHelp);
+            Button btnOpenAllHelp = UiTheme.CreateStyledButton("全15項目の説明一覧", "LightButtonStyle", 25);
+            btnOpenAllHelp.FontSize = 11.2;
+            btnOpenAllHelp.Padding = new Thickness(10, 0, 10, 0);
+            btnOpenAllHelp.Click += delegate { OpenHelpReferenceWindow(); };
+            DockPanel.SetDock(btnOpenAllHelp, Dock.Right);
+            header.Children.Add(btnOpenAllHelp);
 
             WrapPanel titleGroup = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
@@ -5708,11 +5846,11 @@ namespace NuddcPanel
 
             DockPanel dock = new DockPanel { LastChildFill = true };
 
-            _btnBottomDiagLink = UiTheme.CreateStyledButton("診断・ログを開く ›", "LinkButtonStyle", 22);
-            _btnBottomDiagLink.VerticalAlignment = VerticalAlignment.Center;
-            _btnBottomDiagLink.Click += delegate { OpenDiagnosticsWindow(true); };
-            DockPanel.SetDock(_btnBottomDiagLink, Dock.Right);
-            dock.Children.Add(_btnBottomDiagLink);
+            Button btnBottomDiagLink = UiTheme.CreateStyledButton("診断・ログを開く ›", "LinkButtonStyle", 22);
+            btnBottomDiagLink.VerticalAlignment = VerticalAlignment.Center;
+            btnBottomDiagLink.Click += delegate { OpenDiagnosticsWindow(true); };
+            DockPanel.SetDock(btnBottomDiagLink, Dock.Right);
+            dock.Children.Add(btnBottomDiagLink);
 
             StackPanel left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _dotBottomStatus = new Ellipse { Width = 7, Height = 7, Fill = UiTheme.GreenText, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
@@ -5738,6 +5876,7 @@ namespace NuddcPanel
         // =====================================================================
         private void OpenDiagnosticsWindow(bool showOpLog)
         {
+            if (_closing) { return; }
             if (_diagWindow == null)
             {
                 _diagWindow = new DiagnosticsWindow(this);
@@ -5756,6 +5895,7 @@ namespace NuddcPanel
 
         private void OpenHelpReferenceWindow()
         {
+            if (_closing) { return; }
             if (_helpWindow == null)
             {
                 _helpWindow = new HelpReferenceWindow();
@@ -5902,7 +6042,7 @@ namespace NuddcPanel
 
         public void StartRefreshStatus(bool silentIfClean, string overrideStatusMessage, SolidColorBrush overrideStatusBrush)
         {
-            if (IsBusy || _closing) { return; }
+            if (IsBusy || _closing || _switchConfirmOpen) { return; }
             ++_statusEpoch;
 
             if (!DriverService.IsCustomDriverInterfacePresent())
@@ -5927,8 +6067,28 @@ namespace NuddcPanel
                 });
         }
 
+        private void ScheduleRefreshAfterBusy(bool silentIfClean, string overrideStatusMessage, SolidColorBrush overrideStatusBrush)
+        {
+            if (_closing) { return; }
+            if (_stopLiveMonitorInFlight)
+            {
+                _stopLiveMonitorContinuations.Add(delegate
+                {
+                    StartRefreshStatus(silentIfClean, overrideStatusMessage, overrideStatusBrush);
+                });
+                return;
+            }
+            StartRefreshStatus(silentIfClean, overrideStatusMessage, overrideStatusBrush);
+        }
+
         private void FinishRefreshStatus(DriverStatusSnapshot snap, bool silentIfClean, string overrideStatusMessage, SolidColorBrush overrideStatusBrush)
         {
+            if (snap != null && snap.CustomDriverResponding && !IsLiveMonitoringActive &&
+                !string.IsNullOrEmpty(_liveMonitorReadout) &&
+                _liveMonitorReadout.IndexOf("自動停止", StringComparison.Ordinal) >= 0)
+            {
+                _liveMonitorReadout = "ライブ監視: OFF（既定・バックグラウンド通信ゼロで静音維持）";
+            }
             ApplyStatusToUi(snap);
             if (!silentIfClean || !snap.CustomDriverResponding)
             {
@@ -5957,12 +6117,18 @@ namespace NuddcPanel
         {
             if (snap == null) { return; }
             _lastStatus = snap;
-            if (snap.Tuning != null && snap.Tuning.HasValues && !snap.Tuning.IsPrerollClamped)
+            if (!snap.CustomDriverResponding)
+            {
+                _lastUnclampedPrerollMs = null;
+            }
+            else if (snap.Tuning != null && snap.Tuning.HasValues && !snap.Tuning.IsPrerollClamped)
             {
                 _lastUnclampedPrerollMs = snap.Tuning.RateChangePrerollMs;
             }
 
             bool hybridKsMissing = DriverService.IsHybridKsChildMissing(snap);
+            bool hasPnpProblem = (snap.Pnp != null && snap.Pnp.ProblemCode != 0U);
+            bool customUnresponsive = (!snap.CustomDriverResponding && !string.IsNullOrEmpty(snap.CtlExePath));
 
             // 0. Top Header Version Badge (live installed driver version vs built package)
             UpdateVersionHeader(snap);
@@ -5971,7 +6137,17 @@ namespace NuddcPanel
             switch (snap.ResolvedBindingKind)
             {
                 case DriverBindingKind.EditionBHybrid:
-                    if (hybridKsMissing)
+                    if (hasPnpProblem)
+                    {
+                        UiTheme.SetPillVisual(_pillDriver, _txtPillDriver,
+                            string.Format(CultureInfo.InvariantCulture, "▲ Hybrid版（エラー Code {0}）", snap.Pnp.ProblemCode),
+                            UiTheme.RedText, UiTheme.RedBg, UiTheme.RedBorder);
+                    }
+                    else if (customUnresponsive)
+                    {
+                        UiTheme.SetPillVisual(_pillDriver, _txtPillDriver, "▲ Hybrid版（未応答）", UiTheme.AmberText, UiTheme.AmberBg, UiTheme.AmberBorder);
+                    }
+                    else if (hybridKsMissing)
                     {
                         UiTheme.SetPillVisual(_pillDriver, _txtPillDriver, "▲ Hybrid版（WASAPI未接続）", UiTheme.AmberText, UiTheme.AmberBg, UiTheme.AmberBorder);
                     }
@@ -5981,7 +6157,20 @@ namespace NuddcPanel
                     }
                     break;
                 case DriverBindingKind.EditionAAsioOnly:
-                    UiTheme.SetPillVisual(_pillDriver, _txtPillDriver, "● Direct版（WASAPIなし）稼働中", UiTheme.AccentBlueDark, UiTheme.AccentSoftBg, UiTheme.AccentSoftBorder);
+                    if (hasPnpProblem)
+                    {
+                        UiTheme.SetPillVisual(_pillDriver, _txtPillDriver,
+                            string.Format(CultureInfo.InvariantCulture, "▲ Direct版（エラー Code {0}）", snap.Pnp.ProblemCode),
+                            UiTheme.RedText, UiTheme.RedBg, UiTheme.RedBorder);
+                    }
+                    else if (customUnresponsive)
+                    {
+                        UiTheme.SetPillVisual(_pillDriver, _txtPillDriver, "▲ Direct版（未応答）", UiTheme.AmberText, UiTheme.AmberBg, UiTheme.AmberBorder);
+                    }
+                    else
+                    {
+                        UiTheme.SetPillVisual(_pillDriver, _txtPillDriver, "● Direct版（WASAPIなし）稼働中", UiTheme.AccentBlueDark, UiTheme.AccentSoftBg, UiTheme.AccentSoftBorder);
+                    }
                     break;
                 case DriverBindingKind.JLsoundsV334:
                     UiTheme.SetPillVisual(_pillDriver, _txtPillDriver, "● メーカー/OEMドライバ 稼働中", UiTheme.AmberText, UiTheme.AmberBg, UiTheme.AmberBorder);
@@ -6050,8 +6239,15 @@ namespace NuddcPanel
             bool isNonCustom = (snap.ResolvedBindingKind == DriverBindingKind.JLsoundsV334 ||
                                 snap.ResolvedBindingKind == DriverBindingKind.WindowsInbox);
 
-            _cardDriverHybrid.SetActiveState(isHybrid, isHybrid && hybridKsMissing, isHybrid ? (hybridKsMissing ? "要修復" : "使用中") : string.Empty);
-            _cardDriverAsio.SetActiveState(isAsioOnly, false, isAsioOnly ? "使用中" : string.Empty);
+            bool hybridWarn = isHybrid && (hasPnpProblem || customUnresponsive || hybridKsMissing);
+            string hybridBadge = !isHybrid ? string.Empty
+                : (hasPnpProblem ? "エラー" : (customUnresponsive ? "要確認" : (hybridKsMissing ? "要修復" : "使用中")));
+            bool asioWarn = isAsioOnly && (hasPnpProblem || customUnresponsive);
+            string asioBadge = !isAsioOnly ? string.Empty
+                : (hasPnpProblem ? "エラー" : (customUnresponsive ? "要確認" : "使用中"));
+
+            _cardDriverHybrid.SetActiveState(isHybrid, hybridWarn, hybridBadge);
+            _cardDriverAsio.SetActiveState(isAsioOnly, asioWarn, asioBadge);
             _cardDriverV334.SetActiveState(isNonCustom, false, isNonCustom ? "標準/既存" : string.Empty);
 
             if (snap.Pnp != null && !snap.Pnp.FoundPresent)
@@ -6106,8 +6302,7 @@ namespace NuddcPanel
 
             if (isCustom && !string.IsNullOrEmpty(liveVer))
             {
-                bool hasUpdate = !string.IsNullOrEmpty(pkgVer) &&
-                                 !string.Equals(liveVer, pkgVer, StringComparison.OrdinalIgnoreCase);
+                bool hasUpdate = DriverService.IsNewerDriverVersion(liveVer, pkgVer);
                 if (hasUpdate)
                 {
                     UiTheme.SetPillVisual(_badgeVersion, _txtHeaderVersion,
@@ -6177,7 +6372,7 @@ namespace NuddcPanel
 
         private void UpdatePresetHighlight(DriverStatusSnapshot snap)
         {
-            bool hasLive = (snap != null && snap.CustomDriverResponding && snap.Tuning.HasValues);
+            bool hasLive = (snap != null && snap.CustomDriverResponding && snap.Tuning != null && snap.Tuning.HasValues);
             string matchedBuiltIn = hasLive
                 ? DriverService.DetectMatchingPreset(snap.Tuning, snap.SampleRateHz)
                 : string.Empty;
@@ -6208,7 +6403,7 @@ namespace NuddcPanel
         private void UpdateTuningStatusPill(DriverStatusSnapshot snap)
         {
             UpdateCrystalLockIndicator(snap);
-            if (snap == null || !snap.CustomDriverResponding)
+            if (snap == null || !snap.CustomDriverResponding || snap.Tuning == null)
             {
                 UiTheme.SetPillVisual(_pillTuneStatus, _txtPillTuneStatus, "カスタムドライバで有効", UiTheme.NeutralPillText, UiTheme.NeutralPillBg, UiTheme.NeutralPillBorder);
                 _rowUrbMs.SetEffectiveTag(string.Empty);
@@ -6333,11 +6528,31 @@ namespace NuddcPanel
             try
             {
                 string val;
-                if (frames.Value == 0) { val = "auto"; }
-                else if (frames.Value == 1) { val = "harmonic"; }
-                else if (frames.Value == 2) { val = "harmonic-long"; }
-                else { val = frames.Value.ToString(CultureInfo.InvariantCulture); }
-                SelectComboValueOrAppend(_cmbAsioBuffer, val, frames.Value.ToString(CultureInfo.InvariantCulture) + " サンプル");
+                string fallbackLabel;
+                if (frames.Value == 0)
+                {
+                    val = "auto";
+                    fallbackLabel = "自動・標準（迷ったらこれ）";
+                }
+                else if (frames.Value == 1)
+                {
+                    val = "harmonic";
+                    fallbackLabel = "自動・URB同期（音楽鑑賞おすすめ）";
+                }
+                else if (frames.Value == 2)
+                {
+                    val = "harmonic-long";
+                    fallbackLabel = "自動・URB同期 長め（超静音）";
+                }
+                else
+                {
+                    val = frames.Value.ToString(CultureInfo.InvariantCulture);
+                    bool validCustom = (frames.Value >= 64 && frames.Value <= 8192 && (frames.Value % 8) == 0);
+                    fallbackLabel = validCustom
+                        ? (val + " サンプル")
+                        : (val + " サンプル (範囲外)");
+                }
+                SelectComboValueOrAppend(_cmbAsioBuffer, val, fallbackLabel);
             }
             finally { _suppressEvents = false; }
         }
@@ -6458,8 +6673,8 @@ namespace NuddcPanel
                 AppendOpLog("[ERR] スクリプトが見つかりません: " + scriptPath);
                 SetStatusBarMessage("切り替え用パッケージが見つかりません", UiTheme.RedText);
                 string missingMsg = string.Equals(plan.ScriptFileName, "install_or_switch.ps1", StringComparison.OrdinalIgnoreCase)
-                    ? "ドライバ切替用パッケージ（scripts / drivers フォルダ）が見つかりませんでした。\n\n配布 ZIP（NU-DDC_Unofficial_Driver_v1.2.0_win64.zip）を展開したフォルダが移動・削除されている可能性があります。\nZIP を再度すべて展開し、展開フォルダ内の「0_コントロールパネルを開く.cmd」から起動してください。\n\n（音質モード・詳細設定・アンインストールはこの画面のまま利用できます）"
-                    : "アンインストール用スクリプトが見つかりませんでした。\n\n配布 ZIP（NU-DDC_Unofficial_Driver_v1.2.0_win64.zip）をすべて展開し、展開フォルダ内の「4_アンインストール（元のドライバへ戻す）.cmd」を実行してください。";
+                    ? "ドライバ切替用パッケージ（scripts / drivers フォルダ）が見つかりませんでした。\n\n配布 ZIP（NU-DDC_Unofficial_Driver_v1.2.1_win64.zip）を展開したフォルダが移動・削除されている可能性があります。\nZIP を再度すべて展開し、展開フォルダ内の「0_コントロールパネルを開く.cmd」から起動してください。\n\n（音質モード・詳細設定・アンインストールはこの画面のまま利用できます）"
+                    : "アンインストール用スクリプトが見つかりませんでした。\n\n配布 ZIP（NU-DDC_Unofficial_Driver_v1.2.1_win64.zip）をすべて展開し、展開フォルダ内の「4_アンインストール（元のドライバへ戻す）.cmd」を実行してください。";
                 MessageBox.Show(this, missingMsg, "パッケージが見つかりません", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -6587,7 +6802,7 @@ namespace NuddcPanel
 
         private void OnSaveCustomPresetClicked(object sender, RoutedEventArgs e)
         {
-            if (IsBusy) { return; }
+            if (IsBusy || _closing || _switchConfirmOpen) { return; }
             if (!_lastStatus.CustomDriverResponding || !_lastStatus.Tuning.HasValues)
             {
                 MessageBox.Show(this, "現在「" + _lastStatus.ResolvedBindingLabel + "」のためカスタム設定を保存できません。\n先に左上のボタンで「Hybrid版」または「Direct版」へ切り替えてください。", "カスタムドライバ未接続", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -6613,7 +6828,7 @@ namespace NuddcPanel
 
         private void OnCustomPresetCardClicked(SelectableCard card)
         {
-            if (IsBusy) { return; }
+            if (IsBusy || _closing || _switchConfirmOpen) { return; }
             if (!_lastStatus.CustomDriverResponding)
             {
                 MessageBox.Show(this, "現在「" + _lastStatus.ResolvedBindingLabel + "」のため音質モードを変更できません。\n先に左上のボタンで「Hybrid版」または「Direct版」へ切り替えてください。", "カスタムドライバ未接続", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -6640,7 +6855,7 @@ namespace NuddcPanel
             if (string.IsNullOrEmpty(ctl)) { AppendOpLog("[ERR] nuddc-ctl.exe が見つかりません。"); return; }
 
             CustomPresetData target = _savedCustomPreset;
-            /* When B-2 TelemetryLease is active, keep ActiveTuning.TelemetryMode=0 untouched */
+            /* When FileObject TelemetryLease is active, keep ActiveTuning.TelemetryMode=0 untouched */
             bool legacyTelemOn = !_telemetryLeaseActive && (IsLiveMonitoringActive || _telemetryEnabledByUser);
             string tuneArgs = target.ToTuneArgs(legacyTelemOn);
             bool applyBuf = (_chkPresetAutoBuffer.IsChecked == true) && !string.IsNullOrEmpty(target.BufferFrames);
@@ -6667,7 +6882,6 @@ namespace NuddcPanel
                 },
                 delegate(CustomRecallResult r)
                 {
-                    SetBusy(false);
                     string doneMsg = null;
                     SolidColorBrush doneBrush = UiTheme.GreenText;
                     if (r.TuneRes != null && r.TuneRes.ExitCode == 0)
@@ -6704,7 +6918,8 @@ namespace NuddcPanel
                         doneBrush = UiTheme.RedText;
                         SetStatusBarMessage(doneMsg, UiTheme.RedText);
                     }
-                    StartRefreshStatus(true, doneMsg, doneBrush);
+                    SetBusy(false);
+                    ScheduleRefreshAfterBusy(true, doneMsg, doneBrush);
                 },
                 delegate(Exception ex)
                 {
@@ -6716,7 +6931,7 @@ namespace NuddcPanel
 
         private void OnPresetCardClicked(SelectableCard card)
         {
-            if (IsBusy || card == null) { return; }
+            if (IsBusy || _closing || _switchConfirmOpen || card == null) { return; }
             string tag = card.ActionTag as string;
             if (string.IsNullOrEmpty(tag)) { return; }
             int bar = tag.IndexOf('|');
@@ -6747,8 +6962,8 @@ namespace NuddcPanel
             }
 
             bool saveBuf = (_chkPresetAutoBuffer.IsChecked == true);
-            /* B-2 TelemetryLease survives preset switches transparently without mutating TelemetryMode=1;
-               in legacy pre-0x807 mode, pass --keep-telemetry on the single preset invocation (GUI-OPT-1). */
+            /* FileObject TelemetryLease survives preset switches transparently without mutating TelemetryMode=1;
+               in legacy pre-0x807 mode, pass --keep-telemetry on the single preset invocation. */
             bool keepTelem = !_telemetryLeaseActive && (IsLiveMonitoringActive || _telemetryEnabledByUser);
             string args = BuildPresetCtlArgs(presetId, saveBuf, keepTelem);
             ++_statusEpoch;
@@ -6763,14 +6978,13 @@ namespace NuddcPanel
                 },
                 delegate(CtlRunResult presetRes)
                 {
-                    SetBusy(false);
                     string doneMsg = null;
                     SolidColorBrush doneBrush = UiTheme.GreenText;
                     if (presetRes != null && presetRes.ExitCode == 0)
                     {
                         _preferCustomCardHighlight = false;
                         if (presetId == "ultra-quiet" || presetId == "balanced") { _lastUnclampedPrerollMs = 40; }
-                        else if (presetId == "low-latency" || presetId == "v334-like") { _lastUnclampedPrerollMs = 0; }
+                        else if (presetId == "low-latency" || presetId == "v334-like" || presetId == "compat") { _lastUnclampedPrerollMs = 0; }
                         DriverService.ParseTuneHeader(presetRes.StdOut, _lastStatus);
                         DriverService.ParseTuningSection(presetRes.StdOut, _lastStatus.Tuning);
                         if (saveBuf)
@@ -6799,7 +7013,8 @@ namespace NuddcPanel
                         doneBrush = UiTheme.RedText;
                         SetStatusBarMessage(doneMsg, UiTheme.RedText);
                     }
-                    StartRefreshStatus(true, doneMsg, doneBrush);
+                    SetBusy(false);
+                    ScheduleRefreshAfterBusy(true, doneMsg, doneBrush);
                 },
                 delegate(Exception ex)
                 {
@@ -6811,7 +7026,7 @@ namespace NuddcPanel
 
         private void OnApplyBufferClicked(object sender, RoutedEventArgs e)
         {
-            if (IsBusy) { return; }
+            if (IsBusy || _closing || _switchConfirmOpen) { return; }
             string ctl = PathResolver.FindCtlExe(_repoRoot);
             if (string.IsNullOrEmpty(ctl))
             {
@@ -6860,7 +7075,7 @@ namespace NuddcPanel
         private void OnSegmentedToggleChanged(SegmentedToggle toggle, string newVal)
         {
             if (_suppressEvents || _headlessMode) { return; }
-            if (IsBusy || !_lastStatus.CustomDriverResponding)
+            if (IsBusy || _closing || _switchConfirmOpen || !_lastStatus.CustomDriverResponding)
             {
                 SyncTuningControlsFromSnapshot(_lastStatus.Tuning, _lastStatus.CustomDriverResponding);
                 return;
@@ -6871,7 +7086,7 @@ namespace NuddcPanel
         private void OnTuneComboChanged(object sender, SelectionChangedEventArgs e)
         {
             if (_suppressEvents || _headlessMode) { return; }
-            if (IsBusy || !_lastStatus.CustomDriverResponding)
+            if (IsBusy || _closing || _switchConfirmOpen || !_lastStatus.CustomDriverResponding)
             {
                 SyncTuningControlsFromSnapshot(_lastStatus.Tuning, _lastStatus.CustomDriverResponding);
                 return;
@@ -6930,7 +7145,7 @@ namespace NuddcPanel
             RunCtlAsync(ctl, args, 3000,
                 delegate(CtlRunResult res)
                 {
-                    SetBusy(false);
+                    bool needDisconnectRefresh = false;
                     if (res.ExitCode == 0)
                     {
                         DriverService.ParseTuneHeader(res.StdOut, _lastStatus);
@@ -6964,6 +7179,12 @@ namespace NuddcPanel
                         AppendOpLog("[ERR] 詳細設定の反映失敗: " + DriverService.ExtractFirstErrorLine(res.CombinedOutput));
                         SetStatusBarMessage("詳細設定の反映に失敗しました（診断・ログを確認）", UiTheme.RedText);
                         SyncTuningControlsFromSnapshot(_lastStatus.Tuning, _lastStatus.CustomDriverResponding);
+                        needDisconnectRefresh = !DriverService.IsCustomDriverInterfacePresent();
+                    }
+                    SetBusy(false);
+                    if (needDisconnectRefresh)
+                    {
+                        ScheduleRefreshAfterBusy(true, "詳細設定の反映に失敗しました（デバイス未接続）", UiTheme.RedText);
                     }
                 },
                 delegate(Exception ex)
@@ -6995,7 +7216,7 @@ namespace NuddcPanel
         // =====================================================================
         public void StartDiagnosticReport(string subCmd, string title)
         {
-            if (IsBusy) { return; }
+            if (IsBusy || _closing || _switchConfirmOpen) { return; }
             if (!_lastStatus.CustomDriverResponding)
             {
                 _diagReportText = "=== カスタムドライバ未接続 ===" + Environment.NewLine +
@@ -7014,7 +7235,6 @@ namespace NuddcPanel
             RunCtlAsync(ctl, subCmd, 4000,
                 delegate(CtlRunResult res)
                 {
-                    SetBusy(false);
                     _diagReportText = string.IsNullOrEmpty(res.CombinedOutput) ? ("(出力なし / exit code " + res.ExitCode + ")") : res.CombinedOutput;
                     if (_diagWindow != null) { _diagWindow.SelectView(false); }
                     if (res.ExitCode == 0)
@@ -7027,6 +7247,7 @@ namespace NuddcPanel
                         }
                     }
                     else { AppendOpLog("[WARN] " + title + " 終了コード " + res.ExitCode); }
+                    SetBusy(false);
                 },
                 delegate(Exception ex)
                 {
@@ -7038,6 +7259,7 @@ namespace NuddcPanel
         internal bool ShouldAbortLiveMonitorStart(DiagnosticsWindow expectedDiag)
         {
             return _diagWindow == null ||
+                   _diagWindow.IsClosing ||
                    (expectedDiag != null && !ReferenceEquals(_diagWindow, expectedDiag)) ||
                    _closing ||
                    _switchConfirmOpen;
@@ -7075,12 +7297,20 @@ namespace NuddcPanel
             _liveMonitorReadout = "ライブ監視 ON（1秒ごとに統計取得中...）";
             AppendOpLog("[INFO] ライブ統計監視を ON にしました（TelemetryMode=1 / ウィンドウを閉じると自動 OFF）。");
             SyncDiagWindowLiveVisual();
-            OnLiveTimerTick(this, EventArgs.Empty);
+            if (!_headlessMode)
+            {
+                OnLiveTimerTick(this, EventArgs.Empty);
+            }
         }
 
         private void ReleaseActiveTelemetryLease()
         {
             _telemetryLeaseActive = false;
+            if (_lastStatus != null && _lastStatus.Tuning != null)
+            {
+                _lastStatus.Tuning.TelemLeaseActive = false;
+                _lastStatus.Tuning.ExtFlagsRaw &= ~0x8000;
+            }
             if (ReleaseTelemetryLeaseForTest != null)
             {
                 ReleaseTelemetryLeaseForTest();
@@ -7137,14 +7367,12 @@ namespace NuddcPanel
 
             DiagnosticsWindow expectedDiag = _diagWindow;
             ++_statusEpoch;
-            _liveMonitorStartInFlight = true;
             SetBusy(true);
 
-            // B-2: Prefer lifetime-bound FileObject TelemetryLease (zero TelemetryMode mutation, crash-safe)
+            // Prefer lifetime-bound FileObject TelemetryLease (zero TelemetryMode mutation, crash-safe)
             if (AcquireTelemetryLeaseForTest != null)
             {
                 TelemetryLeaseAcquireResult testLease = AcquireTelemetryLeaseForTest();
-                _liveMonitorStartInFlight = false;
                 SetBusy(false);
                 if (testLease != null && testLease.Status == TelemetryLeaseAcquireStatus.Acquired)
                 {
@@ -7156,20 +7384,24 @@ namespace NuddcPanel
                     CompleteLiveMonitorLeaseStart(expectedDiag, testLease);
                     return;
                 }
+                if (ShouldAbortLiveMonitorStart(expectedDiag))
+                {
+                    return;
+                }
                 string testCtl = PathResolver.FindCtlExe(_repoRoot);
                 if (string.IsNullOrEmpty(testCtl)) { AppendOpLog("[ERR] nuddc-ctl.exe が見つかりません。"); return; }
-                _liveMonitorStartInFlight = true;
+                _legacyTelemStartInFlight = true;
                 SetBusy(true);
                 RunTrackedTelemetryEnableCtlAsync(testCtl, "tune --telem 1", 3000,
                     delegate(CtlRunResult res)
                     {
-                        _liveMonitorStartInFlight = false;
+                        _legacyTelemStartInFlight = false;
                         SetBusy(false);
                         CompleteLiveMonitorStart(expectedDiag, res, null);
                     },
                     delegate(Exception ex)
                     {
-                        _liveMonitorStartInFlight = false;
+                        _legacyTelemStartInFlight = false;
                         SetBusy(false);
                         AppendOpLog("[ERR] ライブ統計監視開始エラー: " + ex.Message);
                     });
@@ -7179,7 +7411,6 @@ namespace NuddcPanel
             string ctl = PathResolver.FindCtlExe(_repoRoot);
             if (string.IsNullOrEmpty(ctl))
             {
-                _liveMonitorStartInFlight = false;
                 SetBusy(false);
                 AppendOpLog("[ERR] nuddc-ctl.exe が見つかりません。");
                 return;
@@ -7191,36 +7422,39 @@ namespace NuddcPanel
                 {
                     if (leaseRes != null && leaseRes.Status == TelemetryLeaseAcquireStatus.Acquired)
                     {
-                        _liveMonitorStartInFlight = false;
                         SetBusy(false);
                         CompleteLiveMonitorLeaseStart(expectedDiag, leaseRes);
                         return;
                     }
                     if (leaseRes != null && leaseRes.Status == TelemetryLeaseAcquireStatus.UnsupportedLegacy)
                     {
+                        if (ShouldAbortLiveMonitorStart(expectedDiag))
+                        {
+                            SetBusy(false);
+                            return;
+                        }
                         // Legacy driver fallback: use tune --telem 1
+                        _legacyTelemStartInFlight = true;
                         RunTrackedTelemetryEnableCtlAsync(ctl, "tune --telem 1", 3000,
                             delegate(CtlRunResult res)
                             {
-                                _liveMonitorStartInFlight = false;
+                                _legacyTelemStartInFlight = false;
                                 SetBusy(false);
                                 CompleteLiveMonitorStart(expectedDiag, res, null);
                             },
                             delegate(Exception ex)
                             {
-                                _liveMonitorStartInFlight = false;
+                                _legacyTelemStartInFlight = false;
                                 SetBusy(false);
                                 AppendOpLog("[ERR] ライブ統計監視開始エラー: " + ex.Message);
                             });
                         return;
                     }
-                    _liveMonitorStartInFlight = false;
                     SetBusy(false);
                     CompleteLiveMonitorLeaseStart(expectedDiag, leaseRes);
                 },
                 delegate(Exception ex)
                 {
-                    _liveMonitorStartInFlight = false;
                     SetBusy(false);
                     AppendOpLog("[ERR] ライブ統計監視リース開始エラー: " + ex.Message);
                 });
@@ -7232,10 +7466,10 @@ namespace NuddcPanel
             if (_telemetryLeaseActive) { ReleaseActiveTelemetryLease(); }
             _telemetryEnabledByUser = false;
             _pendingTelemetryStopAfterBusy = false;
-            _liveMonitorReadout = "ライブ監視: 自動停止（デバイス応答なし・接続状態を再確認中...）";
+            _liveMonitorReadout = "ライブ監視: 自動停止（デバイス応答なし — 接続確認後に再開してください）";
             AppendOpLog("[WARN] ライブ監視の統計取得に失敗したため自動停止しました: " + (string.IsNullOrEmpty(reason) ? "unknown" : reason));
             SyncDiagWindowLiveVisual();
-            if (!_headlessMode && !IsBusy && !_closing)
+            if (!_headlessMode && !IsBusy && !_closing && !_switchConfirmOpen)
             {
                 StartRefreshStatus(false);
             }
@@ -7243,16 +7477,20 @@ namespace NuddcPanel
 
         private void OnLiveTimerTick(object sender, EventArgs e)
         {
-            if (_livePollInFlight || IsBusy || _closing || !IsLiveMonitoringActive) { return; }
+            if (_livePollInFlight || IsBusy || _closing || _switchConfirmOpen || !IsLiveMonitoringActive) { return; }
             string ctl = PathResolver.FindCtlExe(_repoRoot);
-            if (string.IsNullOrEmpty(ctl)) { return; }
+            if (string.IsNullOrEmpty(ctl))
+            {
+                HandleLivePollFailure("nuddc-ctl.exe が見つかりません。");
+                return;
+            }
             long epoch = _statusEpoch;
             _livePollInFlight = true;
             RunCtlAsync(ctl, "stats", 1800,
                 delegate(CtlRunResult res)
                 {
                     _livePollInFlight = false;
-                    if (_closing || !IsLiveMonitoringActive) { return; }
+                    if (_closing || _switchConfirmOpen || !IsLiveMonitoringActive) { return; }
                     if (_busyCount > 0 || epoch != _statusEpoch) { return; }
                     if (res == null || res.ExitCode != 0)
                     {
@@ -7263,24 +7501,18 @@ namespace NuddcPanel
                     DriverStatusSnapshot fresh = new DriverStatusSnapshot();
                     fresh.CustomDriverResponding = true;
                     DriverService.ParseStatsOutput(res.StdOut, fresh);
-                    if (_lastStatus != null && _lastStatus.Tuning.HasValues && fresh.Tuning.HasValues &&
-                        fresh.Tuning.Generation < _lastStatus.Tuning.Generation)
-                    {
-                        return;
-                    }
                     DriverService.CarryForwardLiveTickContext(_lastStatus, fresh);
-                    ApplyStatusToUi(fresh);
 
                     _liveMonitorReadout = string.Format(
                         CultureInfo.InvariantCulture,
                         "DPC({0}): {1} | {2} | FB: {3} | {4}",
                         fresh.DpcCount, fresh.DpcSummary, fresh.EffectiveCpuCore, fresh.FeedbackSummary, DriverService.BuildTechnicalSummaryLine(fresh));
-                    SyncDiagWindowLiveVisual();
+                    ApplyStatusToUi(fresh);
                 },
                 delegate(Exception ex)
                 {
                     _livePollInFlight = false;
-                    if (_closing || !IsLiveMonitoringActive) { return; }
+                    if (_closing || _switchConfirmOpen || !IsLiveMonitoringActive) { return; }
                     if (_busyCount > 0 || epoch != _statusEpoch) { return; }
                     HandleLivePollFailure(ex != null ? ex.Message : "unknown");
                 });
@@ -7332,6 +7564,10 @@ namespace NuddcPanel
                     _telemetryEnabledByUser = false;
                     if (ok)
                     {
+                        if (_lastStatus != null && _lastStatus.Tuning != null)
+                        {
+                            _lastStatus.Tuning.TelemetryMode = 0;
+                        }
                         AppendOpLog("[INFO] ライブ統計監視を OFF に戻しました（TelemetryMode=0 / 静音復帰）。");
                     }
                     else
@@ -7468,7 +7704,7 @@ namespace NuddcPanel
 
             _cmbAsioBuffer.IsEnabled = idle;
             _btnApplyBuffer.IsEnabled = idle;
-            _btnReloadTuning.IsEnabled = idle;
+            _btnReloadTuning.IsEnabled = liveControlOk;
 
             _togZeroCopy.SetInteractiveEnabled(liveControlOk);
             _togFbAlign.SetInteractiveEnabled(liveControlOk);
@@ -7497,16 +7733,21 @@ namespace NuddcPanel
 
         private void OnMainClosing(object sender, CancelEventArgs e)
         {
-            if (_sessionEndingHooked && Application.Current != null)
-            {
-                Application.Current.SessionEnding -= OnAppSessionEnding;
-                _sessionEndingHooked = false;
-            }
             PerformSyncExitCleanup();
         }
 
         internal void PerformSyncExitCleanup()
         {
+            if (_sessionEndingHooked && Application.Current != null)
+            {
+                Application.Current.SessionEnding -= OnAppSessionEnding;
+                _sessionEndingHooked = false;
+            }
+            if (_hwndSource != null)
+            {
+                try { _hwndSource.RemoveHook(WndProcHook); } catch (Exception) { }
+                _hwndSource = null;
+            }
             lock (_activeTelemLock)
             {
                 _closing = true;
@@ -7525,17 +7766,32 @@ namespace NuddcPanel
                     _activeTelemProc = null;
                 }
             }
-            if (_liveTimer != null) { _liveTimer.Stop(); }
+            if (_liveTimer != null)
+            {
+                _liveTimer.Stop();
+                _liveTimer.Tick -= OnLiveTimerTick;
+                _liveTimer = null;
+            }
             _stopLiveMonitorContinuations.Clear();
 
-            if (_telemetryLeaseActive)
+            if (_telemetryLeaseActive && ReleaseTelemetryLeaseForTest != null)
             {
                 ReleaseActiveTelemetryLease();
             }
+            else
+            {
+                _telemetryLeaseActive = false;
+                if (_lastStatus != null && _lastStatus.Tuning != null)
+                {
+                    _lastStatus.Tuning.TelemLeaseActive = false;
+                    _lastStatus.Tuning.ExtFlagsRaw &= ~0x8000;
+                }
+            }
+            _telemLease.Dispose();
 
-            bool needReset = _telemetryEnabledByUser || _liveMonitorStartInFlight || _pendingTelemetryStopAfterBusy || _stopLiveMonitorInFlight;
+            bool needReset = _telemetryEnabledByUser || _legacyTelemStartInFlight || _pendingTelemetryStopAfterBusy || _stopLiveMonitorInFlight;
             _telemetryEnabledByUser = false;
-            _liveMonitorStartInFlight = false;
+            _legacyTelemStartInFlight = false;
             _pendingTelemetryStopAfterBusy = false;
             _stopLiveMonitorInFlight = false;
 
@@ -7761,7 +8017,7 @@ namespace NuddcPanel
                 failures.Add("Dropout RUNNING real error check failed: " + e3.PillText);
             }
 
-            // Case 4: CLOSED with RingUnderrun > 0 -> amber historical warning 前回音切れ: 1回 (G8)
+            // Case 4: CLOSED with RingUnderrun > 0 -> amber historical warning 前回音切れ: 1回
             DriverStatusSnapshot s4 = new DriverStatusSnapshot();
             s4.CustomDriverResponding = true;
             s4.StreamState = "CLOSED";
@@ -7773,7 +8029,7 @@ namespace NuddcPanel
                 failures.Add("Dropout CLOSED historical underrun check failed: " + e4.PillText);
             }
 
-            // Case 5: StreamState == ERROR with empty DiagOverall -> MUST BE RED エラー停止 (G8)
+            // Case 5: StreamState == ERROR with empty DiagOverall -> MUST BE RED エラー停止
             DriverStatusSnapshot s5 = new DriverStatusSnapshot();
             s5.CustomDriverResponding = true;
             s5.StreamState = "ERROR";
@@ -7785,7 +8041,7 @@ namespace NuddcPanel
                 failures.Add("Dropout ERROR state check failed: " + e5.PillText);
             }
 
-            // Case 6: Stale DiagOverall cleared on Live Monitor clean RUNNING recovery (G8)
+            // Case 6: Stale DiagOverall cleared on Live Monitor clean RUNNING recovery
             DriverStatusSnapshot prevErr = new DriverStatusSnapshot();
             prevErr.DiagOverall = "ERRORS (1 error, 0 warnings)";
             DriverStatusSnapshot freshClean = new DriverStatusSnapshot();
@@ -7814,19 +8070,19 @@ namespace NuddcPanel
             {
                 failures.Add("Preset detection failed for ultra-quiet at 48 kHz.");
             }
-            // G5: ultra-quiet (UrbMsReq=16, IirShiftKReq=6) must match at ANY rate (0 Hz, 352.8 kHz, 384 kHz, 768 kHz)
+            // ultra-quiet (UrbMsReq=16, IirShiftKReq=6) must match at ANY rate (0 Hz, 352.8 kHz, 384 kHz, 768 kHz)
             if (DriverService.DetectMatchingPreset(t, 0) != "ultra-quiet" ||
                 DriverService.DetectMatchingPreset(t, 352800) != "ultra-quiet" ||
                 DriverService.DetectMatchingPreset(t, 384000) != "ultra-quiet" ||
                 DriverService.DetectMatchingPreset(t, 768000) != "ultra-quiet")
             {
-                failures.Add("G5: ultra-quiet (16ms/k=6) failed to match at 0/352.8/384/768 kHz.");
+                failures.Add("ultra-quiet (16ms/k=6) failed to match at 0/352.8/384/768 kHz.");
             }
-            // G5: rate-specific uqUrb/uqK (352.8/384 kHz -> 4ms/k=4) must also match
+            // rate-specific uqUrb/uqK (352.8/384 kHz -> 4ms/k=4) must also match
             TuningSnapshot uq384 = t.Clone(); uq384.UrbMsReq = 4; uq384.IirShiftKReq = 4;
             if (DriverService.DetectMatchingPreset(uq384, 384000) != "ultra-quiet")
             {
-                failures.Add("G5: ultra-quiet (4ms/k=4) failed to match at 384 kHz.");
+                failures.Add("ultra-quiet (4ms/k=4) failed to match at 384 kHz.");
             }
             // Stopped (0 Hz) after 384/768 kHz ultra-quiet must NOT falsely flag custom or trigger auto-save
             if (DriverService.DetectMatchingPreset(uq384, 0) != "ultra-quiet" ||
@@ -7844,13 +8100,13 @@ namespace NuddcPanel
             {
                 failures.Add("Manual 4ms/k=4 while actively playing 48 kHz should remain custom.");
             }
-            // G1: WASAPI Shared PrerollMs clamp (40 -> 0) must still match ultra-quiet & balanced
+            // WASAPI Shared PrerollMs clamp (40 -> 0) must still match ultra-quiet & balanced
             TuningSnapshot uqPrerollClamped = t.Clone();
             uqPrerollClamped.RateChangePrerollMs = 0;
             uqPrerollClamped.ClampedFlags = "UrbMs|WaveRtBuffer|PrerollMs";
             if (DriverService.DetectMatchingPreset(uqPrerollClamped, 48000) != "ultra-quiet")
             {
-                failures.Add("G1: ultra-quiet failed to match when PrerollMs clamped by WASAPI Shared.");
+                failures.Add("ultra-quiet failed to match when PrerollMs clamped by WASAPI Shared.");
             }
             t.UrbMsReq = 4; t.IirShiftKReq = 5;
             if (DriverService.DetectMatchingPreset(t, 48000) != "balanced")
@@ -7862,7 +8118,7 @@ namespace NuddcPanel
             balPrerollClamped.ClampedFlags = "PrerollMs";
             if (DriverService.DetectMatchingPreset(balPrerollClamped, 48000) != "balanced")
             {
-                failures.Add("G1: balanced failed to match when PrerollMs clamped.");
+                failures.Add("balanced failed to match when PrerollMs clamped.");
             }
             t.UrbMsReq = 1; t.QueueReq = 2; t.IirShiftKReq = 3; t.SimdMode = "avx2"; t.RateChangePrerollMs = 0;
             if (DriverService.DetectMatchingPreset(t, 48000) != "low-latency")
@@ -7887,7 +8143,7 @@ namespace NuddcPanel
             {
                 failures.Add("Preset detection must reject Pacing=blk16 for built-in presets.");
             }
-            if (failures.Count == before) { Console.WriteLine("[PASS] Sound Mode preset auto-highlight detector (G1 Preroll clamp + G5 multi-rate + Batch + Blk16) OK"); }
+            if (failures.Count == before) { Console.WriteLine("[PASS] Sound Mode preset auto-highlight detector (Preroll clamp + multi-rate + Batch + Blk16) OK"); }
         }
 
         private static void VerifyCustomPresetStoreAndAntiLoss(List<string> failures)
@@ -7975,33 +8231,23 @@ namespace NuddcPanel
                         }
                     }
 
-                    if (DriverService.DetectPresetOrCustom(customSnap, 48000, loaded) != "custom")
+                    if (!loaded.MatchesTuning(customSnap))
                     {
-                        failures.Add("DetectPresetOrCustom did not return 'custom' for saved custom match.");
-                    }
-                    TuningSnapshot uqSnap = new TuningSnapshot(); uqSnap.HasValues = true;
-                    if (DriverService.DetectPresetOrCustom(uqSnap, 48000, loaded) != "ultra-quiet")
-                    {
-                        failures.Add("DetectPresetOrCustom did not return 'ultra-quiet' for built-in match.");
-                    }
-                    TuningSnapshot otherCustom = customSnap.Clone(); otherCustom.UrbMsReq = 2;
-                    if (DriverService.DetectPresetOrCustom(otherCustom, 48000, loaded) != string.Empty)
-                    {
-                        failures.Add("DetectPresetOrCustom should return empty when modified from both built-in and saved custom.");
+                        failures.Add("CustomPresetData.MatchesTuning failed on identical 15-field TuningSnapshot.");
                     }
 
-                    // G1: MatchesTuning ignores clamped PrerollMs mismatch & FromSnapshot preserves unclamped preroll
+                    // WASAPI Shared clamp: MatchesTuning ignores clamped PrerollMs mismatch & FromSnapshot preserves unclamped preroll
                     TuningSnapshot clampedCustom = customSnap.Clone();
                     clampedCustom.RateChangePrerollMs = 0;
                     clampedCustom.ClampedFlags = "UrbMs|WaveRtBuffer|PrerollMs";
                     if (!loaded.MatchesTuning(clampedCustom))
                     {
-                        failures.Add("G1: CustomPresetData.MatchesTuning rejected clamped PrerollMs.");
+                        failures.Add("CustomPresetData.MatchesTuning rejected clamped PrerollMs.");
                     }
                     CustomPresetData preservedFromClamped = CustomPresetData.FromSnapshot(clampedCustom, 2048, "auto", 80);
                     if (preservedFromClamped.PrerollMs != 80)
                     {
-                        failures.Add("G1: CustomPresetData.FromSnapshot lost unclamped preroll (got " + preservedFromClamped.PrerollMs + ").");
+                        failures.Add("CustomPresetData.FromSnapshot lost unclamped preroll (got " + preservedFromClamped.PrerollMs + ").");
                     }
 
                     string tuneArgs = loaded.ToTuneArgs();
@@ -8013,20 +8259,20 @@ namespace NuddcPanel
                         !tuneArgs.Contains("--ppm-cache 0") || !tuneArgs.Contains("--preroll 80") ||
                         !tuneArgs.Contains("--margin 6") || !tuneArgs.Contains("--asio-cpu keep") || !tuneArgs.Contains("--telem 0"))
                     {
-                        failures.Add("G3: CustomPresetData.ToTuneArgs() missing expected flags: " + tuneArgs);
+                        failures.Add("CustomPresetData.ToTuneArgs() missing expected flags: " + tuneArgs);
                     }
                     string tuneArgsLive = loaded.ToTuneArgs(true);
                     if (!tuneArgsLive.Contains("--margin 6") || !tuneArgsLive.Contains("--asio-cpu keep") ||
                         !tuneArgsLive.Contains("--batch 4") || !tuneArgsLive.Contains("--telem 1"))
                     {
-                        failures.Add("G3: CustomPresetData.ToTuneArgs(true) missing expected flags: " + tuneArgsLive);
+                        failures.Add("CustomPresetData.ToTuneArgs(true) missing expected flags: " + tuneArgsLive);
                     }
 
-                    // M9: Unknown unclamped preroll (fresh launch while WASAPI Shared clamped it) saves -1 and omits --preroll on recall
+                    // Unknown unclamped preroll (fresh launch while WASAPI Shared clamped it) saves -1 and omits --preroll on recall
                     CustomPresetData unknownPrerollSave = CustomPresetData.FromSnapshot(clampedCustom, 2048, "auto", null);
                     if (unknownPrerollSave.PrerollMs != -1 || unknownPrerollSave.ToTuneArgs().Contains("--preroll"))
                     {
-                        failures.Add("M9: Unknown clamped preroll should save -1 and omit --preroll (got PrerollMs=" + unknownPrerollSave.PrerollMs + ", args=" + unknownPrerollSave.ToTuneArgs() + ").");
+                        failures.Add("Unknown clamped preroll should save -1 and omit --preroll (got PrerollMs=" + unknownPrerollSave.PrerollMs + ", args=" + unknownPrerollSave.ToTuneArgs() + ").");
                     }
                     CustomPresetStore.Save(unknownPrerollSave, testSubKey);
                     CustomPresetData reloadedUnknownPreroll = CustomPresetStore.Load(testSubKey);
@@ -8034,7 +8280,7 @@ namespace NuddcPanel
                         reloadedUnknownPreroll.ToTuneArgs().Contains("--preroll") ||
                         !reloadedUnknownPreroll.MatchesTuning(customSnap))
                     {
-                        failures.Add("M9: CustomPresetStore -1 preserve-preroll roundtrip failed.");
+                        failures.Add("CustomPresetStore -1 preserve-preroll roundtrip failed.");
                     }
 
                     string summary = loaded.BuildSummarySubtitle();
@@ -8044,6 +8290,29 @@ namespace NuddcPanel
                         failures.Add("CustomPresetData.BuildSummarySubtitle() unexpected: " + summary);
                     }
                 }
+
+                // Verify corrupt non-string HKCU registry value types (REG_BINARY / REG_MULTI_SZ) do not crash or leak "System.Byte[]"
+                using (RegistryKey corruptKey = Registry.CurrentUser.OpenSubKey(testSubKey, true))
+                {
+                    if (corruptKey != null)
+                    {
+                        corruptKey.SetValue("FbUrb", new byte[] { 1, 2, 3 }, RegistryValueKind.Binary);
+                        corruptKey.SetValue("SavedAt", new byte[] { 4, 5, 6 }, RegistryValueKind.Binary);
+                        corruptKey.SetValue("BufferFrames", new byte[] { 7, 8 }, RegistryValueKind.Binary);
+                        corruptKey.SetValue("Pacing", new string[] { "bad", "multi" }, RegistryValueKind.MultiString);
+                    }
+                }
+                CustomPresetData corruptLoaded = CustomPresetStore.Load(testSubKey);
+                if (corruptLoaded == null ||
+                    corruptLoaded.FbUrb != "auto" ||
+                    corruptLoaded.SavedAt != string.Empty ||
+                    corruptLoaded.BufferFrames != "auto" ||
+                    corruptLoaded.Pacing != "ds")
+                {
+                    failures.Add("CustomPresetStore.Load mishandled corrupt REG_BINARY / REG_MULTI_SZ values.");
+                }
+                // Restore clean values for subsequent roundtrip checks
+                CustomPresetStore.Save(toSave, testSubKey);
 
                 // Verify backward compatibility when BatchRefill value is missing from legacy HKCU CustomPreset
                 using (RegistryKey legacyKey = Registry.CurrentUser.OpenSubKey(testSubKey, true))
@@ -8186,10 +8455,10 @@ namespace NuddcPanel
                 mw.ApplyStatusToUi(hybridAsioSnap);
                 mw.ApplyStatusToUi(hybridWasapiSnap);
 
-                // Verify G1: WASAPI Shared PrerollMs clamp preserves _lastUnclampedPrerollMs (40) in combo + shows →0ms tag
+                // Verify WASAPI Shared PrerollMs clamp preserves _lastUnclampedPrerollMs (40) in combo + shows →0ms tag
                 if (mw.LastUnclampedPrerollMs != 40 || mw.SelectedPrerollComboValue != "40" || mw.CurrentPrerollTagText != "→0ms")
                 {
-                    failures.Add(string.Format(CultureInfo.InvariantCulture, "G1: Preroll clamp UI mismatch (unclamped={0}, combo={1}, tag='{2}')", mw.LastUnclampedPrerollMs, mw.SelectedPrerollComboValue, mw.CurrentPrerollTagText));
+                    failures.Add(string.Format(CultureInfo.InvariantCulture, "Preroll clamp UI mismatch (unclamped={0}, combo={1}, tag='{2}')", mw.LastUnclampedPrerollMs, mw.SelectedPrerollComboValue, mw.CurrentPrerollTagText));
                 }
 
                 // Verify unsaved custom state highlights Custom card with amber frame + header pill
@@ -8218,63 +8487,63 @@ namespace NuddcPanel
                     failures.Add("Saved custom card subtitle missing URB 8ms: " + mw.CardPresetCustom.SubtitleText);
                 }
 
-                // G6: Saved custom identical to built-in ultra-quiet must NOT double-highlight both cards!
+                // Saved custom identical to built-in ultra-quiet must NOT double-highlight both cards!
                 CustomPresetData builtInClone = CustomPresetData.FromSnapshot(hybridAsioSnap.Tuning, 2048, "auto", 40);
                 mw.ApplyStatusToUi(hybridAsioSnap);
                 mw.SetPreferCustomCardHighlightForTest(false);
                 mw.SetSavedCustomPresetForTest(builtInClone);
                 if (!mw.AllPresetCards[0].IsActiveState || mw.CardPresetCustom.IsActiveState)
                 {
-                    failures.Add("G6: Double preset highlight occurred when saved custom matches built-in ultra-quiet.");
+                    failures.Add("Double preset highlight occurred when saved custom matches built-in ultra-quiet.");
                 }
 
-                // G15: Explicit custom selection / save highlights Custom card exclusively even when identical to built-in
+                // Explicit custom selection / save highlights Custom card exclusively even when identical to built-in
                 mw.SetPreferCustomCardHighlightForTest(true);
                 if (mw.AllPresetCards[0].IsActiveState || !mw.CardPresetCustom.IsActiveState || mw.CardPresetCustom.BadgeText != "選択中")
                 {
-                    failures.Add("G15: Explicit custom selection failed to highlight Custom card exclusively when matching built-in.");
+                    failures.Add("Explicit custom selection failed to highlight Custom card exclusively when matching built-in.");
                 }
                 mw.SetPreferCustomCardHighlightForTest(false);
                 if (!CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(hybridWasapiSnap.Tuning, 48000, builtInClone))
                 {
-                    failures.Add("G15: Anti-loss auto-save should protect manual tweaks when existing custom only mirrors built-in.");
+                    failures.Add("Anti-loss auto-save should protect manual tweaks when existing custom only mirrors built-in.");
                 }
 
-                // G8: StreamState == ERROR must set both Stream Pill and Dropout Pill to エラー停止
+                // StreamState == ERROR must set both Stream Pill and Dropout Pill to エラー停止
                 DriverStatusSnapshot errSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
                 errSnap.StreamState = "ERROR";
                 errSnap.DiagOverall = string.Empty;
                 mw.ApplyStatusToUi(errSnap);
                 if (mw.CurrentStreamPillText != "エラー停止" || mw.CurrentDropoutPillText != "エラー停止")
                 {
-                    failures.Add("G8: ERROR stream pill/dropout pill mismatch: " + mw.CurrentStreamPillText + " / " + mw.CurrentDropoutPillText);
+                    failures.Add("ERROR stream pill/dropout pill mismatch: " + mw.CurrentStreamPillText + " / " + mw.CurrentDropoutPillText);
                 }
 
-                // G10: Refcounted SetBusy must tolerate overlapping busy calls without premature unlock
+                // Refcounted SetBusy must tolerate overlapping busy calls without premature unlock
                 mw.SetBusy(true);
                 mw.SetBusy(true);
                 mw.SetBusy(false);
                 if (!mw.IsBusy || mw.BusyCount != 1)
                 {
-                    failures.Add("G10: Refcounted SetBusy unlocked prematurely (BusyCount=" + mw.BusyCount + ").");
+                    failures.Add("Refcounted SetBusy unlocked prematurely (BusyCount=" + mw.BusyCount + ").");
                 }
                 mw.SetBusy(false);
                 mw.SetBusy(false);
                 if (mw.IsBusy || mw.BusyCount != 0)
                 {
-                    failures.Add("G10: Refcounted SetBusy failed to return cleanly to 0 (BusyCount=" + mw.BusyCount + ").");
+                    failures.Add("Refcounted SetBusy failed to return cleanly to 0 (BusyCount=" + mw.BusyCount + ").");
                 }
 
-                // G14(a): SyncAsioBufferCombo must accept CLI-set valid non-dropdown buffer (384) via SelectComboValueOrAppend
+                // SyncAsioBufferCombo must accept CLI-set valid non-dropdown buffer (384) via SelectComboValueOrAppend
                 DriverStatusSnapshot customBufSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
                 customBufSnap.AsioBufferFrames = 384;
                 mw.ApplyStatusToUi(customBufSnap);
                 if (mw.SelectedAsioBufferComboValue != "384")
                 {
-                    failures.Add("G14(a): SyncAsioBufferCombo failed to select custom 384 frames (got '" + mw.SelectedAsioBufferComboValue + "').");
+                    failures.Add("SyncAsioBufferCombo failed to select custom 384 frames (got '" + mw.SelectedAsioBufferComboValue + "').");
                 }
 
-                // Restore hybridWasapiSnap and test unsaved-pill + revert subtitle layout width (G14e)
+                // Restore hybridWasapiSnap and test unsaved-pill + revert subtitle layout width
                 mw.ApplyStatusToUi(hybridAsioSnap);
                 mw.ApplyStatusToUi(hybridWasapiSnap);
                 CustomPresetData otherSaved = CustomPresetData.FromSnapshot(hybridAsioSnap.Tuning, 1024, "auto", 40);
@@ -8286,7 +8555,7 @@ namespace NuddcPanel
                 }
                 if (mw.CardPresetCustom.SubtitleText.IndexOf("クリックで保存済み設定に戻す", StringComparison.Ordinal) < 0)
                 {
-                    failures.Add("G14(e): Custom preset card revert subtitle missing when unsaved tweaks active: " + mw.CardPresetCustom.SubtitleText);
+                    failures.Add("Custom preset card revert subtitle missing when unsaved tweaks active: " + mw.CardPresetCustom.SubtitleText);
                 }
 
                 if (mw.CurrentDropoutPillText != "音切れ: 0回（正常）")
@@ -8295,10 +8564,10 @@ namespace NuddcPanel
                 }
                 if (mw.CurrentTuneStatusPillText != "WASAPI共有中は転送間隔が自動で2msになります")
                 {
-                    failures.Add("H8: Expected WASAPI Shared 2ms clamp pill, got: " + mw.CurrentTuneStatusPillText);
+                    failures.Add("Expected WASAPI Shared 2ms clamp pill, got: " + mw.CurrentTuneStatusPillText);
                 }
 
-                // M9: Fresh MainWindow launched while WASAPI Shared clamps preroll MUST NOT fabricate 40ms
+                // Fresh MainWindow launched while WASAPI Shared clamps preroll MUST NOT fabricate 40ms
                 if (d == 0)
                 {
                     MainWindow mwFresh = new MainWindow(repoRoot, 0U, true, isolatedKey);
@@ -8308,7 +8577,7 @@ namespace NuddcPanel
                         mwFresh.CurrentPrerollTagText != "→0ms")
                     {
                         failures.Add(string.Format(CultureInfo.InvariantCulture,
-                            "M9: Fresh WASAPI Shared launch fabricated preroll (unclamped={0}, combo='{1}', tag='{2}')",
+                            "Fresh WASAPI Shared launch fabricated preroll (unclamped={0}, combo='{1}', tag='{2}')",
                             mwFresh.LastUnclampedPrerollMs.HasValue ? mwFresh.LastUnclampedPrerollMs.Value.ToString(CultureInfo.InvariantCulture) : "null",
                             mwFresh.SelectedPrerollComboValue, mwFresh.CurrentPrerollTagText));
                     }
@@ -8316,22 +8585,22 @@ namespace NuddcPanel
                     if (freshClampedCustom.PrerollMs != -1 ||
                         freshClampedCustom.ToTuneArgs().IndexOf("--preroll", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        failures.Add("M9: CustomPresetData saved while clamped must use preserve sentinel -1 and omit --preroll.");
+                        failures.Add("CustomPresetData saved while clamped must use preserve sentinel -1 and omit --preroll.");
                     }
                     mwFresh.ApplyStatusToUi(hybridAsioSnap);
                     if (!mwFresh.LastUnclampedPrerollMs.HasValue || mwFresh.LastUnclampedPrerollMs.Value != 40 || mwFresh.SelectedPrerollComboValue != "40")
                     {
-                        failures.Add("M9: After leaving WASAPI Shared clamp, preroll did not recover to 40ms.");
+                        failures.Add("After leaving WASAPI Shared clamp, preroll did not recover to 40ms.");
                     }
 
-                    // H8: Verify distinct clamp pill texts & inline tags (WASAPI Exclusive, 384kHz ASIO, ZERO_COPY, PACING)
+                    // Verify distinct clamp pill texts & inline tags (WASAPI Exclusive, 384kHz ASIO, ZERO_COPY, PACING)
                     DriverStatusSnapshot wasapiExclSnap = BuildSyntheticHybridSnapshot(ctlExe, "WASAPI", true);
                     wasapiExclSnap.Tuning.UrbMsReq = 16; wasapiExclSnap.Tuning.UrbMsEff = 2;
                     wasapiExclSnap.Tuning.ClampedFlags = "UrbMs|WaveRtBuffer";
                     mwFresh.ApplyStatusToUi(wasapiExclSnap);
                     if (mwFresh.CurrentTuneStatusPillText != "WASAPI再生中は転送間隔が自動で2msに調整中")
                     {
-                        failures.Add("H8: WASAPI Exclusive clamp pill mismatch: " + mwFresh.CurrentTuneStatusPillText);
+                        failures.Add("WASAPI Exclusive clamp pill mismatch: " + mwFresh.CurrentTuneStatusPillText);
                     }
 
                     DriverStatusSnapshot asio384Snap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
@@ -8341,7 +8610,7 @@ namespace NuddcPanel
                     mwFresh.ApplyStatusToUi(asio384Snap);
                     if (mwFresh.CurrentTuneStatusPillText != "384 kHz再生時は転送間隔が自動で4msに調整中")
                     {
-                        failures.Add("H8: 384kHz ASIO clamp pill mismatch: " + mwFresh.CurrentTuneStatusPillText);
+                        failures.Add("384kHz ASIO clamp pill mismatch: " + mwFresh.CurrentTuneStatusPillText);
                     }
 
                     DriverStatusSnapshot zcClampSnap = BuildSyntheticHybridSnapshot(ctlExe, "WASAPI", true);
@@ -8350,7 +8619,7 @@ namespace NuddcPanel
                     if (mwFresh.CurrentTuneStatusPillText != "16/24-bit PCMは通常転送へ自動調整中" ||
                         mwFresh.CurrentZeroCopyTagText != "(Copy)")
                     {
-                        failures.Add("H8: ZERO_COPY clamp pill/tag mismatch: '" + mwFresh.CurrentTuneStatusPillText + "' / '" + mwFresh.CurrentZeroCopyTagText + "'");
+                        failures.Add("ZERO_COPY clamp pill/tag mismatch: '" + mwFresh.CurrentTuneStatusPillText + "' / '" + mwFresh.CurrentZeroCopyTagText + "'");
                     }
 
                     DriverStatusSnapshot pacingClampSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
@@ -8361,7 +8630,7 @@ namespace NuddcPanel
                     if (mwFresh.CurrentTuneStatusPillText != "16ms未満のためPacingを高精度へ自動調整中" ||
                         mwFresh.CurrentPacingTagText != "→高精度")
                     {
-                        failures.Add("H8: PACING clamp pill/tag mismatch: '" + mwFresh.CurrentTuneStatusPillText + "' / '" + mwFresh.CurrentPacingTagText + "'");
+                        failures.Add("PACING clamp pill/tag mismatch: '" + mwFresh.CurrentTuneStatusPillText + "' / '" + mwFresh.CurrentPacingTagText + "'");
                     }
                 }
 
@@ -8402,7 +8671,7 @@ namespace NuddcPanel
                     failures.Add("Guide panel did not update for batch: " + mw.CurrentGuideTitle);
                 }
 
-                // Verify v1.1.0.20 combo sync (SIMD, Batch, Buffer, Blk16 Pacing), plain-Japanese guides, and harmonic/harmonic-long sync
+                // Verify combo sync (SIMD, Batch, Buffer, Blk16 Pacing), plain-Japanese guides, and harmonic/harmonic-long sync
                 GuideEntry batchGuide = GuideCatalog.ByKey["batch"];
                 GuideEntry bufGuide = GuideCatalog.ByKey["asio-buffer"];
                 GuideEntry pacingGuide = GuideCatalog.ByKey["pacing"];
@@ -8413,7 +8682,7 @@ namespace NuddcPanel
                     pacingGuide.ImpactText.IndexOf("集中配分 (Blk16)", StringComparison.Ordinal) < 0 ||
                     pacingGuide.NoteText.IndexOf("16ms転送時", StringComparison.Ordinal) < 0)
                 {
-                    failures.Add("v1.1.0.20 plain-Japanese Batch/Buffer/Pacing guide text missing required clarifications.");
+                    failures.Add("Plain-Japanese Batch/Buffer/Pacing guide text missing required clarifications.");
                 }
                 mw.ShowGuideByKey("pacing");
                 if (mw.CurrentGuideTitle != "Pacing（サンプル配分方式）")
@@ -8431,7 +8700,7 @@ namespace NuddcPanel
                     mw.SelectedPacingComboValue != "blk16" || mw.SelectedAsioBufferComboValue != "harmonic")
                 {
                     failures.Add(string.Format(CultureInfo.InvariantCulture,
-                        "v1.1.0.20 UI sync mismatch (simd={0}, batch={1}, pacing={2}, buf={3})",
+                        "UI sync mismatch (simd={0}, batch={1}, pacing={2}, buf={3})",
                         mw.SelectedSimdComboValue, mw.SelectedBatchComboValue, mw.SelectedPacingComboValue, mw.SelectedAsioBufferComboValue));
                 }
                 v20Snap.Tuning.Pacing = "simple";
@@ -8441,17 +8710,17 @@ namespace NuddcPanel
                 mw.ApplyStatusToUi(v20Snap);
                 if (mw.SelectedPacingComboValue != "simple" || mw.SelectedAsioBufferComboValue != "harmonic-long")
                 {
-                    failures.Add("v1.1.0.20 simple pacing or harmonic-long sync failed.");
+                    failures.Add("Simple pacing or harmonic-long UI sync failed.");
                 }
                 v20Snap.Tuning.Pacing = "ds";
                 mw.ApplyStatusToUi(v20Snap);
                 if (mw.SelectedPacingComboValue != "ds")
                 {
-                    failures.Add("v1.1.0.20 ds pacing sync failed.");
+                    failures.Add("DS pacing UI sync failed.");
                 }
                 mw.ApplyStatusToUi(hybridWasapiSnap);
 
-                // Verify Crystal Lock real-kernel status logic across all states (B-4)
+                // Verify Crystal Lock real-kernel status logic across all states
                 if (mw.CurrentCrystalLockPillText != "● LOCK (k=6→8 T2)")
                 {
                     failures.Add("Crystal Lock expected real LOCK (k=6->8 T2) on ultra-quiet RUNNING, got: " + mw.CurrentCrystalLockPillText);
@@ -8507,7 +8776,7 @@ namespace NuddcPanel
                 mw.ApplyStatusToUi(suspSnap);
                 if (mw.CurrentStreamPillText != "スリープ待機")
                 {
-                    failures.Add("C-3 SUSPENDED stream pill expected 'スリープ待機', got: " + mw.CurrentStreamPillText);
+                    failures.Add("SUSPENDED stream pill expected 'スリープ待機', got: " + mw.CurrentStreamPillText);
                 }
                 mw.ApplyStatusToUi(hybridWasapiSnap);
                 mw.ShowGuideByKey("crystal-lock");
@@ -8804,10 +9073,10 @@ namespace NuddcPanel
             snap.CustomDriverResponding = true;
             snap.Pnp.FoundPresent = true;
             snap.Pnp.Service = "nuddc_drv";
-            snap.Pnp.DriverVersion = "1.2.0.0";
-            snap.Pnp.DriverDate = "12-26-2026";
+            snap.Pnp.DriverVersion = "1.2.1.0";
+            snap.Pnp.DriverDate = "12-27-2026";
             snap.Pnp.InfPath = "oem23.inf";
-            snap.PackagedDriverVersion = "1.2.0.0";
+            snap.PackagedDriverVersion = "1.2.1.0";
             snap.Pnp.EnableWasapiChild = 1;
             snap.Pnp.KsChildPresent = ksAttached;
             snap.Pnp.KsChildProblemCode = 0U;
@@ -8871,8 +9140,8 @@ namespace NuddcPanel
                 failures.Add("Public planner mismatch for Uninstall.");
             }
 
-            // H9: Verify ResolveScriptPath finds uninstall.ps1 bundled in exeDir/installDir when repoRoot lacks scripts/
-            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "nuddc_selftest_h9_" + Guid.NewGuid().ToString("N"));
+            // Verify ResolveScriptPath finds uninstall.ps1 bundled in exeDir/installDir when repoRoot lacks scripts/
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "nuddc_selftest_uninst_" + Guid.NewGuid().ToString("N"));
             try
             {
                 string fakeInstall = System.IO.Path.Combine(tempDir, "install");
@@ -8885,7 +9154,7 @@ namespace NuddcPanel
                 string resolved = PathResolver.ResolveScriptPath(fakeMissingRepo, fakeInstall, fakeInstall, "uninstall.ps1");
                 if (!string.Equals(resolved, bundledUninstall, StringComparison.OrdinalIgnoreCase))
                 {
-                    failures.Add("H9: ResolveScriptPath failed to find bundled uninstall.ps1 (got '" + resolved + "').");
+                    failures.Add("ResolveScriptPath failed to find bundled uninstall.ps1 (got '" + resolved + "').");
                 }
             }
             finally
@@ -8893,21 +9162,21 @@ namespace NuddcPanel
                 try { if (Directory.Exists(tempDir)) { Directory.Delete(tempDir, true); } } catch (Exception) { }
             }
 
-            // M7: Verify WorkArea clamping for 150%/175%/200% DPI 1080p screens
+            // Verify WorkArea clamping for 150%/175%/200% DPI 1080p screens
             double w150, h150, mw150, mh150;
             UiTheme.ComputeClampedWindowMetrics(new Rect(0, 0, 1280, 688), 1180, 780, 1040, 680, out w150, out h150, out mw150, out mh150);
             if (w150 > 1264.0 || h150 > 672.0 || mh150 > 672.0)
             {
-                failures.Add("M7: 150% DPI WorkArea clamp failed.");
+                failures.Add("150% DPI WorkArea clamp failed.");
             }
             double w200, h200, mw200, mh200;
             UiTheme.ComputeClampedWindowMetrics(new Rect(0, 0, 960, 516), 1180, 780, 1040, 680, out w200, out h200, out mw200, out mh200);
             if (w200 > 944.0 || h200 > 500.0 || mw200 > 944.0 || mh200 > 500.0)
             {
-                failures.Add("M7: 200% DPI WorkArea clamp failed.");
+                failures.Add("200% DPI WorkArea clamp failed.");
             }
 
-            if (failures.Count == before) { Console.WriteLine("[PASS] Public driver switch planner, H9 bundled uninstall & M7 High-DPI clamp OK"); }
+            if (failures.Count == before) { Console.WriteLine("[PASS] Public driver switch planner, bundled uninstall & High-DPI clamp OK"); }
         }
 
         private static void VerifyFriendlyErrorFormatter(List<string> failures)
@@ -8936,10 +9205,55 @@ namespace NuddcPanel
                 failures.Add("Friendly error formatter missed Test Signing guide.");
             }
 
-            string m3 = DriverService.FormatFriendlySwitchError("Direct版へ切り替え", 1, "WATERFALL NU-DDC is not currently connected.", string.Empty);
+            string m3 = DriverService.FormatFriendlySwitchError("Direct版へ切り替え", 1, "WATERFALL NU-DDC (USB\\VID_20B1&PID_3066) is not connected. Connect NU-DDC, power it on, and retry.", string.Empty);
             if (m3.IndexOf("USB ケーブル", StringComparison.Ordinal) < 0)
             {
-                failures.Add("Friendly error formatter missed disconnected device guide.");
+                failures.Add("Friendly error formatter missed Public Edition disconnected device guide: " + m3);
+            }
+
+            string mSig = DriverService.FormatFriendlySwitchError("Hybrid版へ切り替え", 1, "Signature validation failed for 'nuddc_drv.sys' (Status=NotTrusted).", string.Empty);
+            if (mSig.IndexOf("署名", StringComparison.Ordinal) < 0)
+            {
+                failures.Add("Friendly error formatter missed Public Edition signature validation failure guide: " + mSig);
+            }
+
+            string mPkgDir = DriverService.FormatFriendlySwitchError("Hybrid版へ切り替え", 1, "Driver package directory for Edition 'Hybrid' not found under 'C:\\pkg'.", string.Empty);
+            if (mPkgDir.IndexOf("ドライバファイルが見つかりませんでした", StringComparison.Ordinal) < 0)
+            {
+                failures.Add("Friendly error formatter missed Public Edition missing package dir guide: " + mPkgDir);
+            }
+
+            string mUninstFailed = DriverService.FormatFriendlySwitchError("アンインストール", 1, string.Empty, "[FAILED] Uninstall error: Access to registry path failed.");
+            if (mUninstFailed.IndexOf("Uninstall error: Access to registry path failed.", StringComparison.Ordinal) < 0 ||
+                mUninstFailed.IndexOf("終了コード", StringComparison.Ordinal) >= 0)
+            {
+                failures.Add("Friendly error formatter missed [FAILED] reason from uninstall.ps1: " + mUninstFailed);
+            }
+
+            string mSwitchBanner = DriverService.FormatFriendlySwitchError("Hybrid版へ切り替え", 1, string.Empty,
+                "======================================================================\r\n" +
+                " [FAILED] Install / Switch (Hybrid) failed!\r\n" +
+                "======================================================================\r\n" +
+                "Error: Driver bind verification failed for USB\\VID_20B1&PID_3066\\0\r\n");
+            if (mSwitchBanner.IndexOf("Driver bind verification failed", StringComparison.Ordinal) < 0 ||
+                mSwitchBanner.IndexOf("Install / Switch (Hybrid) failed!", StringComparison.Ordinal) >= 0)
+            {
+                failures.Add("Friendly error formatter picked generic [FAILED] banner over specific Error: line: " + mSwitchBanner);
+            }
+
+            string mCode10 = DriverService.FormatFriendlySwitchError("Hybrid版へ切り替え", 1, string.Empty,
+                "Error: Device USB\\VID_20B1&PID_3066\\0 reported PnP ProblemCode=10 after bind (Code 52 = signature/testsigning issue).");
+            if (mCode10.IndexOf("テスト署名", StringComparison.Ordinal) >= 0 ||
+                mCode10.IndexOf("ProblemCode=10", StringComparison.Ordinal) < 0)
+            {
+                failures.Add("Friendly error formatter misclassified non-52 ProblemCode=10 as Test Signing: " + mCode10);
+            }
+
+            string mCode52 = DriverService.FormatFriendlySwitchError("Hybrid版へ切り替え", 1, string.Empty,
+                "Error: Device USB\\VID_20B1&PID_3066\\0 reported PnP ProblemCode=52 after bind.");
+            if (mCode52.IndexOf("テスト署名", StringComparison.Ordinal) < 0)
+            {
+                failures.Add("Friendly error formatter missed ProblemCode=52 Test Signing guidance: " + mCode52);
             }
 
             string m4 = DriverService.FormatFriendlySwitchError("Hybrid版へ切り替え", 1, "ERROR_ACCESS_DENIED: Access denied", string.Empty);
@@ -8952,7 +9266,7 @@ namespace NuddcPanel
             if (mSafety.IndexOf("安全ブロック", StringComparison.Ordinal) < 0 ||
                 mSafety.IndexOf("他社製", StringComparison.Ordinal) < 0)
             {
-                failures.Add("H6: Friendly error formatter missed SAFETY BLOCK Japanese guidance: " + mSafety);
+                failures.Add("Friendly error formatter missed SAFETY BLOCK Japanese guidance: " + mSafety);
             }
 
             string rawUnknown = "発生場所 C:\\x.ps1:10\n+ throw 'boom'\n[FAIL] Custom unexpected reason 42\n+ CategoryInfo : NotSpecified";
@@ -8964,7 +9278,7 @@ namespace NuddcPanel
                 failures.Add("Friendly error fallback failed to strip stack noise: " + m5);
             }
 
-            if (failures.Count == before) { Console.WriteLine("[PASS] Friendly Japanese error formatter (H6 SAFETY BLOCK + 0 stack leaks) OK"); }
+            if (failures.Count == before) { Console.WriteLine("[PASS] Friendly Japanese error formatter (Public scripts / [FAILED] / Code10 vs Code52 / SAFETY BLOCK / 0 stack leaks) OK"); }
         }
 
         private static void VerifyParsers(List<string> failures)
@@ -9088,7 +9402,7 @@ namespace NuddcPanel
                 bad.SampleRateHz != 384000 || bad.StreamOwner != "ASIO" ||
                 bad.ContiguousDmaText != "none (NonPagedPool fallback) (0x0)")
             {
-                failures.Add("Malformed/ASIO-Only/G14/ContiguousDmaText parser check failed (Contig='" + bad.ContiguousDmaText + "').");
+                failures.Add("Malformed/ASIO-Only/ContiguousDmaText parser check failed (Contig='" + bad.ContiguousDmaText + "').");
             }
             DriverStatusSnapshot presetHdr = new DriverStatusSnapshot();
             DriverService.ParseTuneHeader("=== Applied Preset: ultra-quiet (384000 Hz, Owner: ASIO) ===\n", presetHdr);
@@ -9107,7 +9421,7 @@ namespace NuddcPanel
             if (v19ParseA.Tuning.BatchMultiplier != 8 || v19ParseA.Tuning.BatchMultiplierEff != 2 ||
                 v19ParseB.Tuning.BatchMultiplier != 4 || v19ParseB.Tuning.BatchMultiplierEff != 2)
             {
-                failures.Add("v1.1.0.19 Batch req/eff parser check failed.");
+                failures.Add("Batch req/eff parser check failed.");
             }
             DriverStatusSnapshot v20Blk16Parse = new DriverStatusSnapshot();
             DriverService.ParseStatsOutput(
@@ -9119,19 +9433,47 @@ namespace NuddcPanel
                 "  Pacing Mode : simple (SimpleChunk)\n", v20SimpleParse);
             if (v20Blk16Parse.Tuning.Pacing != "blk16" || v20SimpleParse.Tuning.Pacing != "simple")
             {
-                failures.Add("v1.1.0.20 Pacing Mode blk16/simple parser check failed (got '" + v20Blk16Parse.Tuning.Pacing + "', '" + v20SimpleParse.Tuning.Pacing + "').");
+                failures.Add("Pacing Mode blk16/simple parser check failed (got '" + v20Blk16Parse.Tuning.Pacing + "', '" + v20SimpleParse.Tuning.Pacing + "').");
             }
             DriverStatusSnapshot carried = new DriverStatusSnapshot();
             DriverService.CarryForwardLiveTickContext(s, carried);
-            if (carried.PackagedDriverVersion != "1.2.0.0")
+            if (carried.PackagedDriverVersion != "1.2.1.0")
             {
                 failures.Add("CarryForwardLiveTickContext failed to preserve PackagedDriverVersion (got '" + carried.PackagedDriverVersion + "').");
             }
             if (!s.Tuning.CrystalLockedReal || !s.Tuning.Type2ActiveReal || s.Tuning.TelemLeaseActive)
             {
-                failures.Add("B-4/B-2 ExtFlags bit 13/14/15 parsing mismatch.");
+                failures.Add("ExtFlags bit 13/14/15 parsing mismatch.");
             }
-            if (failures.Count == before) { Console.WriteLine("[PASS] Zero-Regex output parsers (caps/stats/diag/buffer/harmonic/no-simd-nt/batch/ExtFlags/malformed) OK"); }
+            // Verify ExtractFirstErrorLine prioritizes [ERR]/[FAIL]/[FAILED] over preceding stdout banner lines
+            string mixedErr = DriverService.ExtractFirstErrorLine("=== Applied Preset: ultra-quiet (48000 Hz, Owner: ASIO) ===\r\nTuning (Gen #2):\r\n[ERR] Failed to save HKCU buffer setting: access denied\r\n");
+            if (mixedErr != "[ERR] Failed to save HKCU buffer setting: access denied")
+            {
+                failures.Add("ExtractFirstErrorLine failed to prioritize [ERR] line over stdout banner (got '" + mixedErr + "').");
+            }
+            // Verify TryGetKeyValue rejects prefix collisions (e.g. StateTransition vs State)
+            DriverStatusSnapshot prefixTest = new DriverStatusSnapshot();
+            DriverService.ParseStatsOutput("  StateTransition : BOGUS\n  State : RUNNING | Owner: ASIO | Rate: 48000 Hz\n", prefixTest);
+            if (prefixTest.StreamState != "RUNNING" || prefixTest.StreamOwner != "ASIO" || prefixTest.SampleRateHz != 48000)
+            {
+                failures.Add("TryGetKeyValue prefix-collision guard failed (state='" + prefixTest.StreamState + "').");
+            }
+            // Verify ParseDiagOutput resets stale DiagOverall when Overall line is absent
+            DriverStatusSnapshot staleDiag = new DriverStatusSnapshot();
+            staleDiag.DiagOverall = "ERRORS (1 error, 0 warnings)";
+            DriverService.ParseDiagOutput("[INFO] partial diagnostic output without overall line\n", staleDiag);
+            if (!string.IsNullOrEmpty(staleDiag.DiagOverall))
+            {
+                failures.Add("ParseDiagOutput failed to clear stale DiagOverall (got '" + staleDiag.DiagOverall + "').");
+            }
+            // Verify ParseBufferOutput marks invalid/out-of-range frames as (範囲外)
+            DriverStatusSnapshot badBufSnap = new DriverStatusSnapshot();
+            DriverService.ParseBufferOutput("Value : PreferredBufferFrames = 132 frames (fixed override) [WARN: out of range or not a multiple of 8]\n", badBufSnap);
+            if (badBufSnap.AsioBufferDisplay != "132 サンプル (範囲外)")
+            {
+                failures.Add("ParseBufferOutput failed to classify non-multiple-of-8 frame count as out-of-range (got '" + badBufSnap.AsioBufferDisplay + "').");
+            }
+            if (failures.Count == before) { Console.WriteLine("[PASS] Zero-Regex output parsers (caps/stats/diag/buffer/prefix-guard/error-line/ExtFlags/malformed) OK"); }
         }
 
         private static void VerifyElevatedScriptWrapper(List<string> failures)
@@ -9146,30 +9488,36 @@ namespace NuddcPanel
                 !cmdSwitch.Contains("LogPath=$lg") ||
                 !cmdUninst.Contains("$LASTEXITCODE -eq 3010"))
             {
-                failures.Add("M8: Elevated wrapper command check failed: " + cmdSwitch);
+                failures.Add("Elevated wrapper command check failed: " + cmdSwitch);
             }
             ElevatedScriptResult r1 = new ElevatedScriptResult(); r1.ExitCode = 1223;
             ElevatedScriptResult r2 = new ElevatedScriptResult(); r2.ExitCode = 3010;
             ElevatedScriptResult r3 = new ElevatedScriptResult(); r3.ExitCode = 0;
-            // G4: Clean exit-0 with warning log mentioning "RebootRequired (3010)" / "Reboot Windows" MUST NOT trigger IsRebootRequired!
+            // Clean exit-0 with warning log mentioning "RebootRequired (3010)" / "Reboot Windows" MUST NOT trigger IsRebootRequired!
             ElevatedScriptResult r4 = new ElevatedScriptResult();
             r4.ExitCode = 0;
             r4.CapturedLog = "WARNING: Audio app running. Stop playback before switching to avoid RebootRequired (3010) or DLL file locks. Reboot Windows if needed.";
             if (!r1.IsUserCancelled || !r2.IsRebootRequired || r2.IsSuccess || !r3.IsSuccess || r3.IsRebootRequired || r4.IsRebootRequired || !r4.IsSuccess)
             {
-                failures.Add("G4: ElevatedScriptResult classification failed.");
+                failures.Add("ElevatedScriptResult classification failed.");
             }
 
-            // M1: Verify single-setting tweak after v334-like auto-appends --telem 0 unless legacy live monitor is active
+            // Verify single-setting tweak after v334-like auto-appends --telem 0 unless legacy live monitor is active
             if (MainWindow.BuildSingleTuneCtlArgs("--zerocopy", "1", 1, false, false, false) != "tune --zerocopy 1 --telem 0" ||
                 MainWindow.BuildSingleTuneCtlArgs("--simd", "sse2", 1, false, true, true) != "tune --simd sse2 --telem 0" ||
                 MainWindow.BuildSingleTuneCtlArgs("--simd", "sse2", 1, true, false, true) != "tune --simd sse2" ||
                 MainWindow.BuildSingleTuneCtlArgs("--simd", "sse2", 0, false, false, false) != "tune --simd sse2")
             {
-                failures.Add("M1: BuildSingleTuneCtlArgs telemetry auto-clear mismatch.");
+                failures.Add("BuildSingleTuneCtlArgs telemetry auto-clear mismatch.");
             }
 
-            if (failures.Count == before) { Console.WriteLine("[PASS] Elevated script wrapper (M8 wildcard-safe/-NoPause/-LogPath/3010/1223) & M1 auto-telem-clear OK"); }
+            string psPath = DriverService.ResolvePowerShellExePath();
+            if (string.IsNullOrEmpty(psPath) || !psPath.EndsWith("powershell.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                failures.Add("ResolvePowerShellExePath returned unexpected value: " + psPath);
+            }
+
+            if (failures.Count == before) { Console.WriteLine("[PASS] Elevated script wrapper (wildcard-safe/-NoPause/-LogPath/3010/1223/psExe) & auto-telem-clear OK"); }
         }
 
         private static void VerifyModalReentrancyAndLifecycleGuards(List<string> failures, string repoRoot, string ctlExe)
@@ -9186,25 +9534,38 @@ namespace NuddcPanel
                 snap.AsioBufferDisplay = "8192 サンプル (固定)";
                 mw.ApplyStatusToUi(snap);
 
-                // Verify 8192 ASIO buffer option & normalization (4-A) + header version badge
+                // Verify 8192 ASIO buffer option & normalization + header version badge
                 if (CustomPresetData.NormalizeBufferFrames("8192") != "8192" ||
                     CustomPresetData.NormalizeBufferFrames("8256") != "auto" ||
                     mw.SelectedAsioBufferComboValue != "8192")
                 {
-                    failures.Add("4-A: 8192 ASIO buffer normalization or combo selection failed (got '" + mw.SelectedAsioBufferComboValue + "').");
+                    failures.Add("8192 ASIO buffer normalization or combo selection failed (got '" + mw.SelectedAsioBufferComboValue + "').");
                 }
-                if (DriverService.ParseInfDriverVersion("[Version]\r\nDriverVer = 12/26/2026,1.2.0.0 ; comment\r\n") != "1.2.0.0" ||
-                    mw.CurrentHeaderVersionText != "v1.2.0.0")
+                if (DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/27/2026,9.9.9.9\r\nDriverVer = 12/27/2026,1.2.1.0 ; comment\r\n") != "1.2.1.0" ||
+                    DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/27/2026,9.9.9.9\r\n") != string.Empty ||
+                    !DriverService.IsNewerDriverVersion("1.2.0.0", "1.2.1.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.1.0", "1.2.1.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.2.0", "1.2.1.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.1", "1.2.1.0") ||
+                    DriverService.IsNewerDriverVersion("1.10.0.0", "1.2.1.0") ||
+                    !DriverService.IsNewerDriverVersion("1.2.1.0", "1.10.0.0") ||
+                    mw.CurrentHeaderVersionText != "v1.2.1.0")
                 {
-                    failures.Add("Header version badge matched check failed (got '" + mw.CurrentHeaderVersionText + "').");
+                    failures.Add("Header version badge / ParseInfDriverVersion / IsNewerDriverVersion check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.1.0.20";
+                snap.Pnp.DriverVersion = "1.2.0.0";
                 mw.ApplyStatusToUi(snap);
-                if (mw.CurrentHeaderVersionText != "v1.1.0.20 (最新 v1.2.0.0)")
+                if (mw.CurrentHeaderVersionText != "v1.2.0.0 (最新 v1.2.1.0)")
                 {
                     failures.Add("Header version badge update-available check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.0.0";
+                snap.Pnp.DriverVersion = "1.2.2.0";
+                mw.ApplyStatusToUi(snap);
+                if (mw.CurrentHeaderVersionText != "v1.2.2.0")
+                {
+                    failures.Add("Header version badge newer-live-than-pkg check failed (got '" + mw.CurrentHeaderVersionText + "').");
+                }
+                snap.Pnp.DriverVersion = "1.2.1.0";
                 mw.ApplyStatusToUi(snap);
 
                 // Verify quiet-mode DiagnosticsWindow snapshot strip (zero timers, shows SHM 64b-SG / Pool<4GB)
@@ -9219,17 +9580,24 @@ namespace NuddcPanel
                 }
                 mw.ApplyStatusToUi(snap);
 
-                // Verify PathResolver.FindCtlExe prefers repo build\pkg_hybrid over Program Files
+                // Verify PathResolver.FindCtlExe and ReadPackagedDriverVersion prefer repo drivers\hybrid over Program Files
                 string tempCtlRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "nuddc_ctl_prec_" + Guid.NewGuid().ToString("N"));
                 try
                 {
-                    string fakeHybridCtl = System.IO.Path.Combine(tempCtlRoot, "build", "pkg_hybrid", "nuddc-ctl.exe");
+                    string fakeHybridCtl = System.IO.Path.Combine(tempCtlRoot, "drivers", "hybrid", "nuddc-ctl.exe");
+                    string fakeHybridInf = System.IO.Path.Combine(tempCtlRoot, "drivers", "hybrid", "nuddc_hybrid.inf");
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(fakeHybridCtl));
                     File.WriteAllText(fakeHybridCtl, "dummy", Encoding.ASCII);
+                    File.WriteAllText(fakeHybridInf, "[Version]\r\nDriverVer = 12/27/2026,1.2.1.0\r\n", Encoding.ASCII);
                     string resolvedCtl = PathResolver.FindCtlExe(tempCtlRoot);
                     if (!string.Equals(resolvedCtl, fakeHybridCtl, StringComparison.OrdinalIgnoreCase))
                     {
-                        failures.Add("PathResolver.FindCtlExe did not prefer repo pkg_hybrid over Program Files (got '" + resolvedCtl + "').");
+                        failures.Add("PathResolver.FindCtlExe did not prefer repo drivers\\hybrid over Program Files (got '" + resolvedCtl + "').");
+                    }
+                    string pkgVer = DriverService.ReadPackagedDriverVersion(tempCtlRoot);
+                    if (pkgVer != "1.2.1.0")
+                    {
+                        failures.Add("DriverService.ReadPackagedDriverVersion failed on drivers\\hybrid\\nuddc_hybrid.inf (got '" + pkgVer + "').");
                     }
                 }
                 finally
@@ -9237,20 +9605,20 @@ namespace NuddcPanel
                     try { if (Directory.Exists(tempCtlRoot)) { Directory.Delete(tempCtlRoot, true); } } catch (Exception) { }
                 }
 
-                // 1. GS-P1-3: MainWindow StartDriverSwitch & post-MessageBox re-entrancy guards
+                // 1. MainWindow StartDriverSwitch & post-MessageBox re-entrancy guards
                 if (!mw.CanStartDriverSwitch() || !mw.CanExecuteDriverSwitchAfterConfirm() || !mw.CardDriverHybrid.IsEnabled)
                 {
-                    failures.Add("GS-P1-3: Idle MainWindow should allow driver switch.");
+                    failures.Add("Idle MainWindow should allow driver switch.");
                 }
 
                 mw.SetDialogGuardStateForTest(true, false, false);
                 if (mw.CanStartDriverSwitch() || mw.CardDriverHybrid.IsEnabled)
                 {
-                    failures.Add("GS-P1-3: _switchConfirmOpen must block re-entrant driver switch and disable driver cards.");
+                    failures.Add("_switchConfirmOpen must block re-entrant driver switch and disable driver cards.");
                 }
                 mw.SetDialogGuardStateForTest(false, false, false);
 
-                // 2. Adjacent P2 #1: ToggleLiveMonitorFromDiag race when _diagWindow is closed while tune --telem 1 is in flight
+                // 2. ToggleLiveMonitorFromDiag race when _diagWindow is closed/closing while tune --telem 1 is in flight
                 mw.AttachSubWindowsForTest(null);
                 bool restoreCalled = false;
                 CtlRunResult okTelem = new CtlRunResult();
@@ -9258,18 +9626,26 @@ namespace NuddcPanel
                 mw.CompleteLiveMonitorStart(dw, okTelem, delegate { restoreCalled = true; });
                 if (mw.IsLiveMonitoringActive || !restoreCalled)
                 {
-                    failures.Add("P2-1: Closing DiagnosticsWindow during tune --telem 1 must NOT start _liveTimer and MUST trigger telemetry restore.");
+                    failures.Add("Closing DiagnosticsWindow during tune --telem 1 must NOT start _liveTimer and MUST trigger telemetry restore.");
                 }
 
-                // Also test replaced DiagnosticsWindow instance
+                // Also test replaced & closing DiagnosticsWindow instances
                 DiagnosticsWindow dw2 = new DiagnosticsWindow(mw);
                 mw.AttachSubWindowsForTest(dw2);
                 if (!mw.ShouldAbortLiveMonitorStart(dw) || mw.ShouldAbortLiveMonitorStart(dw2))
                 {
-                    failures.Add("P2-1: Replaced DiagnosticsWindow instance check mismatch.");
+                    failures.Add("Replaced DiagnosticsWindow instance check mismatch.");
                 }
+                DiagnosticsWindow dwClosing = new DiagnosticsWindow(mw);
+                dwClosing.MarkClosingForTest();
+                mw.AttachSubWindowsForTest(dwClosing);
+                if (!mw.ShouldAbortLiveMonitorStart(dwClosing))
+                {
+                    failures.Add("DiagnosticsWindow.IsClosing must abort live monitor start.");
+                }
+                mw.AttachSubWindowsForTest(dw2);
 
-                // 2b. P1 #1: StopLiveMonitoring re-entrancy & deferred stop during IsBusy + failure cleanup
+                // 2b. StopLiveMonitoring re-entrancy & deferred stop during IsBusy + failure cleanup
                 int stopRunnerCalls = 0;
                 Action<bool> capturedFinishStop = null;
                 mw.StopTelemetryRunnerForTest = delegate(Action<bool> finishCb)
@@ -9286,17 +9662,17 @@ namespace NuddcPanel
                     mw.StopLiveMonitoring(true, delegate { switchAllowedOnComplete = mw.CanExecuteDriverSwitchAfterConfirm(); });
                     if (!mw.IsStopLiveMonitorInFlight || mw.BusyCount != 1 || stopRunnerCalls != 1)
                     {
-                        failures.Add("P1-1a: Initial StopLiveMonitoring state invalid (inFlight=" + mw.IsStopLiveMonitorInFlight + ", busy=" + mw.BusyCount + ", calls=" + stopRunnerCalls + ").");
+                        failures.Add("Initial StopLiveMonitoring state invalid (inFlight=" + mw.IsStopLiveMonitorInFlight + ", busy=" + mw.BusyCount + ", calls=" + stopRunnerCalls + ").");
                     }
                     mw.OnDiagnosticsWindowClosing();
                     if (mw.BusyCount != 1 || stopRunnerCalls != 1)
                     {
-                        failures.Add("P1-1a: Re-entrant OnDiagnosticsWindowClosing spawned duplicate stop or inflated BusyCount (busy=" + mw.BusyCount + ", calls=" + stopRunnerCalls + ").");
+                        failures.Add("Re-entrant OnDiagnosticsWindowClosing spawned duplicate stop or inflated BusyCount (busy=" + mw.BusyCount + ", calls=" + stopRunnerCalls + ").");
                     }
                     if (capturedFinishStop != null) { capturedFinishStop(true); }
                     if (mw.IsStopLiveMonitorInFlight || mw.BusyCount != 0 || mw.IsTelemetryEnabledByUser || !switchAllowedOnComplete)
                     {
-                        failures.Add("P1-1a: Confirmed driver switch continuation dropped or state leaked (busy=" + mw.BusyCount + ", telem=" + mw.IsTelemetryEnabledByUser + ", switchOk=" + switchAllowedOnComplete + ").");
+                        failures.Add("Confirmed driver switch continuation dropped or state leaked (busy=" + mw.BusyCount + ", telem=" + mw.IsTelemetryEnabledByUser + ", switchOk=" + switchAllowedOnComplete + ").");
                     }
 
                     // (b) Closing DiagnosticsWindow while IsBusy (e.g. tune/preset in flight) MUST defer tune --telem 0 until BusyCount==0
@@ -9308,18 +9684,18 @@ namespace NuddcPanel
                     mw.OnDiagnosticsWindowClosing();
                     if (mw.IsLiveMonitoringActive || mw.BusyCount != 1 || stopRunnerCalls != 0 || !mw.IsPendingTelemetryStopAfterBusy)
                     {
-                        failures.Add("P1-1b: Deferred stop during IsBusy failed (live=" + mw.IsLiveMonitoringActive + ", busy=" + mw.BusyCount + ", calls=" + stopRunnerCalls + ", pending=" + mw.IsPendingTelemetryStopAfterBusy + ").");
+                        failures.Add("Deferred stop during IsBusy failed (live=" + mw.IsLiveMonitoringActive + ", busy=" + mw.BusyCount + ", calls=" + stopRunnerCalls + ", pending=" + mw.IsPendingTelemetryStopAfterBusy + ").");
                     }
                     mw.SetBusy(false);
                     if (stopRunnerCalls != 1 || !mw.IsStopLiveMonitorInFlight || mw.BusyCount != 1 || mw.IsPendingTelemetryStopAfterBusy)
                     {
-                        failures.Add("P1-1b: Deferred stop did not drain cleanly when BusyCount reached 0 (calls=" + stopRunnerCalls + ", inFlight=" + mw.IsStopLiveMonitorInFlight + ", busy=" + mw.BusyCount + ").");
+                        failures.Add("Deferred stop did not drain cleanly when BusyCount reached 0 (calls=" + stopRunnerCalls + ", inFlight=" + mw.IsStopLiveMonitorInFlight + ", busy=" + mw.BusyCount + ").");
                     }
                     // Simulate failure on device disconnect -> MUST still clear _telemetryEnabledByUser
                     if (capturedFinishStop != null) { capturedFinishStop(false); }
                     if (mw.BusyCount != 0 || mw.IsStopLiveMonitorInFlight || mw.IsTelemetryEnabledByUser)
                     {
-                        failures.Add("P1-1b/P2-1: Failed StopLiveMonitoring left BusyCount or _telemetryEnabledByUser stuck.");
+                        failures.Add("Failed StopLiveMonitoring left BusyCount or _telemetryEnabledByUser stuck.");
                     }
 
                     // (c) HandleLivePollFailure stops live timer and clears _telemetryEnabledByUser cleanly
@@ -9328,10 +9704,10 @@ namespace NuddcPanel
                     mw.HandleLivePollFailure("device disconnected");
                     if (mw.IsLiveMonitoringActive || mw.IsTelemetryEnabledByUser || mw.CurrentLiveMonitorReadout.IndexOf("自動停止", StringComparison.Ordinal) < 0)
                     {
-                        failures.Add("P2-1: HandleLivePollFailure did not stop live monitor cleanly.");
+                        failures.Add("HandleLivePollFailure did not stop live monitor cleanly.");
                     }
 
-                    // (d) B-2 TelemetryLease: acquires without mutating TelemetryMode=1 and releases cleanly on stop
+                    // (d) TelemetryLease: acquires without mutating TelemetryMode=1, releases cleanly on stop, and rejects Acquire after Dispose
                     int leaseReleaseCalls = 0;
                     mw.AcquireTelemetryLeaseForTest = delegate
                     {
@@ -9344,13 +9720,58 @@ namespace NuddcPanel
                     mw.ToggleLiveMonitorFromDiag();
                     if (!mw.IsLiveMonitoringActive || !mw.IsTelemetryLeaseActive || mw.IsTelemetryEnabledByUser)
                     {
-                        failures.Add("B-2: TelemetryLease live monitor start state mismatch.");
+                        failures.Add("TelemetryLease live monitor start state mismatch.");
                     }
                     bool leaseContFired = false;
                     mw.StopLiveMonitoring(true, delegate { leaseContFired = true; });
                     if (mw.IsLiveMonitoringActive || mw.IsTelemetryLeaseActive || leaseReleaseCalls != 1 || !leaseContFired)
                     {
-                        failures.Add("B-2: TelemetryLease StopLiveMonitoring did not release lease immediately.");
+                        failures.Add("TelemetryLease StopLiveMonitoring did not release lease immediately.");
+                    }
+                    using (TelemetryLeaseHandle disposedLease = new TelemetryLeaseHandle())
+                    {
+                        disposedLease.Dispose();
+                        TelemetryLeaseAcquireResult afterDispose = disposedLease.Acquire();
+                        if (afterDispose == null || afterDispose.Status != TelemetryLeaseAcquireStatus.Failed)
+                        {
+                            failures.Add("Disposed TelemetryLeaseHandle should refuse subsequent Acquire().");
+                        }
+                    }
+
+                    // (e) PnP ProblemCode != 0 on custom edition must display RED error pill & warning card badge (never false healthy)
+                    DriverStatusSnapshot directCode52 = BuildSyntheticAsioOnlySnapshot(ctlExe);
+                    directCode52.CustomDriverResponding = false;
+                    directCode52.Pnp.ProblemCode = 52U;
+                    mw.ApplyStatusToUi(directCode52);
+                    if (mw.CurrentDriverPillText != "▲ Direct版（エラー Code 52）" || mw.CardDriverAsio.BadgeText != "エラー" || mw.LastUnclampedPrerollMs.HasValue)
+                    {
+                        failures.Add("PnP Code 52 on Direct edition misrendered pill/card or kept stale preroll: '" + mw.CurrentDriverPillText + "' / '" + mw.CardDriverAsio.BadgeText + "'");
+                    }
+                    DriverStatusSnapshot hybridCode10 = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", false);
+                    hybridCode10.CustomDriverResponding = false;
+                    hybridCode10.Pnp.ProblemCode = 10U;
+                    mw.ApplyStatusToUi(hybridCode10);
+                    if (mw.CurrentDriverPillText != "▲ Hybrid版（エラー Code 10）" || mw.CardDriverHybrid.BadgeText != "エラー")
+                    {
+                        failures.Add("PnP Code 10 on Hybrid edition misrendered pill/card: '" + mw.CurrentDriverPillText + "' / '" + mw.CardDriverHybrid.BadgeText + "'");
+                    }
+                    mw.ApplyStatusToUi(snap);
+
+                    // (f) Headless CompleteLiveMonitorStart on active DiagnosticsWindow starts cleanly without spawning ctl, and Stop clears TelemetryMode
+                    snap.Tuning.TelemetryMode = 1;
+                    mw.AttachSubWindowsForTest(dw2);
+                    mw.CompleteLiveMonitorStart(dw2, okTelem, null);
+                    if (!mw.IsLiveMonitoringActive || !mw.IsTelemetryEnabledByUser)
+                    {
+                        failures.Add("CompleteLiveMonitorStart failed on active DiagnosticsWindow in headless mode.");
+                    }
+                    stopRunnerCalls = 0;
+                    capturedFinishStop = null;
+                    mw.StopLiveMonitoring(true, null);
+                    if (capturedFinishStop != null) { capturedFinishStop(true); }
+                    if (snap.Tuning.TelemetryMode != 0 || mw.IsLiveMonitoringActive || mw.IsTelemetryEnabledByUser)
+                    {
+                        failures.Add("StopLiveMonitoring did not clear cached Tuning.TelemetryMode back to 0.");
                     }
                 }
                 finally
@@ -9360,12 +9781,12 @@ namespace NuddcPanel
                     mw.ReleaseTelemetryLeaseForTest = null;
                 }
 
-                // 3. GUI-OPT-1 / GUI-OPT-4 / U-P2-7 invariants: single --keep-telemetry arg, cached Diagnostics styles, v334-like guide clarity
+                // 3. Preset CLI args, cached Diagnostics styles, & compat guide clarity
                 if (MainWindow.BuildPresetCtlArgs("ultra-quiet", true, true) != "preset ultra-quiet --save-buffer --keep-telemetry" ||
                     MainWindow.BuildPresetCtlArgs("balanced", false, true) != "preset balanced --keep-telemetry" ||
                     MainWindow.BuildPresetCtlArgs("v334-like", false, false) != "preset v334-like")
                 {
-                    failures.Add("GUI-OPT-1: BuildPresetCtlArgs mismatch.");
+                    failures.Add("BuildPresetCtlArgs mismatch.");
                 }
                 dw.SelectView(true);
                 Style activeStyle1 = dw.TabOpLogStyleForTest;
@@ -9379,24 +9800,24 @@ namespace NuddcPanel
                     ReferenceEquals(activeStyle1, inactiveStyle1) ||
                     !activeStyle1.IsSealed || !inactiveStyle1.IsSealed)
                 {
-                    failures.Add("GUI-OPT-4: DiagnosticsWindow segment Styles must be sealed cached static singletons.");
+                    failures.Add("DiagnosticsWindow segment Styles must be sealed cached static singletons.");
                 }
                 GuideEntry v334Guide = GuideCatalog.ByKey["preset-v334-like"];
                 if (v334Guide == null || v334Guide.NoteText.IndexOf("TelemetryMode=1", StringComparison.Ordinal) < 0)
                 {
-                    failures.Add("U-P2-7: preset-v334-like guide must document TelemetryMode=1 parity behavior.");
+                    failures.Add("preset-v334-like guide must document TelemetryMode=1 parity behavior.");
                 }
 
-                // 4. Adjacent P2 #2: SessionEnding / Sync exit cleanup stops timer and marks closing cleanly
+                // 4. SessionEnding / Sync exit cleanup stops timer and marks closing cleanly
                 mw.PerformSyncExitCleanup();
                 if (!mw.IsClosing || mw.IsLiveMonitoringActive)
                 {
-                    failures.Add("P2-2: PerformSyncExitCleanup failed to mark closing and stop live timer.");
+                    failures.Add("PerformSyncExitCleanup failed to mark closing and stop live timer.");
                 }
 
-                if (mw.Visibility == Visibility.Visible || dw.Visibility == Visibility.Visible || dw2.Visibility == Visibility.Visible)
+                if (mw.Visibility == Visibility.Visible || dw.Visibility == Visibility.Visible || dw2.Visibility == Visibility.Visible || dwClosing.Visibility == Visibility.Visible)
                 {
-                    failures.Add("GS-P1-3 self-test unexpectedly showed a window.");
+                    failures.Add("Self-test unexpectedly showed a window.");
                 }
             }
             finally
@@ -9451,17 +9872,11 @@ namespace NuddcPanel
 
                 Application app = new Application();
                 app.ShutdownMode = ShutdownMode.OnMainWindowClose;
-                RegisterPanelPathForAsioControlPanel();
                 string repoRoot = PathResolver.FindRepoRoot();
                 MainWindow mainWindow = new MainWindow(repoRoot, showMeMsg, false);
                 app.Run(mainWindow);
                 return 0;
             }
-        }
-
-        private static void RegisterPanelPathForAsioControlPanel()
-        {
-            // Public edition intentionally relies on admin-protected HKLM\Software\NuddcUnofficial\PanelPath.
         }
     }
 }

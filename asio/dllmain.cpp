@@ -92,7 +92,15 @@ void DllAddRef() noexcept
 
 void DllRelease() noexcept
 {
-    g_dllRefCount.fetch_sub(1, std::memory_order_acq_rel);
+    LONG cur = g_dllRefCount.load(std::memory_order_acquire);
+    while (cur > 0) {
+        if (g_dllRefCount.compare_exchange_weak(cur,
+                                                cur - 1,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+            return;
+        }
+    }
 }
 
 LONG DllGetRefCount() noexcept

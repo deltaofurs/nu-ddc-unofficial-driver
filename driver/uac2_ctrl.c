@@ -518,7 +518,7 @@ NuddcCtrlVerifyClockValid(
     *IsValid = FALSE;
 
     /*
-     * T2-1: Skip duplicate EP0 CS_CLOCK_VALID transfer when called again for the
+     * Skip duplicate EP0 CS_CLOCK_VALID transfer when called again for the
      * exact same RateHz within < 500 ms (RateHz == 0 forces an uncached EP0 probe).
      */
     if (RateHz != 0U &&
@@ -619,7 +619,7 @@ NuddcCtrlSetSampleRateAndSelectAlt(
 
     /*
      * 3. Poll CS_CLOCK_VALID_CONTROL and read back CS_SAM_FREQ_CONTROL (<= 200 ms budget).
-     *    C-2: Interruptible wait on DevCtx->HwAbortEvent with 2->4->8->16 ms exponential
+     *    Interruptible wait on DevCtx->HwAbortEvent with 2->4->8->16 ms exponential
      *    backoff so surprise unplug or D0Exit aborts instantly without 10 ms sleep stall.
      */
     for (attempt = 0U; attempt < NUDDC_CLOCK_LOCK_MAX_POLLS; ++attempt) {
@@ -632,6 +632,9 @@ NuddcCtrlSetSampleRateAndSelectAlt(
         }
 
         status = NuddcCtrlVerifyClockValid(DevCtx, 0U, &valid);
+        if (NuddcIsFatalDisconnectStatus(status)) {
+            return status;
+        }
         if (NT_SUCCESS(status) && valid) {
             status = NuddcCtrlSendClassIf(
                 DevCtx,
@@ -643,6 +646,9 @@ NuddcCtrlSetSampleRateAndSelectAlt(
                 (ULONG)sizeof(readBackRate),
                 &xfer
             );
+            if (NuddcIsFatalDisconnectStatus(status)) {
+                return status;
+            }
             if (NT_SUCCESS(status) && xfer == sizeof(readBackRate) && readBackRate == SampleRateHz) {
                 locked = TRUE;
                 break;

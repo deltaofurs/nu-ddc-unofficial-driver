@@ -7,9 +7,14 @@ if exist "%GUI_EXE%" goto :launch_gui
 set "ZIP_CHECK=%ROOT_DIR:.zip\=%"
 if /I not "%ZIP_CHECK%"=="%ROOT_DIR%" goto :zip_preview_error
 
+if defined ProgramW6432 if exist "%ProgramW6432%\NUDDC_Unofficial\NuddcPanel.exe" goto :fallback_installed_w64
 if exist "%ProgramFiles%\NUDDC_Unofficial\NuddcPanel.exe" goto :fallback_installed
 if exist "C:\Program Files\NUDDC_Unofficial\NuddcPanel.exe" goto :fallback_installed_c
 goto :missing_gui
+
+:fallback_installed_w64
+set "GUI_EXE=%ProgramW6432%\NUDDC_Unofficial\NuddcPanel.exe"
+goto :launch_gui
 
 :fallback_installed
 set "GUI_EXE=%ProgramFiles%\NUDDC_Unofficial\NuddcPanel.exe"
@@ -21,7 +26,18 @@ goto :launch_gui
 
 :launch_gui
 start "" "%GUI_EXE%"
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" goto :launch_failed
 endlocal & exit /b 0
+
+:launch_failed
+chcp 65001 >nul 2>&1
+echo.
+echo [ERROR] NuddcPanel.exe の起動に失敗しました (code %RC%): "%GUI_EXE%"
+echo (Failed to launch NuddcPanel.exe with exit code %RC%.)
+echo.
+pause
+endlocal & exit /b %RC%
 
 :zip_preview_error
 chcp 65001 >nul 2>&1

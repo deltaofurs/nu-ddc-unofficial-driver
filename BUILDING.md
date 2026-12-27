@@ -1,6 +1,6 @@
 # ソースコードからのビルド手順（`BUILDING.md`）
 
-本ドキュメントは、GNU GPL v3.0 ソースアーカイブから **NU-DDC Unofficial Minimal Driver (`v1.2.0`)** をご自身の環境でクリーンビルド＆テスト署名する手順を説明します。
+本ドキュメントは、GNU GPL v3.0 ソースアーカイブから **NU-DDC Unofficial Minimal Driver (`v1.2.1`)** をご自身の環境でクリーンビルド＆テスト署名する手順を説明します。
 
 ---
 
@@ -36,7 +36,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_public.ps1 -Clea
 ```
 
 > [!NOTE]
-> 生成されたドライバを実際にインストールする際は、ソースツリー直下の `.cmd` をそのまま実行するのではなく、出力された **`release\NU-DDC_Unofficial_Driver_v1.2.0_win64.zip` を任意のフォルダへ展開** してから、展開先フォルダ内の `0_コントロールパネルを開く.cmd` または `1_インストール_Hybrid版（おすすめ）.cmd` を実行してください（ソースツリー直下には `drivers\hybrid` / `drivers\direct` が配置されないため）。
+> 生成されたドライバを実際にインストールする際は、ソースツリー直下の `.cmd` をそのまま実行するのではなく、出力された **`release\NU-DDC_Unofficial_Driver_v1.2.1_win64.zip` を任意のフォルダへ展開** してから、展開先フォルダ内の `0_コントロールパネルを開く.cmd` または `1_インストール_Hybrid版（おすすめ）.cmd` を実行してください（ソースツリー直下には `drivers\hybrid` / `drivers\direct` が配置されないため）。
 
 ---
 
@@ -58,7 +58,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_public.ps1 -Clea
 - **`InfVerif /v /w` ＆ `/v /u`**（3 本の INF すべてが Universal / DCH 準拠 VALID）
 - **`ApiValidator`**（`nuddc_drv.sys` / `nuddc_ks.sys` ともに Universal DDI 合格）
 - **静的 CRT 検査**（`nuddc_asio64.dll` / `nuddc_asio32.dll` / `nuddc-ctl.exe` に `VCRUNTIME140` / `MSVCP140` 依存 0）
-- **プライバシー・パス漏洩検査**（全バイナリ内に `C:\Users\` 等のローカルパス混入 0）
+- **プライバシー・パス漏洩 ＆ バージョン整合検査**（全バイナリ内に `C:\Users\` 等のローカルパス混入 0、バイナリ `VersionInfo` / INF `DriverVer` / スクリプト版の完全一致、`scripts\*.ps1` の厳格 7-bit ASCII 検証）
 - **GUI `--self-test`** 全項目合格
 
 ---

@@ -186,6 +186,7 @@ private:
     std::atomic<uint64_t> m_resetGen{0ULL};
     std::atomic<uint64_t> m_activeStreamResetGen{0ULL};
     std::atomic<uint64_t> m_bufferGen{0ULL};
+    std::atomic<uint64_t> m_activeStreamBufGen{0ULL};
     std::atomic<bool>     m_deferredDestroy{false};
     std::atomic<HMODULE>  m_deferredDestroyModule{nullptr};
     std::atomic<uint32_t> m_bufferSize{0U};
@@ -197,16 +198,15 @@ private:
     std::atomic<uint32_t> m_lastQueriedPrefBuf{0U};
     std::atomic<bool>     m_hostSupportsLatenciesChanged{false};
     std::atomic<bool>     m_hostSupportsResetRequest{false};
-    std::atomic<bool>     m_latencyNotifyInFlight{false};
+    std::atomic<uint64_t> m_latencyNotifyInFlightGen{0ULL};
     std::atomic<bool>     m_latencyNotifyPending{false};
     bool                  m_hostFollowedPreferredBuf = false;
     uint32_t              m_lastRateResetReqTargetBuf = 0U;
     HANDLE                m_hPanelWatcherThread       = nullptr;
     HANDLE                m_hPanelWatcherCancelEvent  = nullptr;
-    PersistentVaBuffer  m_doubleBuf;
-    bool                m_driverObjLocked      = false;
-    bool                m_dllTextPinHeld       = false;
-    bool                m_channelActive[2]     = { false, false };
+    PersistentVaBuffer         m_doubleBuf;
+    PersistentObjectAndCodePin m_persistentPins;
+    std::atomic<bool>          m_channelActive[2]{};
     int32_t*            m_channelBuffers[2][2] = { {nullptr, nullptr}, {nullptr, nullptr} };
 
     // Host callbacks & SIMD dispatcher

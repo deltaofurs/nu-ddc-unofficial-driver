@@ -2,7 +2,7 @@
 /*
  * test_uac2_desc.cpp - Regression test directly exercising driver/uac2_desc_parse.h
  * against the verbatim 231-byte raw Configuration Descriptor captured from the real
- * WATERFALL NU-DDC (XMOS XU208, VID 20B1 / PID 3066, docs/device_profile.md Sec 5.3),
+ * WATERFALL NU-DDC (XMOS XU208, VID 20B1 / PID 3066),
  * plus exhaustive malformed / truncated descriptor fuzzing.
  */
 
@@ -15,7 +15,7 @@
 
 namespace {
 
-/* Verbatim 231-byte Config Descriptor from docs/device_profile.md Section 5.3 */
+/* Verbatim 231-byte Configuration Descriptor captured from real WATERFALL NU-DDC */
 constexpr uint8_t kRealNuDdcConfigDesc[] = {
     /* 0000 */ 0x09, 0x02, 0xE7, 0x00, 0x03, 0x01, 0x00, 0x80, 0xFA, 0x08, 0x0B, 0x00, 0x02, 0x01, 0x00, 0x20,
     /* 0010 */ 0x00, 0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x20, 0x03, 0x09, 0x24, 0x01, 0x00, 0x02, 0x08,

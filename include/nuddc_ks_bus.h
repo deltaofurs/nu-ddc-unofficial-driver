@@ -62,7 +62,7 @@ typedef struct _NUDDC_KS_BUFFER_DESC {
     uint32_t ActualBytes;        /* Exact cyclic buffer byte length (mult of FrameStrideBytes * max(1, NotificationCount)) */
     uint32_t NotificationCount;  /* 0=Push (AllocateAudioBuffer), 1..8=Event-driven (typical: 2) */
     uint8_t  IsContiguous;       /* 1 if allocated via MmAllocateContiguousNodeMemory */
-    uint8_t  IsBelow4GB;         /* 1 if physically allocated < 4 GB (ASM2142 32-bit DMA safe) */
+    uint8_t  IsBelow4GB;         /* 1 if physically allocated < 4 GB (32-bit xHCI DMA safe) */
     uint8_t  No64kBoundarySplit; /* 1 if <=64KB buffer guaranteed inside single 64KB boundary */
     uint8_t  FrameStrideBytes;   /* 4 (16-bit), 6 (24-bit packed), or 8/0 (32-bit Zero-Copy) */
 } NUDDC_KS_BUFFER_DESC, *PNUDDC_KS_BUFFER_DESC;

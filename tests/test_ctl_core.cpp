@@ -59,7 +59,7 @@ NUDDC_TEST(PresetParsingAndBuildBounds) {
     NUDDC_EXPECT_EQ(uq48.RateChangePrerollMs, static_cast<uint16_t>(NUDDC_DEFAULT_PREROLL_MS));
     NUDDC_EXPECT_EQ(uq48.ExtFlags, static_cast<uint16_t>(NUDDC_EXT_REQ_DEFAULT_MASK));
 
-    /* H7: UltraQuiet keeps requested 16ms / k=6 even when invoked at 384 kHz (kernel clamps Effective*) */
+    /* UltraQuiet keeps requested 16ms / k=6 even when invoked at 384 kHz (kernel clamps Effective*) */
     NUDDC_TUNING_PARAMS uq384{};
     BuildPresetTuning(TuningPreset::UltraQuiet, 384000U, uq384);
     NUDDC_EXPECT_EQ(uq384.UrbMs, 16U);
@@ -127,7 +127,7 @@ NUDDC_TEST(ParseTuneArgsFullCoverageAndGuards) {
     NUDDC_EXPECT_EQ((p.ExtFlags & NUDDC_EXT_REQ_PPM_CACHE), 0U);
     NUDDC_EXPECT_EQ(p.TargetAsioCpuIndex, NUDDC_CPU_UNCHANGED);
 
-    /* H1(b): --asio-cpu keep / unchanged preserve existing pin; auto / default reset to NUDDC_CPU_UNCHANGED */
+    /* --asio-cpu keep / unchanged preserve existing pin; auto / default reset to NUDDC_CPU_UNCHANGED */
     {
         const uint32_t pinnedCpu = (GetMaxAsioCpuIndex() >= 4U) ? 4U : GetMaxAsioCpuIndex();
         const std::string pinnedStr = std::to_string(pinnedCpu);
@@ -311,6 +311,32 @@ NUDDC_TEST(ParsePresetArgsAndKeepTelemetryFlag) {
 
         const char* extraArg[] = { "balanced", "low-latency" };
         NUDDC_EXPECT_FALSE(ParsePresetArgs(2, extraArg, preset, saveBuffer, keepTelemetry, err));
+    }
+
+    /* 5. BuildLivePresetRequest preserves user's explicit ASIO CPU pin (and auto default) across preset switches */
+    {
+        NUDDC_TUNING_PARAMS curAuto{};
+        BuildPresetTuning(TuningPreset::Balanced, 48000U, curAuto);
+        NUDDC_EXPECT_EQ(curAuto.TargetAsioCpuIndex, NUDDC_CPU_UNCHANGED);
+
+        NUDDC_TUNING_PARAMS reqAuto{};
+        BuildLivePresetRequest(TuningPreset::UltraQuiet, 48000U, curAuto, false, reqAuto);
+        NUDDC_EXPECT_EQ(reqAuto.TargetAsioCpuIndex, NUDDC_CPU_UNCHANGED);
+        NUDDC_EXPECT_NE((reqAuto.ExtFlags & NUDDC_EXT_REQ_PREROLL_EXPLICIT), 0U);
+        NUDDC_EXPECT_EQ(reqAuto.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
+
+        NUDDC_TUNING_PARAMS curPinned = curAuto;
+        curPinned.TargetAsioCpuIndex = 5U;
+        curPinned.TelemetryMode = NUDDC_TELEM_FULL;
+        NUDDC_TUNING_PARAMS reqKeepPin{};
+        BuildLivePresetRequest(TuningPreset::UltraQuiet, 48000U, curPinned, false, reqKeepPin);
+        NUDDC_EXPECT_EQ(reqKeepPin.TargetAsioCpuIndex, 5U);
+        NUDDC_EXPECT_EQ(reqKeepPin.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
+
+        NUDDC_TUNING_PARAMS reqKeepBoth{};
+        BuildLivePresetRequest(TuningPreset::Balanced, 96000U, curPinned, true, reqKeepBoth);
+        NUDDC_EXPECT_EQ(reqKeepBoth.TargetAsioCpuIndex, 5U);
+        NUDDC_EXPECT_EQ(reqKeepBoth.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_FULL));
     }
 }
 
@@ -552,7 +578,7 @@ NUDDC_TEST(V21StatusBitsAndSuspendedStateFormatting) {
 }
 
 NUDDC_TEST(DiagHelpersIoctlMatrixAndTelemetryClassification) {
-    /* 1. U-P2-1: 0x807 / 0x808 error matrix never claims 0x807 active when !leaseProbeOk */
+    /* 1. 0x807 / 0x808 error matrix never claims 0x807 active when !leaseProbeOk */
     {
         const KernelIoctlProbeResult bothOk = ClassifyKernelIoctlProbes(
             true, ERROR_SUCCESS, "", true, ERROR_SUCCESS, "");
@@ -572,7 +598,7 @@ NUDDC_TEST(DiagHelpersIoctlMatrixAndTelemetryClassification) {
         NUDDC_EXPECT_TRUE(onlyLease.message.find("0x807) active") != std::string::npos);
         NUDDC_EXPECT_TRUE(onlyLease.message.find("0x808") != std::string::npos);
 
-        /* Regression U-P2-1: !leaseProbeOk (non-INVALID_FUNCTION) && !hasAsioInfo MUST NOT claim 0x807 active */
+        /* Regression: !leaseProbeOk (non-INVALID_FUNCTION) && !hasAsioInfo MUST NOT claim 0x807 active */
         const KernelIoctlProbeResult bothFail = ClassifyKernelIoctlProbes(
             false, ERROR_ACCESS_DENIED, "access denied", false, ERROR_GEN_FAILURE, "gen failure");
         NUDDC_EXPECT_EQ(bothFail.status, KernelIoctlProbeStatus::BothFailed);
@@ -591,7 +617,7 @@ NUDDC_TEST(DiagHelpersIoctlMatrixAndTelemetryClassification) {
         NUDDC_EXPECT_TRUE(leaseErrOnly.message.find("0x808 active") != std::string::npos);
     }
 
-    /* 3. U-P2-7: TelemetryMode=1 classification separates intentional v334-like from accidental latch */
+    /* 2. TelemetryMode=1 classification separates intentional v334-like from accidental latch */
     {
         NUDDC_TUNING_PARAMS uq{};
         BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, uq);
@@ -641,6 +667,130 @@ NUDDC_TEST(DiagHelpersIoctlMatrixAndTelemetryClassification) {
         const TelemetryModeDiagResult batchWarn = ClassifyTelemetryModeDiag(batchedV334);
         NUDDC_EXPECT_EQ(batchWarn.status, TelemetryModeDiagStatus::UnexpectedLatchedFull);
         NUDDC_EXPECT_TRUE(batchWarn.isWarn);
+    }
+}
+
+NUDDC_TEST(AuditFixes_ParseStatsArgsAndParserEdgeCases) {
+    /* 1. ParseStatsArgs valid combinations & boundary values */
+    {
+        bool watch = true;
+        uint32_t watchMs = 0U;
+        bool reset = true;
+        std::string err;
+
+        NUDDC_EXPECT_TRUE(ParseStatsArgs(0, nullptr, watch, watchMs, reset, err));
+        NUDDC_EXPECT_FALSE(watch);
+        NUDDC_EXPECT_EQ(watchMs, 1000U);
+        NUDDC_EXPECT_FALSE(reset);
+
+        const char* watchDefault[] = { "--watch" };
+        NUDDC_EXPECT_TRUE(ParseStatsArgs(1, watchDefault, watch, watchMs, reset, err));
+        NUDDC_EXPECT_TRUE(watch);
+        NUDDC_EXPECT_EQ(watchMs, 1000U);
+        NUDDC_EXPECT_FALSE(reset);
+
+        const char* watchMin[] = { "--watch", "50", "--reset" };
+        NUDDC_EXPECT_TRUE(ParseStatsArgs(3, watchMin, watch, watchMs, reset, err));
+        NUDDC_EXPECT_TRUE(watch);
+        NUDDC_EXPECT_EQ(watchMs, 50U);
+        NUDDC_EXPECT_TRUE(reset);
+
+        const char* watchMax[] = { "--reset", "--watch", "60000" };
+        NUDDC_EXPECT_TRUE(ParseStatsArgs(3, watchMax, watch, watchMs, reset, err));
+        NUDDC_EXPECT_TRUE(watch);
+        NUDDC_EXPECT_EQ(watchMs, 60000U);
+        NUDDC_EXPECT_TRUE(reset);
+
+        const char* watchThenReset[] = { "--watch", "--reset" };
+        NUDDC_EXPECT_TRUE(ParseStatsArgs(2, watchThenReset, watch, watchMs, reset, err));
+        NUDDC_EXPECT_TRUE(watch);
+        NUDDC_EXPECT_EQ(watchMs, 1000U);
+        NUDDC_EXPECT_TRUE(reset);
+
+        /* Reject negative, out-of-range, overflow, trailing junk, unknown, and null inputs */
+        NUDDC_EXPECT_FALSE(ParseStatsArgs(-1, nullptr, watch, watchMs, reset, err));
+        NUDDC_EXPECT_FALSE(ParseStatsArgs(1, nullptr, watch, watchMs, reset, err));
+        const char* nullElem[] = { nullptr };
+        NUDDC_EXPECT_FALSE(ParseStatsArgs(1, nullElem, watch, watchMs, reset, err));
+        const char* watchNullVal[] = { "--watch", nullptr };
+        NUDDC_EXPECT_FALSE(ParseStatsArgs(2, watchNullVal, watch, watchMs, reset, err));
+        for (const char* badMs : { "-100", "+500", " 500", "0", "49", "60001", "4294967296", "99999999999999999999", "500ms", "abc", "" }) {
+            const char* args[] = { "--watch", badMs };
+            NUDDC_EXPECT_FALSE(ParseStatsArgs(2, args, watch, watchMs, reset, err));
+        }
+        const char* badExtra[] = { "--watch", "500", "1000" };
+        NUDDC_EXPECT_FALSE(ParseStatsArgs(3, badExtra, watch, watchMs, reset, err));
+        const char* badOpt[] = { "--watch", "--bogus" };
+        NUDDC_EXPECT_FALSE(ParseStatsArgs(2, badOpt, watch, watchMs, reset, err));
+    }
+
+    /* 2. ParseTuneArgs null guards, atomicity on failure, overflow/negative/junk rejection, and ExtFlags masking */
+    {
+        NUDDC_TUNING_PARAMS p{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, p);
+        p.ExtFlags = static_cast<uint16_t>(
+            p.ExtFlags | NUDDC_EXT_STAT_CRYSTAL_LOCKED | NUDDC_EXT_STAT_TELEM_LEASE_ACTIVE);
+        const NUDDC_TUNING_PARAMS snapshot = p;
+
+        bool modified = true;
+        bool asioOnly = true;
+        std::string err;
+
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(-1, nullptr, p, modified, asioOnly, err));
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(1, nullptr, p, modified, asioOnly, err));
+        const char* nullArg[] = { nullptr };
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(1, nullArg, p, modified, asioOnly, err));
+        const char* missingVal[] = { "--urb" };
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(1, missingVal, p, modified, asioOnly, err));
+        const char* nullVal[] = { "--urb", nullptr };
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(2, nullVal, p, modified, asioOnly, err));
+
+        /* Atomicity: valid first option + invalid second option MUST leave inOutParams untouched */
+        const char* partialFail[] = { "--urb", "4", "--queue", "99" };
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(4, partialFail, p, modified, asioOnly, err));
+        NUDDC_EXPECT_FALSE(modified);
+        NUDDC_EXPECT_FALSE(asioOnly);
+        NUDDC_EXPECT_EQ(p.UrbMs, snapshot.UrbMs);
+        NUDDC_EXPECT_EQ(p.UrbQueueCount, snapshot.UrbQueueCount);
+        NUDDC_EXPECT_EQ(p.ExtFlags, snapshot.ExtFlags);
+
+        /* Negative, overflow, and trailing-junk integer rejections across numeric flags */
+        const char* badNums[] = { "-1", "+4", " 4", "4294967296", "99999999999999999999", "4ms", "" };
+        for (const char* bad : badNums) {
+            const char* aUrb[]     = { "--urb", bad };
+            const char* aQueue[]   = { "--queue", bad };
+            const char* aCap[]     = { "--capture", bad };
+            const char* aK[]       = { "--k", bad };
+            const char* aMargin[]  = { "--margin", bad };
+            const char* aPreroll[] = { "--preroll", bad };
+            const char* aCpu[]     = { "--asio-cpu", bad };
+            const char* aFbUrb[]   = { "--fb-urb", bad };
+            NUDDC_EXPECT_FALSE(ParseTuneArgs(2, aUrb, p, modified, asioOnly, err));
+            NUDDC_EXPECT_FALSE(ParseTuneArgs(2, aQueue, p, modified, asioOnly, err));
+            NUDDC_EXPECT_FALSE(ParseTuneArgs(2, aCap, p, modified, asioOnly, err));
+            NUDDC_EXPECT_FALSE(ParseTuneArgs(2, aK, p, modified, asioOnly, err));
+            NUDDC_EXPECT_FALSE(ParseTuneArgs(2, aMargin, p, modified, asioOnly, err));
+            NUDDC_EXPECT_FALSE(ParseTuneArgs(2, aPreroll, p, modified, asioOnly, err));
+            NUDDC_EXPECT_FALSE(ParseTuneArgs(2, aCpu, p, modified, asioOnly, err));
+            NUDDC_EXPECT_FALSE(ParseTuneArgs(2, aFbUrb, p, modified, asioOnly, err));
+        }
+
+        /* High-byte read-only status bits are stripped cleanly even on non-ExtFlags tune options */
+        const char* urbOnly[] = { "--urb", "8" };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(2, urbOnly, p, modified, asioOnly, err));
+        NUDDC_EXPECT_EQ(p.UrbMs, 8U);
+        NUDDC_EXPECT_EQ((p.ExtFlags & NUDDC_EXT_STAT_MASK), 0U);
+        NUDDC_EXPECT_EQ((p.ExtFlags & NUDDC_EXT_REQ_MASK), static_cast<uint16_t>(NUDDC_EXT_REQ_DEFAULT_MASK));
+    }
+
+    /* 3. ParseBufferFramesArg negative, overflow, trailing-junk, and null/empty guards */
+    {
+        uint32_t frames = 0U;
+        std::string err;
+        NUDDC_EXPECT_FALSE(ParseBufferFramesArg(nullptr, frames, err));
+        for (const char* bad : { "", "-64", "+64", " 64", "64f", "4294967296", "99999999999999999999" }) {
+            NUDDC_EXPECT_FALSE(ParseBufferFramesArg(bad, frames, err));
+        }
     }
 }
 

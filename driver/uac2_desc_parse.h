@@ -7,7 +7,7 @@
  * out-of-bounds reads on malformed descriptors.
  *
  * Verified against real WATERFALL NU-DDC (XMOS XU208, VID 20B1 / PID 3066)
- * 231-byte Config Descriptor (docs/device_profile.md section 5.3):
+ * 231-byte Configuration Descriptor:
  *   - AC IF=0, ClockSelector=40, ClockSource=41, FeatureUnit=10
  *   - AS OUT IF=1: Alt 0 (Zero-BW), Alt 1 (PCM32), Alt 2 (RAW_DATA DSD)
  *   - EP 0x01 OUT (776B, bInterval=1), EP 0x81 IN FB (4B, bInterval=4)
@@ -25,7 +25,6 @@ extern "C" {
 #define NUDDC_USB_DESC_CONFIGURATION    0x02U
 #define NUDDC_USB_DESC_INTERFACE        0x04U
 #define NUDDC_USB_DESC_ENDPOINT         0x05U
-#define NUDDC_USB_DESC_IAD              0x0BU
 #define NUDDC_USB_DESC_DFU_FUNCTIONAL   0x21U
 #define NUDDC_USB_DESC_CS_INTERFACE     0x24U
 #define NUDDC_USB_DESC_CS_ENDPOINT      0x25U

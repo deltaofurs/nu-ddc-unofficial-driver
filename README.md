@@ -1,4 +1,4 @@
-# NU-DDC Unofficial Minimal Driver (`v1.2.0` Public Edition)
+# NU-DDC Unofficial Minimal Driver (`v1.2.1` Public Edition)
 
 WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向けの、**非公式・個人制作 Windows x64 カスタム USB Audio 2.0 ドライバ**です。
 
@@ -101,11 +101,11 @@ bcdedit /set testsigning on
 
 本パッケージには専用の日本語 GUI（`gui\NuddcPanel.exe`）が同梱されています。普段の操作はすべて GUI 上で完結します（非常駐・閉じていれば負荷ゼロ）。
 
-![NU-DDC 非公式ドライバ コントロールパネル（v1.2.0）](./docs/images/01_gui_main_panel.png)
+![NU-DDC 非公式ドライバ コントロールパネル](./docs/images/01_gui_main_panel.png)
 
 - **ドライバ切替（左上）**：`Hybrid版（おすすめ）` / `Direct版（WASAPIなし）` / `元に戻す（アンインストール）` を 1 クリック実行
 - **音質モード（左中・再生中に無瞬断切替）**：`極限静音（おすすめ）` / `バランス` / `低遅延` / `互換・比較用` / `カスタム（マイ設定の保存・呼出）`
-- **ASIO バッファサイズ（左下）**：自動・標準（1024/2048/4096）、自動・URB 同期（3528/3072/7056）、自動・URB 同期 長め、256 / 1024 / 8192
+- **ASIO バッファサイズ（左下）**：自動・標準（1024/2048/4096）、自動・URB 同期（3528/3072/7056）、自動・URB 同期 長め（7056/6144）、256 / 1024 / 8192
 - **詳細設定 15 項目（右側・再生中にライブ変更）**：各項目にマウスを合わせるだけで右下に日本語ガイドが表示され、右上の **「全15項目の説明一覧」** ボタンからカード一覧も開けます
 - **診断・ログ（右上ボタン）**：詳細診断（`caps` / `stats` / `diag`）、操作ログ、手動オンデマンド監視の ON/OFF
 
@@ -146,7 +146,7 @@ bcdedit /set testsigning on
 
 ### 診断・ログ画面（右上の「診断・ログ」ボタン）
 
-![GUI 診断・ログウィンドウ（v1.2.0）](./docs/images/02_gui_diag_log.png)
+![GUI 診断・ログウィンドウ](./docs/images/02_gui_diag_log.png)
 
 - **静粛スナップショット帯**：`ライブ監視: OFF`（タイマー 0・バックグラウンド通信 0）のまま、Zero-Copy・DMA・疎FB・Chained MDL・PPM・SIMD・Batch・XRUN を 1 行で確認できます。
 - **「詳細診断を実行」**：テスト署名・PnP バージョン・ASIO COM（x64/x86）・UAC2 トポロジ・Feature Unit 保護・DMA・EP0 無通信・ASIO ランタイムを一括点検します。
@@ -193,7 +193,7 @@ bcdedit /set testsigning on
 | `nuddc-ctl diag` | ドライバ総合健全性診断（`HEALTHY` / `WARNINGS` / `ERRORS` 判定） |
 | `nuddc-ctl stats` | ストリーム状態・Zero-Copy・DMA・ExtFlags・XRUN・FB・DPC・現在チューニングを表示 |
 | `nuddc-ctl stats --watch 1000` | 1 秒間隔でライブ監視（`TelemetryLease` で一時監視し、終了時に自動で静音復帰） |
-| `nuddc-ctl preset ultra-quiet --save-buffer` | プリセット即反映（`ultra-quiet` / `balanced` / `low-latency` / `compat` [`v334-like`]） |
+| `nuddc-ctl preset ultra-quiet --save-buffer` | プリセット即反映（`ultra-quiet` / `balanced` / `low-latency` / `compat`） |
 | `nuddc-ctl buffer --frames harmonic` | ASIO バッファサイズ設定（`auto` / `harmonic` / `harmonic-long` / 8 の倍数 `64..8192`） |
 | `nuddc-ctl tune --urb 16 --batch 4 --simd no-simd-nt` | 個別チューニングを再生停止なしでライブ適用 |
 | `nuddc-ctl tune --asio-cpu auto` | ASIO スレッド CPU 割当を自動（OS 任せ・既定）に設定（任意の論理 CPU 番号固定・`keep` で現在値維持も可） |

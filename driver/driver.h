@@ -30,7 +30,6 @@ C_ASSERT(NUDDC_OUT_URB_SLOTS == 6U);
 #define NUDDC_KS_WSTATE_EOS_BIT      (1ULL << 46)          /* Bit  [46]:   EosReceived */
 #define NUDDC_KS_WSTATE_PKTMODE_BIT  (1ULL << 47)          /* Bit  [47]:   PacketModeActive */
 #define NUDDC_KS_WSTATE_EPOCH_SHIFT  48U                   /* Bits [63:48]: 16-bit ResetEpoch */
-#define NUDDC_KS_WSTATE_EPOCH_MASK   0xFFFF000000000000ULL
 
 typedef struct _NUDDC_DEVICE_CONTEXT NUDDC_DEVICE_CONTEXT, *PNUDDC_DEVICE_CONTEXT;
 typedef struct _NUDDC_HOT_RUNTIME    NUDDC_HOT_RUNTIME,    *PNUDDC_HOT_RUNTIME;
@@ -51,8 +50,8 @@ C_ASSERT(sizeof(NUDDC_DRAIN_LINE) == 64);
 
 /*
  * Dedicated 64B cache line for WASAPI position & metadata snapshot:
- *   - Single writer under LockLine.SpinLock (CPU #1 DPC + PASSIVE lifecycle transitions)
- *   - Lock-free seqlock reader on CPU #2 (GetPosition & SetWritePacket)
+ *   - Single writer under LockLine.SpinLock (xHCI DPC + PASSIVE lifecycle transitions)
+ *   - Lock-free seqlock reader on audio thread (GetPosition & SetWritePacket)
  */
 typedef struct NUDDC_ALIGN64 _NUDDC_KS_POS_SNAPSHOT {
     volatile LONG Seq;                   /*  0.. 3: Seqlock counter (odd=writing, even=stable) */
@@ -77,8 +76,8 @@ C_ASSERT(sizeof(NUDDC_KS_POS_SNAPSHOT) == 64);
 
 /*
  * Dedicated 64B cache line for WASAPI SetWritePacket producer state:
- *   - CPU #2 updates via epoch-checked 64-bit CAS (zero SpinLock contention)
- *   - CPU #1 reads via single ReadAcquire64 inside NuddcPrepareOutSlotLocked
+ *   - Audio thread updates via epoch-checked 64-bit CAS (zero SpinLock contention)
+ *   - xHCI DPC reads via single ReadAcquire64 inside NuddcPrepareOutSlotLocked
  */
 typedef struct NUDDC_ALIGN64 _NUDDC_KS_PRODUCER_LINE {
     volatile LONG64 WriteStatePacked; /* ValidWriteFrames[45:0] | EOS[46] | PktMode[47] | Epoch[63:48] */
@@ -281,9 +280,10 @@ typedef struct _NUDDC_STREAM_ENGINE {
     uint8_t             AsioUrbRampHoldCount;  /* Bounded smooth URB growth ramp grace counter */
     uint8_t             DrainingPostroll;      /* 1 while clean STOP/PAUSE zero-tail post-roll runs */
     uint8_t             PostrollUrbsRemaining; /* Remaining post-roll URBs to submit (16-24 ms) */
-    uint16_t            ReservedSessionPad;
+    uint8_t             FbContigConsecEmptyWin;/* Consecutive empty 16 ms windows in Contiguous FB mode */
+    uint8_t             ReservedSessionPad;
 
-    /* S3-A: Graceful click-free stop post-roll PCM C1 smoothstep fade state (used only on STOP/PAUSE) */
+    /* Graceful click-free stop post-roll PCM C1 smoothstep fade state (used only on STOP/PAUSE) */
     int32_t             PostrollLastL;
     int32_t             PostrollLastR;
     uint32_t            PostrollFadeStepQ30;
@@ -416,7 +416,7 @@ typedef struct _NUDDC_DEVICE_CONTEXT {
     BOOLEAN                    HasPersistedBlob;
 
     /*
-     * S3 + S1-A: Cold tail per-rate & 2-family (44.1x / 48x) crystal ppm seed cache
+     * Cold tail per-rate & 2-family (44.1x / 48x) crystal ppm seed cache
      * separated by >= 64B from HardwarePresent/StreamState/ActiveStreamOwner and Ks
      * to prevent cross-core false sharing (protected by Hot->LockLine.SpinLock).
      */
@@ -486,7 +486,7 @@ NuddcKsIsPacketModeLocked(
 }
 
 /*
- * Publish consistent 64B WASAPI PosSnap cache line for lock-free CPU #2 readers.
+ * Publish consistent 64B WASAPI PosSnap cache line for lock-free audio-thread readers.
  * Caller MUST hold DevCtx->Hot->LockLine.SpinLock (defined once in ks_bus.c .text).
  */
 _IRQL_requires_(DISPATCH_LEVEL)

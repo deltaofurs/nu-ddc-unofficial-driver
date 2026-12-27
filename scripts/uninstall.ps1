@@ -24,8 +24,6 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot '_nuddc_public_common.ps1')
 
-$pubRoot = Get-NuddcPublicRoot -ScriptDir $PSScriptRoot
-
 if (-not (Test-NuddcIsAdministrator)) {
     if ($NoElevate) {
         Write-Host '[ERROR] Administrator privileges are required.' -ForegroundColor Red
@@ -35,7 +33,8 @@ if (-not (Test-NuddcIsAdministrator)) {
     if ($KeepTestCert) { $fwd.Add('-KeepTestCert') }
     if ($LogPath)      { $fwd.Add('-LogPath'); $fwd.Add($LogPath) }
     if ($NoPause) { $fwd.Add('-NoPause') } else { $fwd.Add('-PauseOnExit') }
-    $rc = Invoke-NuddcAutoElevate -ScriptPath $PSCommandPath -ForwardArguments $fwd.ToArray() -WorkingDirectory $pubRoot -NoPause:$NoPause
+    # Use TEMP as working directory so running from Program Files\NUDDC_Unofficial\scripts does not lock the folder being deleted.
+    $rc = Invoke-NuddcAutoElevate -ScriptPath $PSCommandPath -ForwardArguments $fwd.ToArray() -WorkingDirectory ([System.IO.Path]::GetTempPath()) -NoPause:$NoPause
     exit $rc
 }
 
@@ -56,7 +55,7 @@ try {
     if ($cleanRes.RebootRequired) { $rebootRequired = $true }
 
     # 2. Trigger Windows PnP rescan so Driver Store re-binds any pre-existing driver or Windows Inbox
-    [void](Invoke-NuddcNativeCommand -FilePath 'pnputil.exe' -Arguments @('/scan-devices') -EncodingMode 'OEM')
+    [void](Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/scan-devices'))
     Write-Host '[OK] Triggered Windows PnP rescan to re-bind Windows Inbox / existing Driver Store driver.' -ForegroundColor Green
 
     # 3. Unregister ASIO COM (x64 & x86), remove Program Files (or schedule reboot delete) & HKLM keys
@@ -75,8 +74,12 @@ try {
     } elseif (-not $certCleanOk) {
         Write-Warning ("Preserved {0}\installed_cert.json because one or more test certificates could not be removed; retry uninstall as Administrator." -f $script:NuddcProgramDataDir)
     } elseif (Test-Path -LiteralPath $script:NuddcProgramDataDir) {
-        Remove-Item -LiteralPath $script:NuddcProgramDataDir -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host ("[OK] Removed {0}" -f $script:NuddcProgramDataDir) -ForegroundColor Green
+        try {
+            Remove-Item -LiteralPath $script:NuddcProgramDataDir -Recurse -Force -ErrorAction Stop
+            Write-Host ("[OK] Removed {0}" -f $script:NuddcProgramDataDir) -ForegroundColor Green
+        } catch {
+            Write-Warning ("Could not remove {0}: {1}" -f $script:NuddcProgramDataDir, $_.Exception.Message)
+        }
     }
 
     Write-Host ''

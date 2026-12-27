@@ -17,7 +17,7 @@
 
 namespace nuddc::asio {
 
-// Dedicated public-edition COM CLSID (independent of vendor & private builds):
+// Dedicated public-edition COM CLSID (independent of vendor drivers):
 // {6E3D7A41-9B12-4F8C-A310-20B130660012}
 inline constexpr GUID CLSID_NuddcAsio = {
     0x6e3d7a41UL, 0x9b12U, 0x4f8cU,

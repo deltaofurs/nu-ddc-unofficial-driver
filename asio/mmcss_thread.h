@@ -211,7 +211,7 @@ constexpr uint32_t ResolvePreferredBufferFramesForRate(uint32_t regValue, uint32
     return GetAutoPreferredBufferSizeForRate(rateHz);
 }
 
-// Pure M6 decision helper: returns true iff setSampleRate() changed rates while a
+// Pure decision helper: returns true iff setSampleRate() changed rates while a
 // rate-adaptive preferred buffer mode is active, the host previously respected our
 // preferred size (avoiding reset loops on hosts forcing explicit custom block sizes),
 // and the new rate's recommended size differs from currentBufFrames.
@@ -234,7 +234,7 @@ constexpr bool ShouldRequestResetOnRateChange(uint32_t regValue,
     return outNewRecommended != currentBufFrames;
 }
 
-// Pure M6 decision helper: returns true iff HKCU\Software\NuddcUnofficial\PreferredBufferFrames
+// Pure decision helper: returns true iff HKCU\Software\NuddcUnofficial\PreferredBufferFrames
 // changed from prevRegValue -> curRegValue and resolves to a different buffer size than
 // currentBufFrames for currentRateHz.
 constexpr bool ShouldRequestResetOnPrefBufRegChange(uint32_t prevRegValue,
@@ -328,7 +328,7 @@ inline uint32_t ComputeEffectiveAsioBatchMultiplier(uint32_t asioBufferFrames,
 // Computes target ring fill level and low-watermark NotifyThreshold shared between
 // NuddcAsioDriver::start(), getLatencies(), and MmcssAudioThread::RunLoop().
 // Kernel DPC fires NotifyEvent only when ringFill <= lowWaterMark, eliminating
-// unnecessary per-URB wakeups on CPU #2 while keeping enough headroom for activeUrbMs,
+// unnecessary per-URB wakeups on the audio worker core while keeping enough headroom for activeUrbMs,
 // activeQueueCount, and snapped power-of-2 effective batchMultiplier (1/2/4/8).
 inline uint32_t ComputeTargetRingFill(uint32_t asioBufferFrames,
                                       uint32_t activeUrbMs,
@@ -511,7 +511,7 @@ bool ApplyThreadCpuAffinity(HANDLE thread,
                             uint32_t& outAppliedCpu) noexcept;
 
 // =========================================================================
-// User-Space Page Pinning & Playback-Scoped Process QoS Helpers (v1.1.0.15-16)
+// User-Space Page Pinning & Playback-Scoped Process QoS Helpers
 // =========================================================================
 
 // Best-effort kernel32!PrefetchVirtualMemory wrapper (dynamic lookup, never fatal).
@@ -534,11 +534,15 @@ bool TryVirtualLockRangeWithQuotaFallback(void* addr,
 // retry on ERROR_WORKING_SET_QUOTA. Never fails playback or modifies OS pagefile settings.
 bool TryVirtualLockWithWsExpand(void* addr, SIZE_T bytes) noexcept;
 
-// Persistent OS-page VirtualAlloc buffer that retains its committed virtual address across
-// disposeBuffers() -> createBuffers() rate switches (eliminating cross-core VirtualFree TLB
-// Shootdown IPIs) while releasing VirtualLock on dispose and VirtualFree'ing on Shutdown().
+// Persistent OS-page VirtualAlloc buffer that reserves a fixed 192 KB VA range up front
+// (covering all 64..8192-frame stereo rates + anti-4K skew) and monotonically commits
+// only delta pages as rates step upward across disposeBuffers() -> createBuffers() switches,
+// eliminating cross-core VirtualFree TLB Shootdown IPIs while releasing VirtualLock on
+// dispose and VirtualFree'ing on Shutdown().
 class PersistentVaBuffer final {
 public:
+    static constexpr size_t kDefaultReserveBytes = static_cast<size_t>(192U) * 1024U;
+
     constexpr PersistentVaBuffer() noexcept = default;
     ~PersistentVaBuffer() noexcept;
 
@@ -546,31 +550,39 @@ public:
     PersistentVaBuffer& operator=(const PersistentVaBuffer&) = delete;
 
     // Ensures at least activeBytes of committed, zeroed, best-effort VirtualLock'd memory.
-    // Reuses the existing committed VA without VirtualFree/VirtualAlloc whenever
-    // activeBytes <= m_reservedBytes.
+    // Reuses the existing reserved VA without VirtualFree whenever activeBytes <= m_reservedBytes,
+    // committing only the monotonic upward page delta when neededCommitBytes > m_committedBytes.
     bool Acquire(size_t activeBytes) noexcept;
 
     // Zeroes the active slice [0..m_activeBytes) using pure-integer stores (0-SIMD safe).
     void ZeroActive() noexcept;
 
     // Releases VirtualLock on the active slice and clears activeBytes while retaining
-    // the committed backing VA (m_base, m_reservedBytes) for zero-TLB-shootdown reuse.
+    // the reserved/committed backing VA for zero-TLB-shootdown reuse.
     void ReleaseActiveKeepVa() noexcept;
 
     // Releases VirtualLock and calls VirtualFree(MEM_RELEASE) on the backing VA.
     void ReleaseAndFree() noexcept;
 
-    void*  Data() const noexcept          { return m_base; }
-    size_t ActiveBytes() const noexcept   { return m_activeBytes; }
-    size_t ReservedBytes() const noexcept { return m_reservedBytes; }
-    bool   IsLocked() const noexcept      { return m_locked; }
+    void*  Data() const noexcept           { return m_base; }
+    size_t ActiveBytes() const noexcept    { return m_activeBytes; }
+    size_t CommittedBytes() const noexcept { return m_committedBytes; }
+    size_t ReservedBytes() const noexcept  { return m_reservedBytes; }
+    bool   IsLocked() const noexcept       { return m_locked; }
 
 private:
-    void*  m_base          = nullptr;
-    size_t m_reservedBytes = 0U;
-    size_t m_activeBytes   = 0U;
-    bool   m_locked        = false;
+    void*  m_base           = nullptr;
+    size_t m_reservedBytes  = 0U;
+    size_t m_committedBytes = 0U;
+    size_t m_activeBytes    = 0U;
+    bool   m_locked         = false;
 };
+
+static_assert(
+    PersistentVaBuffer::kDefaultReserveBytes >=
+        (((static_cast<size_t>(NUDDC_ASIO_MAX_BUFFER_FRAMES) * sizeof(int32_t) * 4U + 256U) + 4095U) &
+         ~static_cast<size_t>(4095U)),
+    "PersistentVaBuffer::kDefaultReserveBytes must cover max 8192f stereo + 256B anti-4K skew");
 
 struct ModuleCodeSpan {
     const void* base  = nullptr;
@@ -612,6 +624,36 @@ private:
 
 // Process-global refcounted .text pin shared by all NuddcAsioDriver instances in this DLL.
 RefcountedCodePin& GetGlobalDllCodePin() noexcept;
+
+// Idempotent RAII guard combining private-page object VirtualLock (`this`) and
+// RefcountedCodePin (DLL `.text`) so track/rate switches across disposeBuffers() ->
+// createBuffers() retain both pins with 0 PE re-parse / 0 VirtualUnlock churn while
+// guaranteeing leak-free release on Shutdown(), device disconnect, or destruction.
+class PersistentObjectAndCodePin final {
+public:
+    PersistentObjectAndCodePin() noexcept;
+    explicit PersistentObjectAndCodePin(RefcountedCodePin& codePin) noexcept;
+    ~PersistentObjectAndCodePin() noexcept;
+
+    PersistentObjectAndCodePin(const PersistentObjectAndCodePin&) = delete;
+    PersistentObjectAndCodePin& operator=(const PersistentObjectAndCodePin&) = delete;
+
+    // Idempotent: pins objAddr[0..objBytes) and acquires one codePin ref if not already held.
+    void Acquire(void* objAddr, size_t objBytes, HMODULE moduleBase) noexcept;
+
+    // Idempotent: unlocks objAddr and releases codePin ref if held.
+    void Release() noexcept;
+
+    bool IsObjectLocked() const noexcept { return m_objLocked; }
+    bool IsCodePinned() const noexcept   { return m_codePinned; }
+
+private:
+    RefcountedCodePin* m_codePin    = nullptr;
+    void*              m_objAddr    = nullptr;
+    size_t             m_objBytes   = 0U;
+    bool               m_objLocked  = false;
+    bool               m_codePinned = false;
+};
 
 // Queries current process ProcessMemoryPriority (MEMORY_PRIORITY_*) via kernel32 dynamic lookup.
 bool QueryCurrentProcessMemoryPriority(ULONG& outPriority) noexcept;
@@ -683,6 +725,10 @@ struct MmcssThreadConfig {
     void*              prefBufCheckCtx        = nullptr;
     WorkerExitFinalFn  onWorkerExitFinal      = nullptr;
     void*              workerExitCtx          = nullptr;
+    // Optional owner-owned running flag published to true right BEFORE ResumeThread()
+    // (after m_hThread / m_workerThreadId / m_running are live) and rolled back to false
+    // on ResumeThread failure, eliminating startup races with first bufferSwitch().
+    std::atomic<bool>* externalRunningFlag    = nullptr;
 };
 
 #pragma warning(push)
@@ -737,11 +783,12 @@ private:
     HANDLE                      m_hThread = nullptr;
     std::atomic<bool>           m_running{false};
     std::atomic<DWORD>          m_workerThreadId{0};
+    bool                        m_prePinnedOnStart = false;
 
     // Active bufferSwitch commit coordination (accessed exclusively on worker thread
     // after GetCurrentThreadId() == m_workerThreadId guard; plain bool avoids LOCK XCHG).
     // Isolated on its own 64B cache line so UI-polled m_running/m_workerThreadId never
-    // false-share with CPU #2 worker writes on either x86 or x64.
+    // false-share with audio worker writes on either x86 or x64.
     alignas(64) bool            m_inBufferSwitch     = false;
     bool                        m_blockCommitted     = true;
     int32_t                     m_pendingBufferIndex = 0;
@@ -753,7 +800,7 @@ private:
     uint32_t                    m_activeSimdMode      = NUDDC_SIMD_SSE2;
 
     // Monotonic sample position tracking (shared with getSamplePosition; isolated on its
-    // own 64B cache line so host UI queries never false-share with CPU #2 worker state).
+    // own 64B cache line so host UI queries never false-share with audio worker state).
     alignas(64) mutable std::atomic<uint64_t> m_lastReportedSamplePos{0};
     std::atomic<uint64_t>                     m_cachedQpcFreqHz{0};
 };

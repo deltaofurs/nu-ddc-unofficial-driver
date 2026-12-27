@@ -1,5 +1,5 @@
 ;=============================================================================
-; nuddc_ks.inf - Edition B: PortCls WaveRT Child Driver for WATERFALL NU-DDC
+; nuddc_ks.inf - Hybrid Mode PortCls WaveRT Child Driver for WATERFALL NU-DDC
 ; Target Child PDO: NUDDC_ENUM\VID_20B1&PID_3066&KS (enumerated by nuddc_drv.sys)
 ; Target OS:        Windows 10 2004+ / Windows 11 x64 (Build 19041+)
 ; Architecture:     Minimal PortCls WaveRT + Topology, Disable_SysFx = 1,
@@ -13,7 +13,7 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = nuddc_ks.cat
-DriverVer   = 12/26/2026,1.2.0.0
+DriverVer   = 12/27/2026,1.2.1.0
 PnpLockdown = 1
 
 [DestinationDirs]

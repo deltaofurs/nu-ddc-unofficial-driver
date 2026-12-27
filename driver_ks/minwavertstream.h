@@ -135,7 +135,7 @@ private:
     _IRQL_requires_(PASSIVE_LEVEL)
     VOID FreeBufferInternal();
 
-    /* Non-paged local notification event helpers (M3(b): D0 resume failure wakeup) */
+    /* Non-paged local notification event helpers (D0 resume failure wakeup) */
     _IRQL_requires_max_(DISPATCH_LEVEL)
     VOID TrackLocalNotifyEvent(_In_ PKEVENT NotificationEvent);
 
@@ -169,7 +169,7 @@ private:
     volatile LONG     m_RunningForPoll; /* 1 only while KSSTATE_RUN && !m_SuspendedForPower (lock-free poll) */
     volatile LONG     m_ResumeFailed;   /* 1 when D0 resume StartWaveRtStream failed (wakes/signals error) */
 
-    /* Local SpinLock-protected copy of registered WaveRT events for M3(b) D0-resume failure wakeup */
+    /* Local SpinLock-protected copy of registered WaveRT events for D0-resume failure wakeup */
     KSPIN_LOCK        m_EventLock;
     PKEVENT           m_NotifyEvents[NUDDC_KS_MAX_NOTIFY_EVENTS];
     ULONG             m_NotifyEventCount;

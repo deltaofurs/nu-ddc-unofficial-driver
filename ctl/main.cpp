@@ -18,17 +18,13 @@ namespace {
 
 using namespace nuddc;
 
-constexpr char    kCtlVersionStr[]   = "1.2.0.0";
+constexpr char    kCtlVersionStr[]   = "1.2.1.0";
 constexpr wchar_t kRegSubKey[]       = L"Software\\NuddcUnofficial";
 constexpr wchar_t kRegPrefBufValue[] = L"PreferredBufferFrames";
-constexpr wchar_t kAsioClsidRegKey[] = L"SOFTWARE\\Classes\\CLSID\\{6E3D7A41-9B12-4F8C-A310-20B130660012}\\InprocServer32";
+constexpr wchar_t kAsioClsidRegKey[] = L"SOFTWARE\\Classes\\CLSID\\" NUDDC_ASIO_CLSID_STR L"\\InprocServer32";
 
 inline bool Eq(const char* a, const char* b) noexcept {
     return std::strcmp(a, b) == 0;
-}
-
-inline bool StartsWithDashDash(const char* s) noexcept {
-    return s[0] == '-' && s[1] == '-';
 }
 
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
@@ -53,8 +49,8 @@ bool ParseU32(const char* s, uint32_t& out) {
     }
     errno = 0;
     char* end = nullptr;
-    unsigned long v = std::strtoul(s, &end, 10);
-    if (errno == ERANGE || end == s || *end != '\0') {
+    unsigned long long v = std::strtoull(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || v > 0xFFFFFFFFULL) {
         return false;
     }
     out = static_cast<uint32_t>(v);
@@ -172,7 +168,7 @@ void PrintUsage() {
         "        --urb 1|2|4|8|16              Isoch OUT URB length (ms; 16ms <=192kHz)\n"
         "        --queue 2..6                  In-flight OUT URB queue count\n"
         "        --zerocopy 0|1                0=Copy DmaBuf, 1=True Zero-Copy Partial-MDL\n"
-        "        --fb-urb 0|4|8|16             Feedback IN URB ms (0=auto: 16/8)\n"
+        "        --fb-urb 0|4|8|16             Feedback IN URB ms (0=auto: 16ms <=384kHz)\n"
         "        --fb-align 0|1                0=ASAP, 1=Explicit StartFrame phase align\n"
         "        --fb-filter legacy|ultra-pure Feedback IIR mode (1st vs Q16.48 Hampel+2nd)\n"
         "        --fb-sparse 0|1               Sparse 1-pkt 16ms FB IN (62.5Hz wire tokens)\n"
@@ -188,7 +184,7 @@ void PrintUsage() {
         "        --simd sse2|avx2|sse2-nt|no-simd|no-simd-nt Live ASIO interleave SIMD mode\n"
         "        --batch 1|2|4|8               ASIO batch refill hysteresis (1x/2x/4x/8x; playback-only, DAW not recommended)\n"
         "        --telem 0|1                   0=Silent telemetry (default), 1=Full\n"
-        "  preset <ultra-quiet|balanced|low-latency|v334-like|compat> [--save-buffer] [--keep-telemetry]\n"
+        "  preset <ultra-quiet|balanced|low-latency|compat|v334-like> [--save-buffer] [--keep-telemetry]\n"
         "      Apply a complete tuning profile in one glitchless live update.\n"
         "      Pass --save-buffer to also persist recommended ASIO buffer to HKCU.\n"
         "      Pass --keep-telemetry to preserve current kernel TelemetryMode (0/1).\n"
@@ -508,24 +504,13 @@ void PrintStatsSnapshot(const NUDDC_STATS_OUT& s,
 
 int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
     bool watch = false;
-    uint32_t watchMs = 1000;
+    uint32_t watchMs = 1000U;
     bool reset = false;
+    std::string parseErr;
 
-    for (int i = 0; i < argc; ++i) {
-        if (Eq(argv[i], "--watch")) {
-            watch = true;
-            if (i + 1 < argc && !StartsWithDashDash(argv[i + 1])) {
-                if (!ParseU32(argv[++i], watchMs) || watchMs < 50U || watchMs > 60000U) {
-                    std::fprintf(stderr, "[ERR] --watch interval must be 50..60000 ms.\n");
-                    return 1;
-                }
-            }
-        } else if (Eq(argv[i], "--reset")) {
-            reset = true;
-        } else {
-            std::fprintf(stderr, "[ERR] Unknown stats option: %s\n", argv[i]);
-            return 1;
-        }
+    if (!ParseStatsArgs(argc, argv, watch, watchMs, reset, parseErr)) {
+        std::fprintf(stderr, "[ERR] %s\n", parseErr.c_str());
+        return 1;
     }
 
     NuddcClient client;
@@ -539,7 +524,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
     /*
      * Ordered RAII guards:
      *   1. cleanupScope keeps ConsoleCtrlHandler(CTRL_CLOSE_EVENT) waiting until telemGuard finishes.
-     *   2. telemGuard prefers B-2 FileObject TelemetryLease (auto-released by kernel even on
+     *   2. telemGuard prefers FileObject TelemetryLease (auto-released by kernel even on
      *      taskkill /f without touching ActiveTuning.TelemetryMode), with legacy SetTuningLive
      *      fallback ONLY when talking to legacy drivers returning ERROR_INVALID_FUNCTION.
      */
@@ -661,9 +646,20 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
 }
 
 int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
+    if (argc > 0) {
+        NUDDC_TUNING_PARAMS dryReq{};
+        bool dryModified = false;
+        bool dryAsioOnly = false;
+        std::string dryErr;
+        if (!ParseTuneArgs(argc, argv, dryReq, dryModified, dryAsioOnly, dryErr)) {
+            std::fprintf(stderr, "[ERR] %s\n", dryErr.c_str());
+            return 1;
+        }
+    }
+
     NuddcClient client;
     std::string err;
-    if (!client.Open(deviceIndex, true, err)) {
+    if (!client.Open(deviceIndex, argc > 0, err)) {
         std::fprintf(stderr, "[ERR] %s\n", err.c_str());
         return 1;
     }
@@ -754,12 +750,7 @@ int CmdPreset(uint32_t deviceIndex, int argc, char* argv[]) {
     }
 
     NUDDC_TUNING_PARAMS req{};
-    BuildPresetTuning(preset, stats.SampleRateHz, req);
-    if (keepTelemetry) {
-        req.TelemetryMode = stats.CurrentTuning.TelemetryMode;
-    }
-    req.ExtFlags = static_cast<uint16_t>(
-        (req.ExtFlags & NUDDC_EXT_REQ_MASK) | NUDDC_EXT_REQ_PREROLL_EXPLICIT);
+    BuildLivePresetRequest(preset, stats.SampleRateHz, stats.CurrentTuning, keepTelemetry, req);
 
     NUDDC_TUNING_PARAMS eff{};
     if (!client.SetTuningLive(req, eff, err)) {
@@ -931,13 +922,27 @@ bool ReadRegSzLocal(HKEY root,
         return false;
     }
     std::vector<wchar_t> buf((cb / sizeof(wchar_t)) + 2U, L'\0');
-    DWORD cbRead = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+    DWORD cbRead = static_cast<DWORD>((buf.size() - 1U) * sizeof(wchar_t));
     rc = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cbRead);
     RegCloseKey(hKey);
-    if (rc != ERROR_SUCCESS) {
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
         return false;
     }
     outVal = buf.data();
+    if (type == REG_EXPAND_SZ && !outVal.empty()) {
+        const DWORD needed = ExpandEnvironmentStringsW(outVal.c_str(), nullptr, 0U);
+        if (needed == 0U || needed > 32768U) {
+            outVal.clear();
+            return false;
+        }
+        std::vector<wchar_t> expanded(static_cast<size_t>(needed) + 1U, L'\0');
+        const DWORD written = ExpandEnvironmentStringsW(outVal.c_str(), expanded.data(), needed);
+        if (written == 0U || written > needed) {
+            outVal.clear();
+            return false;
+        }
+        outVal = expanded.data();
+    }
     return true;
 }
 
@@ -982,7 +987,12 @@ bool ReadRegBinaryLocal(HKEY root,
     outBuf.assign(cb, 0U);
     rc = RegQueryValueExW(hKey, valueName, nullptr, &type, outBuf.data(), &cb);
     RegCloseKey(hKey);
-    return (rc == ERROR_SUCCESS);
+    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb == 0U) {
+        outBuf.clear();
+        return false;
+    }
+    outBuf.resize(cb);
+    return true;
 }
 
 std::wstring ResolveAsioInstallDir() {
@@ -1039,7 +1049,7 @@ bool FindPresentNuDdcInstance(uint32_t deviceIndex, std::wstring& outInstId, DEV
             DEVINST di = 0;
             if (CM_Locate_DevNodeW(&di, const_cast<DEVINSTID_W>(id.c_str()), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
                 wchar_t svcBuf[128]{};
-                ULONG svcBytes = sizeof(svcBuf);
+                ULONG svcBytes = static_cast<ULONG>(sizeof(svcBuf) - sizeof(wchar_t));
                 const bool isCustom =
                     (CM_Get_DevNode_Registry_PropertyW(di, CM_DRP_SERVICE, nullptr, svcBuf, &svcBytes, 0) == CR_SUCCESS) &&
                     ContainsAsciiI(std::wstring(svcBuf), L"nuddc_drv");
@@ -1144,7 +1154,10 @@ int CmdDiag(uint32_t deviceIndex) {
             std::wstring threadModel;
             const bool hasDll = ReadRegSzLocal(HKEY_LOCAL_MACHINE, kAsioClsidRegKey, nullptr, comViews[vi], dllPath);
             const bool hasTm  = ReadRegSzLocal(HKEY_LOCAL_MACHINE, kAsioClsidRegKey, L"ThreadingModel", comViews[vi], threadModel);
-            const bool exists = hasDll && !dllPath.empty() && (GetFileAttributesW(dllPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+            const DWORD attrs = (hasDll && !dllPath.empty())
+                ? GetFileAttributesW(dllPath.c_str())
+                : INVALID_FILE_ATTRIBUTES;
+            const bool exists = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0U);
             const bool tmOk   = hasTm && ContainsAsciiI(threadModel, L"Both");
             if (!comSummary.empty()) { comSummary += " | "; }
             comSummary += comLabels[vi];
@@ -1176,7 +1189,7 @@ int CmdDiag(uint32_t deviceIndex) {
         DEVINST nuDevInst = 0;
         if (FindPresentNuDdcInstance(deviceIndex, nuInstId, nuDevInst)) {
             wchar_t drvKeyBuf[256]{};
-            ULONG drvKeyBytes = sizeof(drvKeyBuf);
+            ULONG drvKeyBytes = static_cast<ULONG>(sizeof(drvKeyBuf) - sizeof(wchar_t));
             if (CM_Get_DevNode_Registry_PropertyW(
                     nuDevInst, CM_DRP_DRIVER, nullptr, drvKeyBuf, &drvKeyBytes, 0) == CR_SUCCESS &&
                 drvKeyBuf[0] != L'\0') {

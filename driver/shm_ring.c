@@ -609,7 +609,7 @@ NuddcEvtFileCleanup(
     }
 
     /*
-     * K-P1-1: Acquire ControlLock FIRST, then mark FileObject CleanedUp and
+     * Acquire ControlLock FIRST, then mark FileObject CleanedUp and
      * auto-release any TelemetryLease under non-paged SpinLock (ControlLock ->
      * SpinLock global order). Prevents concurrent OPEN_STREAM or
      * SET_TELEMETRY_LEASE(1) on this handle from racing past EvtFileCleanup.

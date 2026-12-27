@@ -45,8 +45,11 @@ ULONG STDMETHODCALLTYPE NuddcClassFactory::Release()
 {
     const LONG remaining = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (remaining == 0) {
+        // Keep DLL lock count >= 1 across destructor + HeapFree to narrow DllCanUnloadNow races.
+        DllAddRef();
         this->~NuddcClassFactory();
         HeapFree(GetProcessHeap(), 0, this);
+        DllRelease();
         return 0;
     }
     return static_cast<ULONG>(remaining);

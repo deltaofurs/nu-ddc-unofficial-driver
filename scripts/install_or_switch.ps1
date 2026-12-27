@@ -71,9 +71,7 @@ try {
     Assert-NuddcTargetDeviceSafety -UsbDevices $usbDevs -ForceDeviceMatch:$ForceDeviceMatch
     $parentIds = @($usbDevs | ForEach-Object { $_.InstanceId })
 
-    # 4. Import bundled public-key-only test certificate and validate package Authenticode signatures
-    [void](Import-NuddcPublicTestCertificateIfPresent -PublicRoot $pubRoot)
-
+    # 4. Verify required package files exist BEFORE touching cert stores, then import cert and validate signatures
     if ($Edition -eq 'Hybrid') {
         $parentInf = Join-Path $pkgDir 'nuddc_hybrid.inf'
         $parentSys = Join-Path $pkgDir 'nuddc_drv.sys'
@@ -81,18 +79,19 @@ try {
         $ksInf     = Join-Path $pkgDir 'nuddc_ks.inf'
         $ksSys     = Join-Path $pkgDir 'nuddc_ks.sys'
         $ksCat     = Join-Path $pkgDir 'nuddc_ks.cat'
-        Assert-NuddcPublicPackageSigned `
-            -RequiredFiles @($parentInf, $parentSys, $parentCat, $ksInf, $ksSys, $ksCat) `
-            -SignedFiles   @($parentSys, $parentCat, $ksSys, $ksCat)
+        $reqFiles    = @($parentInf, $parentSys, $parentCat, $ksInf, $ksSys, $ksCat)
+        $signedFiles = @($parentSys, $parentCat, $ksSys, $ksCat)
     } else {
         $parentInf = Join-Path $pkgDir 'nuddc_direct.inf'
         $parentSys = Join-Path $pkgDir 'nuddc_drv.sys'
         $parentCat = Join-Path $pkgDir 'nuddc_direct.cat'
         $ksInf     = ''
-        Assert-NuddcPublicPackageSigned `
-            -RequiredFiles @($parentInf, $parentSys, $parentCat) `
-            -SignedFiles   @($parentSys, $parentCat)
+        $reqFiles    = @($parentInf, $parentSys, $parentCat)
+        $signedFiles = @($parentSys, $parentCat)
     }
+    Assert-NuddcPublicPackageFilesPresent -RequiredFiles $reqFiles
+    [void](Import-NuddcPublicTestCertificateIfPresent -PublicRoot $pubRoot)
+    Assert-NuddcPublicPackageSigned -RequiredFiles $reqFiles -SignedFiles $signedFiles
 
     # 5. Clean any prior custom driver packages only (Child -> Parent; pre-existing OEM/Inbox drivers untouched)
     $cleanRes = Remove-AllNuddcCustomDriversPublic
@@ -103,7 +102,7 @@ try {
     Set-NuddcEnableWasapiChildRegValue -Value $wantChild -InstanceIds $parentIds
 
     if ($Edition -eq 'Hybrid') {
-        $ksStage = Invoke-NuddcNativeCommand -FilePath 'pnputil.exe' -Arguments @('/add-driver', ([System.IO.Path]::GetFullPath($ksInf))) -EncodingMode 'OEM'
+        $ksStage = Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/add-driver', ([System.IO.Path]::GetFullPath($ksInf)))
         if ($ksStage.Combined) { Write-Host $ksStage.Combined.TrimEnd() }
         if ($ksStage.ExitCode -eq 3010) { $rebootRequired = $true }
         elseif ($ksStage.ExitCode -ne 0 -and $ksStage.ExitCode -ne 259) {
@@ -115,40 +114,10 @@ try {
         $rebootRequired = $true
     }
     Set-NuddcEnableWasapiChildRegValue -Value $wantChild -InstanceIds $parentIds
-    [void](Invoke-NuddcNativeCommand -FilePath 'pnputil.exe' -Arguments @('/scan-devices') -EncodingMode 'OEM')
+    [void](Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/scan-devices'))
 
-    # 7. If Hybrid, ensure KS child PDO binds cleanly
-    if ($Edition -eq 'Hybrid' -and -not $rebootRequired) {
-        $ksBound = $false
-        $triedKsForceBind = $false
-        for ($i = 0; $i -lt 24; $i++) {
-            $kids = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-                Where-Object { $null -ne $_ -and $_.InstanceId -like 'NUDDC_ENUM\VID_20B1&PID_3066&KS*' })
-            if ($kids.Count -gt 0) {
-                $kSvc = (Get-NuddcDeviceServiceName -Device $kids[0]).ToLowerInvariant()
-                if ($kids[0].Status -eq 'OK' -and $kids[0].Class -eq 'MEDIA' -and $kSvc -eq 'nuddc_ks') {
-                    $ksBound = $true
-                    Write-Host '[OK] Hybrid WaveRT KS child bound (Class=MEDIA, Service=nuddc_ks).' -ForegroundColor Green
-                    break
-                }
-                if ($i -ge 4 -and -not $triedKsForceBind) {
-                    $triedKsForceBind = $true
-                    if (Invoke-NuddcStageAndBind -HardwareId $script:NuddcKsChildHardwareId -InfPath $ksInf) {
-                        $rebootRequired = $true
-                        break
-                    }
-                    [void](Invoke-NuddcNativeCommand -FilePath 'pnputil.exe' -Arguments @('/scan-devices') -EncodingMode 'OEM')
-                }
-            }
-            Start-Sleep -Milliseconds 250
-        }
-        if (-not $ksBound -and -not $rebootRequired) {
-            Write-Warning 'Hybrid KS child PDO (NUDDC_ENUM\VID_20B1&PID_3066&KS) did not finish binding within timeout; reboot Windows or replug NU-DDC to activate WASAPI endpoint.'
-            $rebootRequired = $true
-        }
-    }
-
-    # 8. Post-bind 1.5-second health, bound service, and EnableWasapiChild verification
+    # 7. Post-bind 1.5-second parent health, bound service, and EnableWasapiChild verification
+    #    (Run BEFORE waiting on Hybrid KS child so parent Code 52 or WHQL OEM outranking is never masked as 3010!)
     if (-not $rebootRequired) {
         Start-Sleep -Milliseconds 1500
         $postDevs = Get-NuddcPresentTargetDevices
@@ -156,9 +125,10 @@ try {
         foreach ($id in $parentIds) {
             $pc = [NuddcPublicInterop]::GetProblemCode($id)
             if ($pc -ne 0) {
-                throw ("Device {0} reported PnP ProblemCode={1} after bind (Code 52 = signature/testsigning issue)." -f $id, $pc)
+                $codeNote = if ($pc -eq 52) { ' (Code 52 = signature/testsigning issue)' } else { '' }
+                throw ("Device {0} reported PnP ProblemCode={1} after bind{2}." -f $id, $pc, $codeNote)
             }
-            $matchedDev = $postDevs | Where-Object { $null -ne $_ -and $_.InstanceId -ieq $id } | Select-Object -First 1
+            $matchedDev = $postDevs | Where-Object { $null -ne $_ -and $null -ne $_.InstanceId -and $_.InstanceId -ieq $id } | Select-Object -First 1
             if ($null -eq $matchedDev) { $matchedDev = [PSCustomObject]@{ InstanceId = $id } }
             $boundSvc = (Get-NuddcDeviceServiceName -Device $matchedDev)
             if ($boundSvc -ine 'nuddc_drv') {
@@ -172,6 +142,44 @@ try {
             }
         }
         Write-Host ("[OK] Post-bind device health verified (Service=nuddc_drv, EnableWasapiChild={0}, ProblemCode=0)." -f $wantChild) -ForegroundColor Green
+    }
+
+    # 8. If Hybrid, ensure KS child PDO(s) bind cleanly
+    if ($Edition -eq 'Hybrid' -and -not $rebootRequired) {
+        $ksBound = $false
+        $triedKsForceBind = $false
+        for ($i = 0; $i -lt 24; $i++) {
+            $kids = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+                Where-Object { $null -ne $_ -and $null -ne $_.InstanceId -and $_.InstanceId -like 'NUDDC_ENUM\VID_20B1&PID_3066&KS*' })
+            if ($kids.Count -ge $parentIds.Count) {
+                $allKidsReady = $true
+                foreach ($kid in $kids) {
+                    $kSvc = (Get-NuddcDeviceServiceName -Device $kid).ToLowerInvariant()
+                    if ($kid.Status -ne 'OK' -or $kid.Class -ne 'MEDIA' -or $kSvc -ne 'nuddc_ks') {
+                        $allKidsReady = $false
+                        break
+                    }
+                }
+                if ($allKidsReady) {
+                    $ksBound = $true
+                    Write-Host '[OK] Hybrid WaveRT KS child bound (Class=MEDIA, Service=nuddc_ks).' -ForegroundColor Green
+                    break
+                }
+                if ($i -ge 4 -and -not $triedKsForceBind) {
+                    $triedKsForceBind = $true
+                    if (Invoke-NuddcStageAndBind -HardwareId $script:NuddcKsChildHardwareId -InfPath $ksInf) {
+                        $rebootRequired = $true
+                        break
+                    }
+                    [void](Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/scan-devices'))
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $ksBound -and -not $rebootRequired) {
+            Write-Warning 'Hybrid KS child PDO (NUDDC_ENUM\VID_20B1&PID_3066&KS) did not finish binding within timeout; reboot Windows or replug NU-DDC to activate WASAPI endpoint.'
+            $rebootRequired = $true
+        }
     }
 
     # 9. Install user-space DLLs, CLI, GUI panel & register ASIO COM (x64 & x86)

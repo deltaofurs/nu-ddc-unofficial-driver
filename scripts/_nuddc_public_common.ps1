@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 <#
 .SYNOPSIS
-    Shared helper library for NU-DDC Unofficial Minimal Driver (Public Edition v1.2.0).
+    Shared helper library for NU-DDC Unofficial Minimal Driver (Public Edition v1.2.1).
     Zero WDK / Visual Studio / vendor OEM driver dependency.
     Never exports, copies, or deletes pre-existing third-party OEM drivers.
 .NOTES
@@ -11,12 +11,13 @@
 
 Set-StrictMode -Version Latest
 
-$script:NuddcPublicVersion          = '1.2.0.0'
+$script:NuddcPublicVersion          = '1.2.1.0'
 $script:NuddcParentHardwareId       = 'USB\VID_20B1&PID_3066'
 $script:NuddcKsChildHardwareId      = 'NUDDC_ENUM\VID_20B1&PID_3066&KS'
 $script:NuddcInstallDir             = Join-Path $env:ProgramFiles 'NUDDC_Unofficial'
 $script:NuddcProgramDataDir         = Join-Path $env:ProgramData 'NUDDC_Unofficial'
 $script:NuddcRegHklmKey             = 'HKLM:\Software\NuddcUnofficial'
+$script:NuddcPnpUtilExe             = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $script:NuddcAsioClsid              = '{6E3D7A41-9B12-4F8C-A310-20B130660012}'
 $script:NuddcCustomChildInfNames    = @('nuddc_ks.inf')
 $script:NuddcCustomParentInfNames   = @('nuddc_hybrid.inf', 'nuddc_direct.inf', 'nuddc_asio_only.inf', 'nuddc_drv.inf')
@@ -40,11 +41,7 @@ function Assert-Nuddc64BitProcess {
 }
 
 function Get-NuddcPowerShellExePath {
-    param([switch]$ForElevation)
-    if (-not $ForElevation -and [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-        $sysnativePs = Join-Path $env:SystemRoot 'Sysnative\WindowsPowerShell\v1.0\powershell.exe'
-        if (Test-Path -LiteralPath $sysnativePs) { return $sysnativePs }
-    }
+    # Always use System32 for RunAs elevation (64-bit AppInfo cannot resolve 32-bit-only Sysnative).
     $sys32Ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (Test-Path -LiteralPath $sys32Ps) { return $sys32Ps }
     return 'powershell.exe'
@@ -78,7 +75,7 @@ function Invoke-NuddcAutoElevate {
         [switch]$NoPause
     )
     Write-Host 'Administrator privileges are required. Requesting UAC elevation...' -ForegroundColor Yellow
-    $psExe = Get-NuddcPowerShellExePath -ForElevation
+    $psExe = Get-NuddcPowerShellExePath
     $argList = New-Object System.Collections.Generic.List[string]
     $argList.Add('-NoProfile')
     $argList.Add('-ExecutionPolicy')
@@ -125,17 +122,10 @@ function Invoke-NuddcNativeCommand {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string[]]$Arguments = @(),
-        [ValidateSet('OEM', 'UTF8', 'Default')][string]$EncodingMode = 'OEM',
         [int]$TimeoutMs = 120000
     )
-    $enc = switch ($EncodingMode) {
-        'UTF8'    { New-Object System.Text.UTF8Encoding($false) }
-        'Default' { [System.Text.Encoding]::Default }
-        default   {
-            $oemCp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage
-            if ($oemCp -gt 0) { [System.Text.Encoding]::GetEncoding($oemCp) } else { [System.Text.Encoding]::Default }
-        }
-    }
+    $oemCp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage
+    $enc = if ($oemCp -gt 0) { [System.Text.Encoding]::GetEncoding($oemCp) } else { [System.Text.Encoding]::Default }
     $argString = (@($Arguments | ForEach-Object { Format-NuddcProcessArgument -Value $_ })) -join ' '
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName               = $FilePath
@@ -176,7 +166,7 @@ function Start-NuddcOptionalTranscript {
     if ([string]::IsNullOrWhiteSpace($LogPath)) { return $false }
     try {
         $dir = Split-Path -Parent $LogPath
-        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { [void][System.IO.Directory]::CreateDirectory($dir) }
         Start-Transcript -LiteralPath $LogPath -Force | Out-Null
         return $true
     } catch { return $false }
@@ -188,7 +178,7 @@ function Stop-NuddcOptionalTranscript {
 }
 
 function Test-NuddcTestSigningActive {
-    $ctrlProps = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions -ErrorAction SilentlyContinue
+    $ctrlProps = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions -ErrorAction SilentlyContinue
     $startOpts = if ($ctrlProps -and ($ctrlProps.PSObject.Properties.Name -contains 'SystemStartOptions') -and $null -ne $ctrlProps.SystemStartOptions) { [string]$ctrlProps.SystemStartOptions } else { '' }
     return ($startOpts -match '(?i)\bTESTSIGNING\b')
 }
@@ -241,9 +231,10 @@ public static class NuddcPublicInterop
         StringBuilder ReturnBuffer, uint ReturnBufferSize, out uint RequiredSize);
 
     [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool UpdateDriverForPlugAndPlayDevicesW(
         IntPtr hwndParent, string HardwareId, string FullInfPath,
-        uint InstallFlags, out bool bRebootRequired);
+        uint InstallFlags, [MarshalAs(UnmanagedType.Bool)] out bool bRebootRequired);
 
     public static int GetProblemCode(string instanceId)
     {
@@ -261,6 +252,12 @@ public static class NuddcPublicInterop
         var sb = new StringBuilder(1024);
         if (SetupGetInfDriverStoreLocationW(infName, IntPtr.Zero, null, sb, (uint)sb.Capacity, out req))
             return sb.ToString();
+        if (Marshal.GetLastWin32Error() == 122 && req > (uint)sb.Capacity && req <= 32768)
+        {
+            sb = new StringBuilder((int)req);
+            if (SetupGetInfDriverStoreLocationW(infName, IntPtr.Zero, null, sb, (uint)sb.Capacity, out req))
+                return sb.ToString();
+        }
         return string.Empty;
     }
 
@@ -287,8 +284,8 @@ function Get-NuddcDeviceServiceName {
     if ($null -eq $Device) { return '' }
     $svc = ''
     try {
-        $p = Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue
-        if ($p -and $p.Data) { $svc = ([string]$p.Data).Trim() }
+        $p = Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($p -and $p.PSObject.Properties['Data'] -and $p.Data) { $svc = ([string]$p.Data).Trim() }
     } catch {}
     if (-not $svc) {
         $sp = $Device.PSObject.Properties['Service']
@@ -299,7 +296,7 @@ function Get-NuddcDeviceServiceName {
 
 function Get-NuddcPresentTargetDevices {
     $devs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-        Where-Object { $null -ne $_ -and $_.InstanceId -like 'USB\VID_20B1&PID_3066\*' })
+        Where-Object { $null -ne $_ -and $null -ne $_.InstanceId -and $_.InstanceId -like 'USB\VID_20B1&PID_3066\*' })
     return ,$devs
 }
 
@@ -366,20 +363,9 @@ function Resolve-NuddcPublicPackageDir {
         [Parameter(Mandatory = $true)][string]$PublicRoot,
         [Parameter(Mandatory = $true)][ValidateSet('Hybrid', 'Direct')][string]$Edition
     )
-    $candidates = if ($Edition -eq 'Hybrid') {
-        @(
-            (Join-Path $PublicRoot 'drivers\hybrid'),
-            (Join-Path $PublicRoot 'build\pkg_hybrid')
-        )
-    } else {
-        @(
-            (Join-Path $PublicRoot 'drivers\direct'),
-            (Join-Path $PublicRoot 'build\pkg_direct')
-        )
-    }
-    foreach ($c in $candidates) {
-        if (Test-Path -LiteralPath $c -PathType Container) { return $c }
-    }
+    $relDir = if ($Edition -eq 'Hybrid') { 'drivers\hybrid' } else { 'drivers\direct' }
+    $pkgDir = Join-Path $PublicRoot $relDir
+    if (Test-Path -LiteralPath $pkgDir -PathType Container) { return $pkgDir }
     throw ("Driver package directory for Edition '{0}' not found under '{1}'." -f $Edition, $PublicRoot)
 }
 
@@ -393,15 +379,8 @@ function Import-NuddcPublicTestCertificateIfPresent {
     #>
     param([Parameter(Mandatory = $true)][string]$PublicRoot)
 
-    $cerCandidates = @(
-        (Join-Path $PublicRoot 'cert\nuddc_public_test.cer'),
-        (Join-Path $PublicRoot 'build\cert\nuddc_public_test.cer')
-    )
-    $cerPath = ''
-    foreach ($c in $cerCandidates) {
-        if (Test-Path -LiteralPath $c -PathType Leaf) { $cerPath = $c; break }
-    }
-    if (-not $cerPath) {
+    $cerPath = Join-Path $PublicRoot 'cert\nuddc_public_test.cer'
+    if (-not (Test-Path -LiteralPath $cerPath -PathType Leaf)) {
         Write-Host '[INFO] No bundled public test .cer found; assuming driver package is already trusted.' -ForegroundColor DarkGray
         return $null
     }
@@ -413,9 +392,9 @@ function Import-NuddcPublicTestCertificateIfPresent {
         $thumb = [string]$certObj.Thumbprint
         $subj  = [string]$certObj.Subject
 
-        $inRoot = $null -ne (Get-ChildItem -Path 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue |
+        $inRoot = $null -ne (Get-ChildItem -LiteralPath 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue |
             Where-Object { $null -ne $_ -and $_.Thumbprint -ieq $thumb } | Select-Object -First 1)
-        $inPub  = $null -ne (Get-ChildItem -Path 'Cert:\LocalMachine\TrustedPublisher' -ErrorAction SilentlyContinue |
+        $inPub  = $null -ne (Get-ChildItem -LiteralPath 'Cert:\LocalMachine\TrustedPublisher' -ErrorAction SilentlyContinue |
             Where-Object { $null -ne $_ -and $_.Thumbprint -ieq $thumb } | Select-Object -First 1)
 
         $addedRoot = $false
@@ -445,7 +424,7 @@ function Import-NuddcPublicTestCertificateIfPresent {
         $certObj.Dispose()
     }
 
-    New-Item -ItemType Directory -Force -Path $script:NuddcProgramDataDir | Out-Null
+    [void][System.IO.Directory]::CreateDirectory($script:NuddcProgramDataDir)
     $certRecordPath = Join-Path $script:NuddcProgramDataDir 'installed_cert.json'
     $trackedList = New-Object System.Collections.Generic.List[string]
     if (Test-Path -LiteralPath $certRecordPath -PathType Leaf) {
@@ -480,25 +459,29 @@ function Import-NuddcPublicTestCertificateIfPresent {
     return $thumb
 }
 
-function Assert-NuddcPublicPackageSigned {
+function Assert-NuddcPublicPackageFilesPresent {
     param(
-        [Parameter(Mandatory = $true)][string[]]$RequiredFiles,
-        [Parameter(Mandatory = $true)][string[]]$SignedFiles
+        [Parameter(Mandatory = $true)][string[]]$RequiredFiles
     )
     foreach ($f in $RequiredFiles) {
         if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
             throw ("Required package file missing: {0}" -f $f)
         }
-        $dir = Split-Path -Parent $f
-        $lock = Join-Path $dir 'UNSIGNED_STAGING.lock'
-        if (Test-Path -LiteralPath $lock) {
-            throw ("Unsigned staging lock present ({0}). Build/sign package before installing." -f $lock)
-        }
     }
+}
+
+function Assert-NuddcPublicPackageSigned {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$RequiredFiles,
+        [Parameter(Mandatory = $true)][string[]]$SignedFiles
+    )
+    Assert-NuddcPublicPackageFilesPresent -RequiredFiles $RequiredFiles
     foreach ($sf in $SignedFiles) {
         $sig = Get-AuthenticodeSignature -LiteralPath $sf
-        if ($sig.Status -ne 'Valid') {
-            throw ("Signature validation failed for '{0}' (Status={1}). Ensure public test certificate is imported and trusted." -f (Split-Path -Leaf $sf), $sig.Status)
+        if ($null -eq $sig -or $sig.Status -ne 'Valid') {
+            $st = if ($null -ne $sig) { [string]$sig.Status } else { 'Unknown' }
+            $sm = if ($null -ne $sig -and $sig.StatusMessage) { "; $($sig.StatusMessage)" } else { '' }
+            throw ("Signature validation failed for '{0}' (Status={1}{2}). Ensure public test certificate is imported and trusted." -f (Split-Path -Leaf $sf), $st, $sm)
         }
     }
     Write-Host ("[OK] Authenticode signature preflight PASSED ({0} signed file(s))." -f $SignedFiles.Count) -ForegroundColor Green
@@ -512,9 +495,8 @@ function Get-NuddcPublishedOemInfs {
         $dsPath = [NuddcPublicInterop]::GetDriverStoreLocation($_.Name)
         if ($dsPath) {
             $items.Add([PSCustomObject]@{
-                OemInf          = $_.Name.ToLowerInvariant()
-                OriginalInf     = (Split-Path -Leaf $dsPath).ToLowerInvariant()
-                DriverStorePath = $dsPath
+                OemInf      = $_.Name.ToLowerInvariant()
+                OriginalInf = (Split-Path -Leaf $dsPath).ToLowerInvariant()
             })
         }
     }
@@ -528,13 +510,14 @@ function Remove-AllNuddcCustomDriversPublic {
     $orderedTargets = @($script:NuddcCustomChildInfNames + $script:NuddcCustomParentInfNames)
 
     foreach ($origName in $orderedTargets) {
-        $matches = @($allOems | Where-Object { $null -ne $_ -and $_.OriginalInf -ieq $origName })
-        foreach ($m in $matches) {
+        $matchedOems = @($allOems | Where-Object { $null -ne $_ -and $_.OriginalInf -ieq $origName })
+        foreach ($m in $matchedOems) {
             Write-Host ("Removing existing custom driver package: {0} ({1})" -f $m.OemInf, $m.OriginalInf) -ForegroundColor Yellow
-            $res = Invoke-NuddcNativeCommand -FilePath 'pnputil.exe' -Arguments @('/delete-driver', $m.OemInf, '/uninstall', '/force') -EncodingMode 'OEM'
+            $res = Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/delete-driver', $m.OemInf, '/uninstall', '/force')
             if ($res.ExitCode -eq 3010) { $rebootRequired = $true }
             elseif ($res.ExitCode -ne 0) {
-                Write-Warning ("pnputil /delete-driver {0} returned exit code {1}" -f $m.OemInf, $res.ExitCode)
+                $detail = if ($res.Combined) { " ($($res.Combined.Trim()))" } else { '' }
+                Write-Warning ("pnputil /delete-driver {0} returned exit code {1}{2}" -f $m.OemInf, $res.ExitCode, $detail)
             }
         }
     }
@@ -567,7 +550,7 @@ function Invoke-NuddcStageAndBind {
     $fullInf = [System.IO.Path]::GetFullPath($InfPath)
     $reboot = $false
 
-    $stageRes = Invoke-NuddcNativeCommand -FilePath 'pnputil.exe' -Arguments @('/add-driver', $fullInf) -EncodingMode 'OEM'
+    $stageRes = Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/add-driver', $fullInf)
     if ($stageRes.Combined) { Write-Host $stageRes.Combined.TrimEnd() }
     if ($stageRes.ExitCode -eq 3010) { $reboot = $true }
     elseif ($stageRes.ExitCode -ne 0 -and $stageRes.ExitCode -ne 259) {
@@ -579,7 +562,7 @@ function Invoke-NuddcStageAndBind {
     if ($bindReboot) { $reboot = $true }
     if ($rc -ne 0) {
         Write-Warning ("UpdateDriverForPlugAndPlayDevicesW({0}) returned Win32 error {1} (0x{1:X8}); trying pnputil /install..." -f $HardwareId, $rc)
-        $instRes = Invoke-NuddcNativeCommand -FilePath 'pnputil.exe' -Arguments @('/add-driver', $fullInf, '/install') -EncodingMode 'OEM'
+        $instRes = Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/add-driver', $fullInf, '/install')
         if ($instRes.Combined) { Write-Host $instRes.Combined.TrimEnd() }
         if ($instRes.ExitCode -eq 3010) { $reboot = $true }
         elseif ($instRes.ExitCode -ne 0 -and $instRes.ExitCode -ne 259) {
@@ -599,23 +582,31 @@ function Install-NuddcLockedBinary {
         $srcHash = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash
         $dstHash = (Get-FileHash -LiteralPath $DestinationPath -Algorithm SHA256).Hash
         if ($srcHash -eq $dstHash) {
-            return [PSCustomObject]@{ Changed = $false; RebootRequired = $false }
+            return [PSCustomObject]@{ RebootRequired = $false }
         }
     }
     try {
         Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force -ErrorAction Stop
         Unblock-File -LiteralPath $DestinationPath -ErrorAction SilentlyContinue
-        return [PSCustomObject]@{ Changed = $true; RebootRequired = $false }
+        return [PSCustomObject]@{ RebootRequired = $false }
     } catch {
+        if (-not (Test-Path -LiteralPath $DestinationPath -PathType Leaf)) {
+            throw
+        }
         # Atomic rename-replace for in-use DLL/EXE + schedule reboot deletion of .old backup
         Ensure-NuddcNativeInterops
-        $backupOld = "{0}.old.{1}" -f $DestinationPath, ([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))
+        $backupOld = "{0}.old.{1}" -f $DestinationPath, ([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))
         Move-Item -LiteralPath $DestinationPath -Destination $backupOld -Force -ErrorAction Stop
+        try {
+            Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force -ErrorAction Stop
+            Unblock-File -LiteralPath $DestinationPath -ErrorAction SilentlyContinue
+        } catch {
+            try { Move-Item -LiteralPath $backupOld -Destination $DestinationPath -Force -ErrorAction SilentlyContinue } catch {}
+            throw
+        }
         [void][NuddcPublicInterop]::ScheduleDeleteOnReboot($backupOld)
-        Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force -ErrorAction Stop
-        Unblock-File -LiteralPath $DestinationPath -ErrorAction SilentlyContinue
         Write-Warning ("{0} was in use; replaced via rename ({1}, scheduled for deletion on reboot). Restart audio players to load the new binary." -f $Label, (Split-Path -Leaf $backupOld))
-        return [PSCustomObject]@{ Changed = $true; RebootRequired = $true }
+        return [PSCustomObject]@{ RebootRequired = $true }
     }
 }
 
@@ -625,7 +616,7 @@ function Sync-NuddcPublicUserSpace {
         [Parameter(Mandatory = $true)][string]$PublicRoot
     )
     $dstDir = $script:NuddcInstallDir
-    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    [void][System.IO.Directory]::CreateDirectory($dstDir)
     $reboot = $false
 
     # Clean old *.old.* leftovers if unlocked
@@ -652,7 +643,7 @@ function Sync-NuddcPublicUserSpace {
     # Copy uninstall scripts into Program Files\NUDDC_Unofficial\scripts so DAW-launched GUI can
     # always uninstall cleanly even if the user later deletes or moves the extracted Downloads ZIP.
     $dstScriptsDir = Join-Path $dstDir 'scripts'
-    New-Item -ItemType Directory -Force -Path $dstScriptsDir | Out-Null
+    [void][System.IO.Directory]::CreateDirectory($dstScriptsDir)
     foreach ($scName in @('uninstall.ps1', '_nuddc_public_common.ps1')) {
         $scSrc = Join-Path (Join-Path $PublicRoot 'scripts') $scName
         $scDst = Join-Path $dstScriptsDir $scName
@@ -674,28 +665,34 @@ function Sync-NuddcPublicUserSpace {
         }
     }
 
-    # Register HKLM PanelPath (admin-protected) for IASIO::controlPanel()
+    # Register HKLM InstallDir/PackageRoot and PanelPath (admin-protected) for CLI/GUI/IASIO::controlPanel()
+    if (-not (Test-Path -LiteralPath $script:NuddcRegHklmKey)) {
+        New-Item -Path $script:NuddcRegHklmKey -Force | Out-Null
+    }
+    New-ItemProperty -LiteralPath $script:NuddcRegHklmKey -Name 'InstallDir' -Value $dstDir -PropertyType String -Force | Out-Null
+    New-ItemProperty -LiteralPath $script:NuddcRegHklmKey -Name 'PackageRoot' -Value ([System.IO.Path]::GetFullPath($PublicRoot)) -PropertyType String -Force | Out-Null
     if (Test-Path -LiteralPath $installedGui -PathType Leaf) {
-        if (-not (Test-Path -LiteralPath $script:NuddcRegHklmKey)) {
-            New-Item -Path $script:NuddcRegHklmKey -Force | Out-Null
-        }
         New-ItemProperty -LiteralPath $script:NuddcRegHklmKey -Name 'PanelPath' -Value $installedGui -PropertyType String -Force | Out-Null
-        New-ItemProperty -LiteralPath $script:NuddcRegHklmKey -Name 'InstallDir' -Value $dstDir -PropertyType String -Force | Out-Null
-        New-ItemProperty -LiteralPath $script:NuddcRegHklmKey -Name 'PackageRoot' -Value ([System.IO.Path]::GetFullPath($PublicRoot)) -PropertyType String -Force | Out-Null
     }
 
     # Register x64 & x86 ASIO COM DLLs
+    $regsvr64 = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
+    $regsvr32 = Join-Path $env:SystemRoot 'SysWOW64\regsvr32.exe'
     $asio64 = Join-Path $dstDir 'nuddc_asio64.dll'
     if (Test-Path -LiteralPath $asio64 -PathType Leaf) {
-        $r64 = Invoke-NuddcNativeCommand -FilePath "$env:SystemRoot\System32\regsvr32.exe" -Arguments @('/s', $asio64) -EncodingMode 'OEM'
+        $r64 = Invoke-NuddcNativeCommand -FilePath $regsvr64 -Arguments @('/s', $asio64)
         if ($r64.ExitCode -ne 0) { throw ("regsvr32 (x64) failed for {0} (exit {1})" -f $asio64, $r64.ExitCode) }
         Write-Host ("[OK] Registered 64-bit ASIO COM DLL: {0}" -f $asio64) -ForegroundColor Green
     }
     $asio32 = Join-Path $dstDir 'nuddc_asio32.dll'
     if (Test-Path -LiteralPath $asio32 -PathType Leaf) {
-        $r32 = Invoke-NuddcNativeCommand -FilePath "$env:SystemRoot\SysWOW64\regsvr32.exe" -Arguments @('/s', $asio32) -EncodingMode 'OEM'
-        if ($r32.ExitCode -ne 0) { Write-Warning ("regsvr32 (x86) returned exit {0} for {1}" -f $r32.ExitCode, $asio32) }
-        else { Write-Host ("[OK] Registered 32-bit ASIO COM DLL: {0}" -f $asio32) -ForegroundColor Green }
+        if (Test-Path -LiteralPath $regsvr32 -PathType Leaf) {
+            $r32 = Invoke-NuddcNativeCommand -FilePath $regsvr32 -Arguments @('/s', $asio32)
+            if ($r32.ExitCode -ne 0) { Write-Warning ("regsvr32 (x86) returned exit {0} for {1}" -f $r32.ExitCode, $asio32) }
+            else { Write-Host ("[OK] Registered 32-bit ASIO COM DLL: {0}" -f $asio32) -ForegroundColor Green }
+        } else {
+            Write-Warning ("SysWOW64 regsvr32.exe not found; skipped 32-bit ASIO COM registration for {0}" -f $asio32)
+        }
     }
 
     return [PSCustomObject]@{ RebootRequired = $reboot }
@@ -704,13 +701,15 @@ function Sync-NuddcPublicUserSpace {
 function Unregister-NuddcPublicUserSpace {
     $dstDir = $script:NuddcInstallDir
     $reboot = $false
+    $regsvr64 = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
+    $regsvr32 = Join-Path $env:SystemRoot 'SysWOW64\regsvr32.exe'
     $asio64 = Join-Path $dstDir 'nuddc_asio64.dll'
     $asio32 = Join-Path $dstDir 'nuddc_asio32.dll'
-    if (Test-Path -LiteralPath $asio64 -PathType Leaf) {
-        [void](Invoke-NuddcNativeCommand -FilePath "$env:SystemRoot\System32\regsvr32.exe" -Arguments @('/u', '/s', $asio64) -EncodingMode 'OEM')
+    if ((Test-Path -LiteralPath $asio64 -PathType Leaf) -and (Test-Path -LiteralPath $regsvr64 -PathType Leaf)) {
+        [void](Invoke-NuddcNativeCommand -FilePath $regsvr64 -Arguments @('/u', '/s', $asio64))
     }
-    if (Test-Path -LiteralPath $asio32 -PathType Leaf) {
-        [void](Invoke-NuddcNativeCommand -FilePath "$env:SystemRoot\SysWOW64\regsvr32.exe" -Arguments @('/u', '/s', $asio32) -EncodingMode 'OEM')
+    if ((Test-Path -LiteralPath $asio32 -PathType Leaf) -and (Test-Path -LiteralPath $regsvr32 -PathType Leaf)) {
+        [void](Invoke-NuddcNativeCommand -FilePath $regsvr32 -Arguments @('/u', '/s', $asio32))
     }
     # Defensive cleanup of COM/ASIO registry keys in case DLL was already moved
     foreach ($rk in @(
@@ -722,9 +721,21 @@ function Unregister-NuddcPublicUserSpace {
     )) {
         if (Test-Path -LiteralPath $rk) {
             Remove-Item -LiteralPath $rk -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $rk) {
+                Write-Warning ("Could not remove registry key: {0}" -f $rk)
+            }
         }
     }
     if (Test-Path -LiteralPath $dstDir) {
+        # Ensure our own working directory does not lock Program Files\NUDDC_Unofficial during removal.
+        try {
+            $curPath = [System.IO.Path]::GetFullPath((Get-Location).ProviderPath).TrimEnd('\')
+            $dstNorm = [System.IO.Path]::GetFullPath($dstDir).TrimEnd('\')
+            if ($curPath -ieq $dstNorm -or $curPath.StartsWith($dstNorm + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                Set-Location -LiteralPath ([System.IO.Path]::GetTempPath())
+            }
+        } catch {}
+
         try {
             Remove-Item -LiteralPath $dstDir -Recurse -Force -ErrorAction Stop
             Write-Host ("[OK] Removed {0}" -f $dstDir) -ForegroundColor Green
@@ -803,9 +814,9 @@ function Remove-NuddcInstalledPublicTestCert {
     foreach ($thumb in $thumbs) {
         foreach ($store in @('Cert:\LocalMachine\TrustedPublisher', 'Cert:\LocalMachine\Root')) {
             try {
-                $matches = @(Get-ChildItem -Path $store -ErrorAction SilentlyContinue |
+                $matchedCerts = @(Get-ChildItem -LiteralPath $store -ErrorAction Stop |
                     Where-Object { $null -ne $_ -and $_.Thumbprint -ieq $thumb })
-                foreach ($item in $matches) {
+                foreach ($item in $matchedCerts) {
                     if ($null -ne $item -and $item.PSObject.Properties['PSPath'] -and $item.PSPath) {
                         Remove-Item -LiteralPath $item.PSPath -Force -ErrorAction Stop
                         Write-Host ("[OK] Removed public test certificate ({0}) from {1}" -f $thumb, $store) -ForegroundColor Green

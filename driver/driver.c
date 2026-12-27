@@ -41,7 +41,9 @@ NuddcInvalidatePpmCacheLocked(
         &DevCtx->CachedRate16_48[0],
         sizeof(NUDDC_DEVICE_CONTEXT) - FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48)
     );
-    DevCtx->Hot->Engine.PpmCacheHit = 0U;
+    DevCtx->Hot->Engine.PpmCacheHit             = 0U;
+    DevCtx->Hot->Engine.FbSparseFallbackLatched = 0U;
+    DevCtx->Hot->Engine.FbSparseConsecZeroLen   = 0U;
     KeReleaseSpinLock(&DevCtx->Hot->LockLine.SpinLock, oldIrql);
 }
 
@@ -295,7 +297,7 @@ NuddcEvtDevicePrepareHardware(
         return status;
     }
 
-    /* 2b. Query xHCI Chained-MDL capability (Tier S6: 100% Zero-Copy ring wraparound) */
+    /* 2b. Query xHCI Chained-MDL capability (100% Zero-Copy ring wraparound) */
     {
         NTSTATUS capStatus = WdfUsbTargetDeviceQueryUsbCapability(
             devCtx->UsbDevice,
@@ -477,7 +479,7 @@ NuddcEvtDeviceD0Entry(
         }
 
         /*
-         * C-3 S3 2-stage resume: if D0Exit parked an active ASIO session in SUSPENDED,
+         * S3 2-stage resume: if D0Exit parked an active ASIO session in SUSPENDED,
          * transition to READY/OPENED/CLOSED (or ERROR if re-init failed) ONLY AFTER
          * DeviceInD0 == 1, then signal NotifyEvent so ASIO issues kAsioResetRequest
          * against live hardware instead of racing with D0Exit.
@@ -522,7 +524,7 @@ NuddcEvtDeviceD0Exit(
     PAGED_CODE();
 
     WriteRelease(&devCtx->DeviceInD0, 0);
-    /* C-2: Immediately abort any in-flight EP0 clock settle wait before acquiring ControlLock */
+    /* Immediately abort any in-flight EP0 clock settle wait before acquiring ControlLock */
     (void)KeSetEvent(&devCtx->HwAbortEvent, IO_NO_INCREMENT, FALSE);
 
     NuddcAcquireControlLock(devCtx);

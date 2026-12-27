@@ -315,7 +315,7 @@ NuddcHandleSetFormat(
     silenceWord = NUDDC_SILENCE_WORD_PCM;
 
     /*
-     * Critical Bug 2 fix:
+     * Clock & idle-bandwidth policy:
      *   - Only reprogram Clock Source 41 when rate actually changed or after resume.
      *   - When rate already matches, run a fast non-intrusive CS_CLOCK_VALID check
      *     (reprogramming only if the hardware clock unlocked, e.g. input switched).
@@ -493,8 +493,16 @@ NuddcHandleStop(
         canTalkToHw = (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
                        ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
 
-        /* A4: Clean user IOCTL_NUDDC_STOP uses graceful 16-24 ms post-roll & retains pools for same-rate reuse */
+        /* Clean user IOCTL_NUDDC_STOP uses graceful 16 ms post-roll & retains pools for same-rate reuse */
         NuddcStreamStopAndDrain(DevCtx, canTalkToHw, FALSE, canTalkToHw, canTalkToHw);
+    } else if (ReadAcquire(&DevCtx->StreamState) == NUDDC_STATE_SUSPENDED) {
+        /* Explicit STOP while parked in S3 SUSPENDED: clear SUSPENDED so D0Entry skips stale resume wakeup */
+        NUDDC_SHM_HEADER* asioHdr = (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa;
+        LONG              nextState = DevCtx->Shm.FormatConfigured ? NUDDC_STATE_READY : NUDDC_STATE_OPENED;
+        WriteRelease(&DevCtx->StreamState, nextState);
+        if (asioHdr != NULL) {
+            WriteRelease((volatile LONG*)&asioHdr->Consumer.StreamState, nextState);
+        }
     }
 
     NuddcReleaseControlLock(DevCtx);

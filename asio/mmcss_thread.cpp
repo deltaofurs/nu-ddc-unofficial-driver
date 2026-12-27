@@ -369,13 +369,11 @@ bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogicalCpu) noexcept
         return false;
     }
 
-    // Stack buffer holds up to 128 CPU set records (4 KB) without heap allocation on RT thread.
-    // Avoid zero-filling 4 KB before GetSystemCpuSetInformation overwrites returnedLen bytes.
-    alignas(8) uint8_t stackBuf[4096];
+    // Fixed 4 KB stack buffer avoids heap allocation on the RT thread.
+    alignas(8) uint8_t buf[4096];
     ULONG returnedLen = 0;
-
-    if (pGetCpuSets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(stackBuf),
-                    static_cast<ULONG>(sizeof(stackBuf)),
+    if (pGetCpuSets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf),
+                    static_cast<ULONG>(sizeof(buf)),
                     &returnedLen,
                     GetCurrentProcess(),
                     0) == FALSE) {
@@ -384,7 +382,7 @@ bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogicalCpu) noexcept
 
     ULONG offset = 0;
     while (offset + sizeof(ULONG) * 2U <= returnedLen) {
-        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(stackBuf + offset);
+        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf + offset);
         if (info->Size == 0U || info->Size > returnedLen - offset) {
             break;
         }
@@ -396,7 +394,6 @@ bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogicalCpu) noexcept
         }
         offset += info->Size;
     }
-
     return false;
 }
 
@@ -585,7 +582,7 @@ bool ApplyThreadCpuAffinity(HANDLE thread,
         return false;
 
     case CpuAffinityPlan::DisallowedByProcessMask:
-        // Target CPU is explicitly excluded by host/ProcessGovernor hard ProcessAffinityMask.
+        // Target CPU is explicitly excluded by host/OS hard ProcessAffinityMask.
         // Do NOT call TryPinWithCpuSets (Windows 10 intersects {target} with procMask = empty
         // and silently keeps running on procMask) and do NOT falsely report targetLogicalCpu.
         outAppliedCpu = decision.fallbackCpu;
@@ -694,17 +691,50 @@ bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
                                   &threadId);
     if (hThread == nullptr) {
         m_running.store(false, std::memory_order_release);
+        m_cfg.shmHeader    = nullptr;
+        m_cfg.ringBase     = nullptr;
+        m_cfg.hNotifyEvent = nullptr;
         return false;
     }
 
-    // Publish m_hThread and m_workerThreadId BEFORE resuming so the worker thread can
-    // never race with Start() on IsOnWorkerThread() or DetachCurrentThreadHandle().
+    // Pre-pin the suspended worker thread BEFORE ResumeThread() whenever an explicit
+    // target CPU is configured (respecting Public Edition's generic auto default when
+    // initTargetCpu == NUDDC_CPU_UNCHANGED), eliminating initial off-core startup migration
+    // and pre-touching the 32 KB stack directly on the target core.
+    m_prePinnedOnStart = false;
+    {
+        const uint32_t initReqCpu    = ShmLoadAcquire32(&config.shmHeader->Consumer.RequestedAsioCpu);
+        const uint32_t initTargetCpu = (initReqCpu == NUDDC_CPU_UNCHANGED)
+            ? NUDDC_DEFAULT_ASIO_CPU
+            : initReqCpu;
+        if (initTargetCpu != NUDDC_CPU_UNCHANGED) {
+            uint32_t prePinnedCpu = 0U;
+            if (ApplyThreadCpuAffinity(hThread, initTargetCpu, prePinnedCpu)) {
+                m_prePinnedOnStart = true;
+            }
+        }
+    }
+
+    // Publish m_hThread, m_workerThreadId, and optional owner running flag BEFORE resuming
+    // so the worker thread can never race with Start() on IsOnWorkerThread(), getSamplePosition(),
+    // re-entrant stop(), or DetachCurrentThreadHandle().
     m_hThread = hThread;
     m_workerThreadId.store(threadId, std::memory_order_release);
+    if (m_cfg.externalRunningFlag != nullptr) {
+        m_cfg.externalRunningFlag->store(true, std::memory_order_release);
+    }
     if (ResumeThread(hThread) == static_cast<DWORD>(-1)) {
+        if (m_cfg.externalRunningFlag != nullptr) {
+            m_cfg.externalRunningFlag->store(false, std::memory_order_release);
+        }
         m_running.store(false, std::memory_order_release);
         m_workerThreadId.store(0U, std::memory_order_release);
+        m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
         m_hThread = nullptr;
+        m_cfg.shmHeader           = nullptr;
+        m_cfg.ringBase            = nullptr;
+        m_cfg.hNotifyEvent        = nullptr;
+        m_cfg.externalRunningFlag = nullptr;
         (void)TerminateThread(hThread, 0);
         CloseHandle(hThread);
         return false;
@@ -729,15 +759,18 @@ void MmcssAudioThread::DetachCurrentThreadHandle() noexcept
     }
     m_running.store(false, std::memory_order_release);
     m_workerThreadId.store(0U, std::memory_order_release);
-    m_cfg.shmHeader    = nullptr;
-    m_cfg.ringBase     = nullptr;
-    m_cfg.hNotifyEvent = nullptr;
+    m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
+    m_cfg.shmHeader           = nullptr;
+    m_cfg.ringBase            = nullptr;
+    m_cfg.hNotifyEvent        = nullptr;
+    m_cfg.externalRunningFlag = nullptr;
 }
 
 void MmcssAudioThread::Stop() noexcept
 {
     if (m_hThread == nullptr) {
         m_running.store(false, std::memory_order_release);
+        m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
         return;
     }
 
@@ -755,9 +788,11 @@ void MmcssAudioThread::Stop() noexcept
     CloseHandle(m_hThread);
     m_hThread = nullptr;
     m_workerThreadId.store(0, std::memory_order_release);
-    m_cfg.shmHeader    = nullptr;
-    m_cfg.ringBase     = nullptr;
-    m_cfg.hNotifyEvent = nullptr;
+    m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
+    m_cfg.shmHeader           = nullptr;
+    m_cfg.ringBase            = nullptr;
+    m_cfg.hNotifyEvent        = nullptr;
+    m_cfg.externalRunningFlag = nullptr;
 }
 
 bool MmcssAudioThread::IsRunning() const noexcept
@@ -848,18 +883,24 @@ TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmH
             dpcQpc    = 0ULL;
         }
     } else {
+        bool consistent = false;
         for (int attempt = 0; attempt < 6; ++attempt) {
             const uint64_t p1 = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
             const uint64_t t1 = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
             const uint64_t p2 = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
             const uint64_t t2 = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
             if (p1 == p2 && t1 == t2) {
-                presented = p1;
-                dpcQpc    = t1;
+                presented  = p1;
+                dpcQpc     = t1;
+                consistent = true;
                 break;
             }
             presented = p2;
             dpcQpc    = t2;
+        }
+        if (!consistent) {
+            // Avoid extrapolating against a potentially torn QPC timestamp on legacy fallback.
+            dpcQpc = 0ULL;
         }
     }
 
@@ -881,6 +922,9 @@ TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmH
                 : 8U;
         }
         const uint32_t maxExtrapolationMs = (std::max)(2U * activeUrbMs, 32U);
+        const uint64_t rate               = static_cast<uint64_t>(sampleRateHz);
+        const uint64_t maxExtraFrames     =
+            (static_cast<uint64_t>(maxExtrapolationMs) * rate) / 1000ULL;
         const uint64_t maxExtrapolationTicks = (qpcFreq == 10000000ULL)
             ? (static_cast<uint64_t>(maxExtrapolationMs) * 10000ULL)
             : ((qpcFreq <= (UINT64_MAX / static_cast<uint64_t>(maxExtrapolationMs)))
@@ -890,14 +934,24 @@ TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmH
             elapsedTicks = maxExtrapolationTicks;
         }
 
-        const uint64_t rate = static_cast<uint64_t>(sampleRateHz);
         uint64_t extraFrames = 0ULL;
         if (qpcFreq == 10000000ULL) {
             extraFrames = (elapsedTicks * rate) / 10000000ULL;
         } else {
             const uint64_t wholeSecs = elapsedTicks / qpcFreq;
             const uint64_t remTicks  = elapsedTicks % qpcFreq;
-            extraFrames = wholeSecs * rate + MulDivU64Exact(remTicks, rate, qpcFreq);
+            const uint64_t fracFrames = MulDivU64Exact(remTicks, rate, qpcFreq);
+            if (wholeSecs > (UINT64_MAX / rate)) {
+                extraFrames = maxExtraFrames;
+            } else {
+                const uint64_t wholeFrames = wholeSecs * rate;
+                extraFrames = (fracFrames > UINT64_MAX - wholeFrames)
+                    ? maxExtraFrames
+                    : (wholeFrames + fracFrames);
+            }
+        }
+        if (extraFrames > maxExtraFrames) {
+            extraFrames = maxExtraFrames;
         }
         samplePos = (extraFrames > UINT64_MAX - presented) ? UINT64_MAX : (presented + extraFrames);
     }
@@ -1020,15 +1074,20 @@ void MmcssAudioThread::RunLoop() noexcept
     uint32_t lastTuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
 
     // 3. Apply initial target CPU affinity (public default: auto / OS scheduler).
+    //    When auto (NUDDC_CPU_UNCHANGED) and not pre-pinned in Start(), leave OS/host
+    //    affinity and CPU Sets untouched (zero syscalls). If Start() pre-pinned and a
+    //    concurrent live update switched back to auto before RunLoop() entered, unpin cleanly.
     uint32_t lastRequestedCpu  = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
     uint32_t initialTargetCpu  = (lastRequestedCpu == NUDDC_CPU_UNCHANGED)
         ? NUDDC_DEFAULT_ASIO_CPU
         : lastRequestedCpu;
     uint32_t currentAppliedCpu = GetCurrentProcessorNumber();
 
-    if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, currentAppliedCpu)) {
-        // Fallback if target CPU exceeds logical CPU count or is blocked by process mask.
-        currentAppliedCpu = GetCurrentProcessorNumber();
+    if (initialTargetCpu != NUDDC_CPU_UNCHANGED || m_prePinnedOnStart) {
+        if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, currentAppliedCpu)) {
+            // Fallback if target CPU exceeds logical CPU count or is blocked by process mask.
+            currentAppliedCpu = GetCurrentProcessorNumber();
+        }
     }
     ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
 
@@ -1232,7 +1291,7 @@ void MmcssAudioThread::RunLoop() noexcept
 
     // 5. Real-time event-driven producer loop with Zero-Copy contract & Dekker armed-wait.
     while (m_running.load(std::memory_order_acquire)) {
-        // C-3 S3 2-stage resume: while kernel is suspended (D0Exit -> SUSPENDED), park quietly
+        // S3 2-stage resume: while kernel is suspended (D0Exit -> SUSPENDED), park quietly
         // on hNotifyEvent using WaitForSingleObject (0 WaitForMultipleObjects imports) without
         // firing kAsioResetRequest. Stop() sets m_running=false + SetEvent(hNotifyEvent) to
         // wake immediately; D0Entry transitions SUSPENDED -> READY/OPENED/CLOSED (or ERROR)
@@ -1440,7 +1499,7 @@ void MmcssAudioThread::RunLoop() noexcept
 }
 
 // =========================================================================
-// User-Space Page Pinning & Playback-Scoped Process QoS (v1.1.0.15-16)
+// User-Space Page Pinning & Playback-Scoped Process QoS
 // =========================================================================
 
 bool TryPrefetchVirtualRange(const void* addr, SIZE_T bytes) noexcept
@@ -1489,14 +1548,14 @@ bool TryExpandProcessWorkingSet(SIZE_T addBytes) noexcept
     }
 
     constexpr SIZE_T kMaxSizeT = static_cast<SIZE_T>(-1);
-    if (minWs > (kMaxSizeT - addBytes) || maxWs > (kMaxSizeT - addBytes)) {
+    if (minWs > (kMaxSizeT - addBytes)) {
         return false;
     }
     const SIZE_T newMin = minWs + addBytes;
-    SIZE_T       newMax = maxWs + addBytes;
+    SIZE_T       newMax = (maxWs <= (kMaxSizeT - addBytes)) ? (maxWs + addBytes) : maxWs;
     if (newMax <= newMin) {
         constexpr SIZE_T kMinSpan = static_cast<SIZE_T>(65536U);
-        newMax = (newMin <= (kMaxSizeT - kMinSpan)) ? (newMin + kMinSpan) : newMin;
+        newMax = (newMin <= (kMaxSizeT - kMinSpan)) ? (newMin + kMinSpan) : kMaxSizeT;
     }
 
     if (pSetWsEx != nullptr && pSetWsEx(hProc, newMin, newMax, desiredFlags) != FALSE) {
@@ -1554,23 +1613,42 @@ bool PersistentVaBuffer::Acquire(size_t activeBytes) noexcept
     constexpr size_t kMaxSize  = static_cast<size_t>(-1);
     constexpr size_t kPageMask = static_cast<size_t>(4095U);
     if (activeBytes == 0U || activeBytes > (kMaxSize - kPageMask)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
 
-    // Ensure any prior VirtualLock is cleanly balanced before resizing or re-locking.
+    // Ensure any prior VirtualLock is cleanly balanced before committing or re-locking.
     ReleaseActiveKeepVa();
 
-    const size_t commitBytes = (activeBytes + kPageMask) & ~kPageMask;
-    if (m_base == nullptr || m_reservedBytes < commitBytes) {
-        void* newBase = VirtualAlloc(nullptr, commitBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    const size_t neededCommitBytes = (activeBytes + kPageMask) & ~kPageMask;
+    if (m_base == nullptr || m_reservedBytes < neededCommitBytes) {
+        const size_t reserveBytes = (neededCommitBytes <= kDefaultReserveBytes)
+            ? kDefaultReserveBytes
+            : neededCommitBytes;
+        void* newBase = VirtualAlloc(nullptr, reserveBytes, MEM_RESERVE, PAGE_READWRITE);
         if (newBase == nullptr) {
+            return false;
+        }
+        if (VirtualAlloc(newBase, neededCommitBytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+            const DWORD commitErr = GetLastError();
+            (void)VirtualFree(newBase, 0U, MEM_RELEASE);
+            SetLastError(commitErr);
             return false;
         }
         if (m_base != nullptr) {
             (void)VirtualFree(m_base, 0U, MEM_RELEASE);
         }
-        m_base          = newBase;
-        m_reservedBytes = commitBytes;
+        m_base           = newBase;
+        m_reservedBytes  = reserveBytes;
+        m_committedBytes = neededCommitBytes;
+    } else if (neededCommitBytes > m_committedBytes) {
+        // Monotonic upward commit of delta pages inside the existing reserved VA (0 VirtualFree).
+        const size_t deltaBytes = neededCommitBytes - m_committedBytes;
+        void* const commitStart = static_cast<uint8_t*>(m_base) + m_committedBytes;
+        if (VirtualAlloc(commitStart, deltaBytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+            return false;
+        }
+        m_committedBytes = neededCommitBytes;
     }
 
     m_activeBytes = activeBytes;
@@ -1581,7 +1659,7 @@ bool PersistentVaBuffer::Acquire(size_t activeBytes) noexcept
 
 void PersistentVaBuffer::ZeroActive() noexcept
 {
-    if (m_base != nullptr && m_activeBytes > 0U) {
+    if (m_base != nullptr && m_activeBytes > 0U && m_activeBytes <= m_committedBytes) {
         ZeroBytesNoSimd(m_base, m_activeBytes);
     }
 }
@@ -1600,8 +1678,9 @@ void PersistentVaBuffer::ReleaseAndFree() noexcept
     ReleaseActiveKeepVa();
     if (m_base != nullptr) {
         (void)VirtualFree(m_base, 0U, MEM_RELEASE);
-        m_base          = nullptr;
-        m_reservedBytes = 0U;
+        m_base           = nullptr;
+        m_reservedBytes  = 0U;
+        m_committedBytes = 0U;
     }
 }
 
@@ -1815,6 +1894,53 @@ size_t RefcountedCodePin::GetPinnedBytes() const noexcept
 RefcountedCodePin& GetGlobalDllCodePin() noexcept
 {
     return g_dllCodePin;
+}
+
+PersistentObjectAndCodePin::PersistentObjectAndCodePin() noexcept
+    : m_codePin(&g_dllCodePin)
+{
+}
+
+PersistentObjectAndCodePin::PersistentObjectAndCodePin(RefcountedCodePin& codePin) noexcept
+    : m_codePin(&codePin)
+{
+}
+
+PersistentObjectAndCodePin::~PersistentObjectAndCodePin() noexcept
+{
+    Release();
+}
+
+void PersistentObjectAndCodePin::Acquire(void* objAddr, size_t objBytes, HMODULE moduleBase) noexcept
+{
+    if (!m_objLocked && objAddr != nullptr && objBytes > 0U) {
+        if (TryVirtualLockWithWsExpand(objAddr, static_cast<SIZE_T>(objBytes))) {
+            m_objAddr   = objAddr;
+            m_objBytes  = objBytes;
+            m_objLocked = true;
+        }
+    }
+    if (!m_codePinned && m_codePin != nullptr && moduleBase != nullptr) {
+        m_codePinned = m_codePin->AcquireForModule(moduleBase);
+    }
+}
+
+void PersistentObjectAndCodePin::Release() noexcept
+{
+    if (m_objLocked) {
+        if (m_objAddr != nullptr && m_objBytes > 0U) {
+            (void)VirtualUnlock(m_objAddr, static_cast<SIZE_T>(m_objBytes));
+        }
+        m_objAddr   = nullptr;
+        m_objBytes  = 0U;
+        m_objLocked = false;
+    }
+    if (m_codePinned) {
+        if (m_codePin != nullptr) {
+            m_codePin->Release();
+        }
+        m_codePinned = false;
+    }
 }
 
 bool QueryCurrentProcessMemoryPriority(ULONG& outPriority) noexcept

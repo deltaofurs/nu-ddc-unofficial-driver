@@ -20,6 +20,6 @@
 #include "../include/nuddc_abi.h"
 #include "../include/nuddc_ks_bus.h"
 
-/* Custom device setup class GUID matching inf/nuddc_asio_only.inf & inf/nuddc_hybrid.inf */
+/* Custom device setup class GUID matching inf/nuddc_direct.inf & inf/nuddc_hybrid.inf */
 DEFINE_GUID(GUID_DEVCLASS_NUDDC,
     0x6e3d7a41, 0x9b12, 0x4f8c, 0xa3, 0x10, 0x20, 0xb1, 0x30, 0x66, 0x00, 0x10);

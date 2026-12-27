@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * precomp.h - Common WDM PortCls WaveRT kernel headers and adapter contract
- * for nuddc_ks.sys (WATERFALL NU-DDC Edition B child audio driver).
+ * for nuddc_ks.sys (WATERFALL NU-DDC Hybrid Mode child audio driver).
  *
  * Target: Windows 10 2004-22H2 (NTDDI_WIN10_VB / Build 19045), WDM x64,
  * C++ /kernel /W4 /WX, zero FPU/SSE usage, pure 7-bit ASCII.
