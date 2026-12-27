@@ -54,7 +54,7 @@ NUDDC_TEST(PresetParsingAndBuildBounds) {
     NUDDC_EXPECT_EQ(uq48.ZeroCopyMode, 1U);
     NUDDC_EXPECT_EQ(uq48.FbPhaseAlign, 1U);
     NUDDC_EXPECT_EQ(uq48.FeedbackFilterMode, static_cast<uint32_t>(NUDDC_FB_FILTER_ULTRAPURE_2));
-    NUDDC_EXPECT_EQ(uq48.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2));
+    NUDDC_EXPECT_EQ(uq48.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT));
     NUDDC_EXPECT_EQ(uq48.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
     NUDDC_EXPECT_EQ(uq48.RateChangePrerollMs, static_cast<uint16_t>(NUDDC_DEFAULT_PREROLL_MS));
     NUDDC_EXPECT_EQ(uq48.ExtFlags, static_cast<uint16_t>(NUDDC_EXT_REQ_DEFAULT_MASK));
@@ -71,8 +71,11 @@ NUDDC_TEST(PresetParsingAndBuildBounds) {
     BuildPresetTuning(TuningPreset::LowLatency, 48000U, ll);
     BuildPresetTuning(TuningPreset::V334Like, 48000U, v334);
     NUDDC_EXPECT_EQ(bal.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+    NUDDC_EXPECT_EQ(bal.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2));
     NUDDC_EXPECT_EQ(ll.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+    NUDDC_EXPECT_EQ(ll.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_AVX2));
     NUDDC_EXPECT_EQ(v334.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+    NUDDC_EXPECT_EQ(v334.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_AVX2));
     NUDDC_EXPECT_EQ(v334.StartMode, static_cast<uint32_t>(NUDDC_START_ASAP));
     NUDDC_EXPECT_EQ(v334.ZeroCopyMode, 0U);
     NUDDC_EXPECT_EQ(v334.ExtFlags, 0U);

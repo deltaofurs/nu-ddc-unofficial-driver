@@ -54,6 +54,48 @@ inline uint32_t ShmInterlockedOr32(volatile uint32_t* ptr, uint32_t mask) noexce
         _InterlockedOr(reinterpret_cast<volatile long*>(ptr), static_cast<long>(mask)));
 }
 
+// Full StoreLoad barrier executed against a thread-local stack word instead of
+// shared memory (avoids cross-core MESI RFO lock traffic on SHM Page 0 and emits
+// zero SSE2 mfence instructions on both x64 and 32-bit x86).
+inline void ShmStoreLoadFenceStackLocal() noexcept
+{
+#if defined(_M_X64)
+    __faststorefence(); // emits `lock or dword ptr [rsp], 0`
+#else
+    volatile long localFence = 0L;
+    (void)_InterlockedOr(&localFence, 0L); // x86: 0 SSE2 mfence
+#endif
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
+// Single-writer Dekker flag arming helper for Producer.ProducerFlags:
+//   Invariant: while MmcssAudioThread is running, ONLY the audio worker thread writes
+//   Producer.ProducerFlags (kernel only ReadAcquire's; start() writes before worker
+//   resume; stop() writes only after worker join or on worker-thread self-exit).
+//   Publishes (prev | flagBit) via plain Release store + stack-local StoreLoad fence,
+//   eliminating LOCK OR on SHM Page 0 while preserving full Dekker ordering.
+//   Returns the prior flags value before setting flagBit.
+inline uint32_t ShmDekkerSetFlagLockless32(volatile uint32_t* flagsPtr,
+                                           uint32_t flagBit) noexcept
+{
+    const uint32_t prev = *flagsPtr;
+    ShmStoreRelease32(flagsPtr, prev | flagBit);
+    ShmStoreLoadFenceStackLocal();
+    return prev;
+}
+
+// Dynamic safety wait timeout (>= 250 ms or max(4, 2*batchMult) x blockMs, capped at 60 s).
+inline DWORD CalcAsioWaitTimeoutMs(uint32_t blockMs, uint32_t batchMult) noexcept
+{
+    const uint64_t clampedBatch = (batchMult > 30000U)
+        ? 30000ULL
+        : ((batchMult >= 1U) ? static_cast<uint64_t>(batchMult) : 1ULL);
+    const uint64_t mult = (clampedBatch * 2ULL > 4ULL) ? (clampedBatch * 2ULL) : 4ULL;
+    const uint64_t scaled = static_cast<uint64_t>(blockMs) * mult;
+    const uint64_t clamped = (scaled > 60000ULL) ? 60000ULL : scaled;
+    return static_cast<DWORD>((clamped > 250ULL) ? clamped : 250ULL);
+}
+
 inline uint64_t ShmLoadAcquire64(volatile uint64_t* ptr) noexcept
 {
 #if defined(_M_X64)
@@ -762,18 +804,46 @@ public:
 
     void ResetPositionTracking() noexcept;
 
+    struct RunLoopLiveState {
+        uint32_t defaultQueueCount     = 3U;
+        uint32_t lastTuningGen         = 0U;
+        uint32_t lastRequestedCpu      = NUDDC_CPU_UNCHANGED;
+        uint32_t currentAppliedCpu     = 0U;
+        uint32_t lastPackedAsioMode    = 0U;
+        uint32_t lastActiveUrbMs       = 8U;
+        uint32_t lastActiveQueueCount  = 3U;
+        uint32_t lastBatchMult         = 1U;
+        uint32_t effBatchMult          = 1U;
+        uint32_t usbFloor              = 0U;
+        uint32_t targetFill            = 0U;
+        uint32_t lowWaterMark          = 0U;
+        uint32_t lastNotifyThreshold   = 0U;
+        uint32_t blockMs               = 20U;
+        DWORD    waitTimeoutMs         = 250U;
+        uint64_t speedBits             = 0ULL;
+        uint64_t sampleRateBits        = 0ULL;
+        uint64_t lastPrefBufPollTick   = 0ULL;
+        bool     latencyChangedPending = false;
+        bool     tuningGenCheckPrefBuf = false;
+    };
+
     struct CacheLineOffsets {
         size_t running;
         size_t workerThreadId;
         size_t inBufferSwitch;
         size_t blocksDone;
+        size_t liveTuning;
+        size_t asioTime;
         size_t lastReportedSamplePos;
     };
     static constexpr CacheLineOffsets GetCacheLineOffsets() noexcept;
 
 private:
     static DWORD WINAPI ThreadEntryProc(LPVOID param) noexcept;
-    void RunLoop() noexcept;
+    __declspec(noinline) void InitRunLoopCold() noexcept;
+    __declspec(noinline) void SyncLiveTuningCold(uint32_t tuningGen) noexcept;
+    __declspec(noinline) void DispatchPostRefillNotificationsCold() noexcept;
+    __declspec(noinline) bool RunLoop() noexcept;
     void CommitBufferBlock(int32_t doubleBufferIndex) noexcept;
     void ApplyRequestedAffinity(uint32_t requestedCpu,
                                 uint32_t& lastRequestedCpu,
@@ -797,7 +867,12 @@ private:
     StereoInterleaveFn          m_activeInterleaveFn  = nullptr;
     uint64_t                    m_writeFrameIndex     = 0;
     uint64_t                    m_blocksDone          = 0;
-    uint32_t                    m_activeSimdMode      = NUDDC_SIMD_SSE2;
+    uint32_t                    m_activeSimdMode      = NUDDC_SIMD_SSE2_NT;
+
+    // Off-stack cold live-tuning state & reusable ASIOTime buffer (worker-thread-only;
+    // isolated from both the hot commit line and UI-shared m_lastReportedSamplePos line).
+    alignas(64) RunLoopLiveState m_liveTuning{};
+    ASIOTime                     m_asioTime{};
 
     // Monotonic sample position tracking (shared with getSamplePosition; isolated on its
     // own 64B cache line so host UI queries never false-share with audio worker state).
@@ -814,6 +889,8 @@ MmcssAudioThread::GetCacheLineOffsets() noexcept
         offsetof(MmcssAudioThread, m_workerThreadId),
         offsetof(MmcssAudioThread, m_inBufferSwitch),
         offsetof(MmcssAudioThread, m_blocksDone),
+        offsetof(MmcssAudioThread, m_liveTuning),
+        offsetof(MmcssAudioThread, m_asioTime),
         offsetof(MmcssAudioThread, m_lastReportedSamplePos),
     };
 }
@@ -822,6 +899,8 @@ static_assert(alignof(MmcssAudioThread) == 64U,
               "MmcssAudioThread must be 64B-aligned");
 static_assert((MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch % 64U) == 0U,
               "MmcssAudioThread::m_inBufferSwitch must be 64B cache-line aligned");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().liveTuning % 64U) == 0U,
+              "MmcssAudioThread::m_liveTuning must be 64B cache-line aligned");
 static_assert((MmcssAudioThread::GetCacheLineOffsets().running / 64U) !=
               (MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch / 64U),
               "MmcssAudioThread::m_running and m_inBufferSwitch must be on distinct 64B cache lines");
@@ -831,6 +910,15 @@ static_assert((MmcssAudioThread::GetCacheLineOffsets().workerThreadId / 64U) !=
 static_assert((MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch / 64U) ==
               (MmcssAudioThread::GetCacheLineOffsets().blocksDone / 64U),
               "MmcssAudioThread worker-owned state must share one 64B cache line");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().blocksDone / 64U) !=
+              (MmcssAudioThread::GetCacheLineOffsets().liveTuning / 64U),
+              "MmcssAudioThread hot commit state and m_liveTuning must be on distinct 64B cache lines");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().liveTuning / 64U) !=
+              (MmcssAudioThread::GetCacheLineOffsets().lastReportedSamplePos / 64U),
+              "MmcssAudioThread::m_liveTuning and m_lastReportedSamplePos must be on distinct 64B cache lines");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().asioTime / 64U) !=
+              (MmcssAudioThread::GetCacheLineOffsets().lastReportedSamplePos / 64U),
+              "MmcssAudioThread::m_asioTime and m_lastReportedSamplePos must be on distinct 64B cache lines");
 static_assert((MmcssAudioThread::GetCacheLineOffsets().blocksDone / 64U) !=
               (MmcssAudioThread::GetCacheLineOffsets().lastReportedSamplePos / 64U),
               "MmcssAudioThread worker state and m_lastReportedSamplePos must be on distinct 64B cache lines");

@@ -629,7 +629,7 @@ NUDDC_TEST(RateAdaptiveAutoClampingAndNewDefaults) {
     NUDDC_EXPECT_EQ(t.FeedbackFilterMode, static_cast<uint32_t>(NUDDC_FB_FILTER_ULTRAPURE_2));
     NUDDC_EXPECT_EQ(t.FeedbackIirShiftK, 6U);
     NUDDC_EXPECT_EQ(t.EffectiveIirShiftK, 6U);
-    NUDDC_EXPECT_EQ(t.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2));
+    NUDDC_EXPECT_EQ(t.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT));
     NUDDC_EXPECT_EQ(t.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
     NUDDC_EXPECT_EQ(t.RateChangePrerollMs, static_cast<uint16_t>(NUDDC_DEFAULT_PREROLL_MS));
     NUDDC_EXPECT_EQ(t.ExtFlags, static_cast<uint16_t>(NUDDC_EXT_REQ_DEFAULT_MASK));
@@ -778,7 +778,7 @@ NUDDC_TEST(RateAdaptiveAutoClampingAndNewDefaults) {
     NUDDC_EXPECT_EQ(t.ZeroCopyMode, 1U);
     NUDDC_EXPECT_EQ(t.FbPhaseAlign, 1U);
     NUDDC_EXPECT_EQ(t.FeedbackFilterMode, static_cast<uint32_t>(NUDDC_FB_FILTER_ULTRAPURE_2));
-    NUDDC_EXPECT_EQ(t.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2));
+    NUDDC_EXPECT_EQ(t.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT));
     NUDDC_EXPECT_EQ(t.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
     NUDDC_EXPECT_NE((t.ClampedFlags & NUDDC_CLAMP_URB_MS), 0U);
     NUDDC_EXPECT_NE((t.ClampedFlags & NUDDC_CLAMP_QUEUE_COUNT), 0U);
@@ -2814,10 +2814,10 @@ NUDDC_TEST(V19TuningClampAndPersistedBatchAndNoSimdNt) {
         NUDDC_EXPECT_EQ((t.ExtFlags & NUDDC_EXT_STAT_MASK), 0U);
         NUDDC_EXPECT_EQ((t.ExtFlags & NUDDC_EXT_REQ_DEFAULT_MASK), NUDDC_EXT_REQ_DEFAULT_MASK);
 
-        /* Out-of-range SIMD (5) falls back to NUDDC_SIMD_SSE2 */
+        /* Out-of-range SIMD (5) falls back to NUDDC_SIMD_SSE2_NT */
         t.AsioSimdMode = 5U;
         NuddcTuningApplyClamp(&t, 48000U);
-        NUDDC_EXPECT_EQ(t.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2));
+        NUDDC_EXPECT_EQ(t.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT));
     }
 
     /* 2. PersistedTuningV1 preserves NUDDC_SIMD_NOSIMD_NT (4) and Batch Refill (bits 6..7)
@@ -3464,7 +3464,7 @@ NUDDC_TEST(PersistedTuningV1OutOfRangeNormalizationAndWasapi3msFloor) {
         NUDDC_EXPECT_EQ(dst.EffectiveFbUrbMs, 4U);
         NUDDC_EXPECT_EQ(dst.FbPhaseAlign, 1U);
         NUDDC_EXPECT_EQ(dst.FeedbackFilterMode, static_cast<uint32_t>(NUDDC_FB_FILTER_ULTRAPURE_2));
-        NUDDC_EXPECT_EQ(dst.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2));
+        NUDDC_EXPECT_EQ(dst.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT));
         NUDDC_EXPECT_EQ(dst.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
         NUDDC_EXPECT_EQ(dst.DebugEp0PollMs, 0U);
         NUDDC_EXPECT_EQ(dst.RateChangePrerollMs, static_cast<uint16_t>(NUDDC_MAX_PREROLL_MS));
@@ -3571,6 +3571,52 @@ NUDDC_TEST(PersistedTuningV1OutOfRangeNormalizationAndWasapi3msFloor) {
         NUDDC_EXPECT_EQ(dev.active.EffectiveQueueCount, 3U);
         NUDDC_EXPECT_EQ(dev.active.RateChangePrerollMs, static_cast<uint16_t>(NUDDC_DEFAULT_PREROLL_MS));
         NUDDC_EXPECT_EQ(dev.active.ClampedFlags, 0U);
+    }
+}
+
+NUDDC_TEST(V122_OutBoundsSpectreMask64Boundaries) {
+    /* Verify 64-bit overflow-proof Spectre-V1 bounds mask across all edge cases */
+    const uint32_t kValid = 0xFFFFFFFFU;
+    const uint32_t kOob   = 0U;
+
+    /* 1. Standard DMA buffer (1024 frames = 8192 B), ring cap 65536 -> effective bound = 1024 */
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0U, 8192U, 65536U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(1U, 8192U, 65536U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(1023U, 8192U, 65536U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(1024U, 8192U, 65536U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(1025U, 8192U, 65536U), kOob);
+
+    /* 2. 32-bit multiply wraparound boundary: 0x20000000U * 8U == 0 in 32-bit MUST be rejected */
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0x20000000U, 8192U, 0xFFFFFFFFU), kOob);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0x20000001U, 8192U, 0xFFFFFFFFU), kOob);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0xFFFFFFFFU, 8192U, 0xFFFFFFFFU), kOob);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0x20000000U, 0xFFFFFFFFU, 0xFFFFFFFFU), kOob);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0x1FFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU), kOob);
+
+    /* 3. Tight maxFramesLimit < dmaMaxFrames (ASIO ring cap smaller than DMA buffer) */
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0U, 65536U, 512U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(511U, 65536U, 512U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(512U, 65536U, 512U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(513U, 65536U, 512U), kOob);
+
+    /* 4. Zero & sub-frame DMA buffer sizes (0..7 bytes => 0 max frames) */
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0U, 0U, 1024U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(1U, 0U, 1024U), kOob);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0U, 7U, 1024U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(1U, 7U, 1024U), kOob);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(1U, 8U, 1024U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(2U, 8U, 1024U), kOob);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(0U, 8192U, 0U), kValid);
+    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(1U, 8192U, 0U), kOob);
+
+    /* 5. Masked value always clamps OOB totalFrames strictly to 0 */
+    {
+        uint32_t tf = 0x20000000U;
+        uint32_t mask = NuddcOutBoundsSpectreMask64(tf, 8192U, 16384U);
+        tf &= mask;
+        NUDDC_EXPECT_EQ(mask, 0U);
+        NUDDC_EXPECT_EQ(tf, 0U);
     }
 }
 

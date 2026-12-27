@@ -333,7 +333,7 @@ struct PanelWatcherContext {
 // =========================================================================
 
 NuddcAsioDriver::NuddcAsioDriver() noexcept
-    : m_interleaveFn(ResolvePcmS32InterleaverForMode(NUDDC_SIMD_SSE2))
+    : m_interleaveFn(ResolvePcmS32InterleaverForMode(NUDDC_SIMD_SSE2_NT))
 {
     InitializeCriticalSection(&m_lifecycleLock);
     m_channelActive[0].store(false, std::memory_order_relaxed);

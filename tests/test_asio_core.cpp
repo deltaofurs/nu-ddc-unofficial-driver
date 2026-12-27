@@ -3788,4 +3788,138 @@ NUDDC_TEST(AuditFixes_ExternalRunningFlagStartupRaceAndQpcEdgeCases) {
     }
 }
 
+NUDDC_TEST(V122_LocklessDekkerWaitTimeoutSyncColdAndCacheLineIsolation) {
+    /* 1. ShmDekkerSetFlagLockless32 sets target bit, preserves existing bits, and returns prior flags */
+    {
+        alignas(64) volatile uint32_t flags = NUDDC_PROD_FLAG_PRIMED;
+        const uint32_t prev = ShmDekkerSetFlagLockless32(&flags, NUDDC_PROD_FLAG_WAITING);
+        NUDDC_EXPECT_EQ(prev, static_cast<uint32_t>(NUDDC_PROD_FLAG_PRIMED));
+        NUDDC_EXPECT_EQ(ShmLoadAcquire32(&flags),
+                        static_cast<uint32_t>(NUDDC_PROD_FLAG_PRIMED | NUDDC_PROD_FLAG_WAITING));
+
+        const uint32_t prev2 = ShmDekkerSetFlagLockless32(&flags, NUDDC_PROD_FLAG_WAITING);
+        NUDDC_EXPECT_EQ(prev2, static_cast<uint32_t>(NUDDC_PROD_FLAG_PRIMED | NUDDC_PROD_FLAG_WAITING));
+        ShmStoreRelease32(&flags, prev & ~NUDDC_PROD_FLAG_WAITING);
+        NUDDC_EXPECT_EQ(ShmLoadAcquire32(&flags), static_cast<uint32_t>(NUDDC_PROD_FLAG_PRIMED));
+    }
+
+    /* 2. CalcAsioWaitTimeoutMs floor (250 ms), scaling, zero-batch clamp, and 60 s cap */
+    {
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(0U, 0U), static_cast<DWORD>(250U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(20U, 1U), static_cast<DWORD>(250U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(20U, 2U), static_cast<DWORD>(250U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(100U, 1U), static_cast<DWORD>(400U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(100U, 2U), static_cast<DWORD>(400U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(100U, 4U), static_cast<DWORD>(800U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(100U, 8U), static_cast<DWORD>(1600U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(20000U, 8U), static_cast<DWORD>(60000U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(100U, 0x80000000U), static_cast<DWORD>(60000U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(0xFFFFFFFFU, 0xFFFFFFFFU), static_cast<DWORD>(60000U));
+        NUDDC_EXPECT_EQ(CalcAsioWaitTimeoutMs(0U, 0xFFFFFFFFU), static_cast<DWORD>(250U));
+    }
+
+    /* 3. Verify 64B cache-line isolation of m_liveTuning & m_asioTime vs hot commit & UI position lines */
+    {
+        constexpr auto off = MmcssAudioThread::GetCacheLineOffsets();
+        NUDDC_EXPECT_EQ((off.inBufferSwitch % 64U), static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ((off.liveTuning % 64U), static_cast<size_t>(0U));
+        NUDDC_EXPECT_NE((off.inBufferSwitch / 64U), (off.liveTuning / 64U));
+        NUDDC_EXPECT_NE((off.blocksDone / 64U), (off.liveTuning / 64U));
+        NUDDC_EXPECT_NE((off.liveTuning / 64U), (off.lastReportedSamplePos / 64U));
+        NUDDC_EXPECT_NE((off.asioTime / 64U), (off.lastReportedSamplePos / 64U));
+    }
+
+    /* 4. Live SyncLiveTuningCold verification: SIMD/Batch/URB updates & latency notification fire cleanly */
+    {
+        TestShm shm;
+        NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+        HANDLE hNotify = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        NUDDC_ASSERT_TRUE(hNotify != nullptr);
+
+        ShmStoreRelease32(&shm.hdr->Producer.ProducerFlags, NUDDC_PROD_FLAG_PRIMED);
+        ShmStoreRelease32(&shm.hdr->Consumer.StreamState, NUDDC_STATE_RUNNING);
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveUrbMs, 8U);
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveQueueCount, 3U);
+        ShmStoreRelease32(&shm.hdr->Consumer.RequestedAsioCpu, NUDDC_CPU_UNCHANGED);
+        ShmStoreRelease32(&shm.hdr->Consumer.RequestedSimdMode,
+                          NUDDC_SHM_PACK_ASIO_MODE(NUDDC_SIMD_SSE2_NT, 0U));
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 1U);
+
+        int32_t ch0[2][256]{};
+        int32_t ch1[2][256]{};
+        MmcssAudioThread worker;
+        LiveHostFixture fx{};
+        fx.thread      = &worker;
+        fx.blockFrames = 256U;
+        fx.ch0[0]      = ch0[0];
+        fx.ch0[1]      = ch0[1];
+        fx.ch1[0]      = ch1[0];
+        fx.ch1[1]      = ch1[1];
+        g_liveFixture  = &fx;
+
+        MmcssThreadConfig cfg{};
+        cfg.shmHeader              = shm.hdr;
+        cfg.ringBase               = shm.ring;
+        cfg.ringCapacityFrames     = NUDDC_RING_CAPACITY_FRAMES;
+        cfg.asioBufferFrames       = 256U;
+        cfg.sampleRateHz           = 48000U;
+        cfg.initialUrbMs           = 8U;
+        cfg.initialQueueCount      = 3U;
+        cfg.hNotifyEvent           = hNotify;
+        cfg.interleaveFn           = ResolvePcmS32InterleaverForMode(NUDDC_SIMD_SSE2_NT);
+        cfg.notifyLatenciesChanged = true;
+        cfg.channelBuffers[0][0]   = ch0[0];
+        cfg.channelBuffers[0][1]   = ch0[1];
+        cfg.channelBuffers[1][0]   = ch1[0];
+        cfg.channelBuffers[1][1]   = ch1[1];
+        cfg.callbacks.bufferSwitch = &MockBufferSwitch;
+        cfg.onLatenciesChanged     = [](void* ctx, MmcssThreadConfig::AsioMessageFn) noexcept {
+            auto* f = static_cast<LiveHostFixture*>(ctx);
+            if (f != nullptr) {
+                f->latenciesChangedReceived.fetch_add(1U, std::memory_order_release);
+            }
+        };
+        cfg.latenciesChangedCtx    = &fx;
+
+        NUDDC_ASSERT_TRUE(worker.Start(cfg));
+
+        const uint64_t tArm = GetTickCount64();
+        while ((ShmLoadAcquire32(&shm.hdr->Producer.ProducerFlags) & NUDDC_PROD_FLAG_WAITING) == 0U &&
+               (GetTickCount64() - tArm) < 2000ULL) {
+            Sleep(1U);
+        }
+        NUDDC_EXPECT_NE((ShmLoadAcquire32(&shm.hdr->Producer.ProducerFlags) & NUDDC_PROD_FLAG_WAITING), 0U);
+        NUDDC_EXPECT_NE((ShmLoadAcquire32(&shm.hdr->Producer.ProducerFlags) & NUDDC_PROD_FLAG_PRIMED), 0U);
+
+        /* Trigger SyncLiveTuningCold via ActiveTuningGen bump: 16ms / Q4 / NOSIMD_NT / Batch 2x */
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveUrbMs, 16U);
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveQueueCount, 4U);
+        ShmStoreRelease32(&shm.hdr->Consumer.RequestedSimdMode,
+                          NUDDC_SHM_PACK_ASIO_MODE(NUDDC_SIMD_NOSIMD_NT, 1U));
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 2U);
+        SetEvent(hNotify);
+
+        const uint32_t expectedEffBatch = ComputeEffectiveAsioBatchMultiplier(
+            256U, 16U, 48000U, NUDDC_RING_CAPACITY_FRAMES, 4U, 2U);
+        const uint32_t expectedFloor = ComputeUsbSafetyFloorFrames(16U, 48000U, 4U);
+        const uint32_t expectedTarget = ComputeTargetRingFill(
+            256U, 16U, 48000U, NUDDC_RING_CAPACITY_FRAMES, 4U, expectedEffBatch);
+        const uint32_t expectedLow = ComputeNotifyLowWaterMark(
+            expectedTarget, 256U, expectedEffBatch, expectedFloor);
+
+        const uint64_t tSync = GetTickCount64();
+        while ((ShmLoadAcquire32(&shm.hdr->Producer.NotifyThreshold) != expectedLow ||
+                fx.latenciesChangedReceived.load(std::memory_order_acquire) == 0U) &&
+               (GetTickCount64() - tSync) < 2000ULL) {
+            Sleep(1U);
+        }
+        NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.NotifyThreshold), expectedLow);
+        NUDDC_EXPECT_GE(fx.latenciesChangedReceived.load(std::memory_order_acquire), 1U);
+
+        worker.Stop();
+        g_liveFixture = nullptr;
+        CloseHandle(hNotify);
+    }
+}
+
 NUDDC_TEST_MAIN("test_asio_core")

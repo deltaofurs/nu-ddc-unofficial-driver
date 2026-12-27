@@ -347,6 +347,23 @@ NUDDC_FORCEINLINE uint32_t NuddcFbUrbMsToPoolIndex(uint32_t fbUrbMs)
     }
 }
 
+/*
+ * 64-bit overflow-proof Spectre-V1 bounds mask for Isoch OUT frame counts.
+ * Returns 0xFFFFFFFFU when totalFrames <= min(dmaBufBytes / 8, maxFramesLimit),
+ * else 0U. Uses data-dependent arithmetic masking so /Qspectre emits 0 lfence
+ * inside hot NuddcPrepareOutSlotLocked while clamping speculative OOB reads to 0.
+ */
+NUDDC_FORCEINLINE uint32_t NuddcOutBoundsSpectreMask64(
+    uint32_t totalFrames,
+    uint32_t dmaBufBytes,
+    uint32_t maxFramesLimit)
+{
+    uint32_t dmaMaxFrames = dmaBufBytes / NUDDC_FRAME_STRIDE_BYTES;
+    uint32_t bound        = (dmaMaxFrames < maxFramesLimit) ? dmaMaxFrames : maxFramesLimit;
+    uint64_t oobBit       = ((uint64_t)bound - (uint64_t)totalFrames) >> 63;
+    return (uint32_t)oobBit - 1U;
+}
+
 #if defined(_KERNEL_MODE) && defined(ALLOC_PRAGMA)
 #pragma code_seg("PAGE")
 #endif
@@ -391,7 +408,7 @@ static __inline void NuddcTuningApplyClamp(NUDDC_TUNING_PARAMS* p, uint32_t samp
                           : NUDDC_FB_FILTER_ULTRAPURE_2;
     p->AsioSimdMode       = (p->AsioSimdMode <= NUDDC_SIMD_NOSIMD_NT)
                           ? p->AsioSimdMode
-                          : NUDDC_SIMD_SSE2;
+                          : NUDDC_SIMD_SSE2_NT;
     p->TelemetryMode      = (p->TelemetryMode <= NUDDC_TELEM_FULL)
                           ? p->TelemetryMode
                           : NUDDC_TELEM_SILENT;
@@ -725,7 +742,7 @@ static __inline void NuddcTuningInitDefaults(NUDDC_TUNING_PARAMS* out, uint32_t 
     out->FbUrbMs             = NUDDC_FB_URB_MS_AUTO;
     out->FbPhaseAlign        = 1U;
     out->FeedbackFilterMode  = NUDDC_FB_FILTER_ULTRAPURE_2;
-    out->AsioSimdMode        = NUDDC_SIMD_SSE2;
+    out->AsioSimdMode        = NUDDC_SIMD_SSE2_NT;
     out->TelemetryMode       = NUDDC_TELEM_SILENT;
     out->TuningGeneration    = 1U;
     out->RateChangePrerollMs = (uint16_t)NUDDC_DEFAULT_PREROLL_MS;

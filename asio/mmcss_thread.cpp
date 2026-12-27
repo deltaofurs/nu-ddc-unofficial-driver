@@ -666,7 +666,7 @@ bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
     m_activeInterleaveFn  = config.interleaveFn;
     m_writeFrameIndex     = config.initialWriteFrameIndex;
     m_blocksDone          = 0ULL;
-    m_activeSimdMode      = NUDDC_SIMD_SSE2;
+    m_activeSimdMode      = NUDDC_SIMD_SSE2_NT;
     m_pendingBufferIndex  = 0;
     m_inBufferSwitch      = false;
     m_blockCommitted      = true;
@@ -1019,10 +1019,229 @@ void MmcssAudioThread::ApplyRequestedAffinity(uint32_t requestedCpu,
         : requestedCpu;
 
     uint32_t appliedCpu = currentAppliedCpu;
-    if (ApplyThreadCpuAffinity(GetCurrentThread(), targetCpu, appliedCpu) ||
-        appliedCpu != currentAppliedCpu) {
+    const bool pinned = ApplyThreadCpuAffinity(GetCurrentThread(), targetCpu, appliedCpu);
+    if (!pinned && appliedCpu == 0xFFFFFFFFU) {
+        appliedCpu = GetCurrentProcessorNumber();
+    }
+    if (pinned || appliedCpu != currentAppliedCpu) {
         currentAppliedCpu = appliedCpu;
         ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
+    }
+}
+
+__declspec(noinline) void MmcssAudioThread::InitRunLoopCold() noexcept
+{
+    RunLoopLiveState& st = m_liveTuning;
+    st = RunLoopLiveState{};
+
+    // 1. Capture ActiveTuningGen FIRST with acquire semantics BEFORE reading any tuning
+    //    field so a concurrent startup SET_TUNING_LIVE cannot slip past SyncLiveTuningCold().
+    st.lastTuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+
+    // 2. Apply initial target CPU affinity (public default: auto / OS scheduler).
+    //    When auto (NUDDC_CPU_UNCHANGED) and not pre-pinned in Start(), leave OS/host
+    //    affinity and CPU Sets untouched (zero syscalls). If Start() pre-pinned and a
+    //    concurrent live update switched back to auto before entry, unpin cleanly.
+    st.lastRequestedCpu = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
+    const uint32_t initialTargetCpu = (st.lastRequestedCpu == NUDDC_CPU_UNCHANGED)
+        ? NUDDC_DEFAULT_ASIO_CPU
+        : st.lastRequestedCpu;
+    st.currentAppliedCpu = GetCurrentProcessorNumber();
+
+    if (initialTargetCpu != NUDDC_CPU_UNCHANGED || m_prePinnedOnStart) {
+        if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, st.currentAppliedCpu)) {
+            // Fallback if target CPU exceeds logical CPU count or is blocked by process mask.
+            st.currentAppliedCpu = GetCurrentProcessorNumber();
+        }
+    }
+    ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, st.currentAppliedCpu);
+
+    // 3. Select initial SIMD interleave kernel and ASIO batch refill multiplier
+    //    from packed Consumer.RequestedSimdMode.
+    st.lastPackedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
+    const uint32_t initSimdMode = NUDDC_SHM_UNPACK_SIMD_MODE(st.lastPackedAsioMode);
+    const uint32_t activeBatchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(
+        NUDDC_SHM_UNPACK_BATCH_CODE(st.lastPackedAsioMode));
+
+    m_activeSimdMode     = initSimdMode;
+    m_activeInterleaveFn = ResolvePcmS32InterleaverForMode(initSimdMode);
+
+    // 4. Cache ActiveUrbMs / ActiveQueueCount / batchMult / targetFill / lowWaterMark
+    //    so steady-state wakeups execute zero 64-bit divisions.
+    st.defaultQueueCount =
+        (m_cfg.initialQueueCount >= NUDDC_MIN_QUEUE_COUNT && m_cfg.initialQueueCount <= NUDDC_MAX_QUEUE_COUNT)
+            ? m_cfg.initialQueueCount
+            : 3U;
+    uint32_t activeUrbMs = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
+    if (activeUrbMs < NUDDC_MIN_URB_MS || activeUrbMs > NUDDC_MAX_URB_MS) {
+        activeUrbMs = m_cfg.initialUrbMs;
+    }
+    uint32_t activeQueueCount = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
+    if (activeQueueCount < NUDDC_MIN_QUEUE_COUNT || activeQueueCount > NUDDC_MAX_QUEUE_COUNT) {
+        activeQueueCount = st.defaultQueueCount;
+    }
+
+    st.lastActiveUrbMs      = activeUrbMs;
+    st.lastActiveQueueCount = activeQueueCount;
+    st.lastBatchMult        = activeBatchMult;
+    st.effBatchMult         = ComputeEffectiveAsioBatchMultiplier(m_cfg.asioBufferFrames,
+                                                                  activeUrbMs,
+                                                                  m_cfg.sampleRateHz,
+                                                                  m_cfg.ringCapacityFrames,
+                                                                  activeQueueCount,
+                                                                  activeBatchMult);
+    st.usbFloor             = ComputeUsbSafetyFloorFrames(activeUrbMs,
+                                                          m_cfg.sampleRateHz,
+                                                          activeQueueCount);
+    st.targetFill           = ComputeTargetRingFill(m_cfg.asioBufferFrames,
+                                                    activeUrbMs,
+                                                    m_cfg.sampleRateHz,
+                                                    m_cfg.ringCapacityFrames,
+                                                    activeQueueCount,
+                                                    st.effBatchMult);
+    st.lowWaterMark         = ComputeNotifyLowWaterMark(st.targetFill,
+                                                        m_cfg.asioBufferFrames,
+                                                        st.effBatchMult,
+                                                        st.usbFloor);
+    st.lastNotifyThreshold  = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.NotifyThreshold);
+    if (st.lowWaterMark != st.lastNotifyThreshold) {
+        st.lastNotifyThreshold = st.lowWaterMark;
+        ShmStoreRelease32(&m_cfg.shmHeader->Producer.NotifyThreshold, st.lowWaterMark);
+    }
+
+    st.blockMs = (m_cfg.sampleRateHz > 0U)
+        ? static_cast<uint32_t>((static_cast<uint64_t>(m_cfg.asioBufferFrames) * 1000ULL) /
+                                static_cast<uint64_t>(m_cfg.sampleRateHz))
+        : 20U;
+    st.waitTimeoutMs         = CalcAsioWaitTimeoutMs(st.blockMs, st.effBatchMult);
+    st.latencyChangedPending = false;
+    st.tuningGenCheckPrefBuf = false;
+    st.lastPrefBufPollTick   = GetTickCount64();
+
+    // 5. Prepare off-stack ASIOTime and pre-encoded IEEE-754 integer bit patterns ONCE
+    //    outside RunLoop() so steady-state bufferSwitchTimeInfo uses zero XMM on x64.
+    std::memset(&m_asioTime, 0, sizeof(m_asioTime));
+    const double one   = 1.0;
+    const double srDbl = static_cast<double>(m_cfg.sampleRateHz);
+    std::memcpy(&st.speedBits, &one, sizeof(st.speedBits));
+    std::memcpy(&st.sampleRateBits, &srDbl, sizeof(st.sampleRateBits));
+    std::memcpy(&m_asioTime.timeInfo.speed, &st.speedBits, sizeof(st.speedBits));
+    std::memcpy(&m_asioTime.timeInfo.sampleRate, &st.sampleRateBits, sizeof(st.sampleRateBits));
+}
+
+__declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGen) noexcept
+{
+    RunLoopLiveState& st = m_liveTuning;
+    const bool genAdvanced = (tuningGen != 0U && tuningGen != st.lastTuningGen);
+    const uint32_t activeUrbRaw   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
+    const uint32_t activeQueueRaw = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
+    const uint32_t requestedCpu   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
+    const uint32_t packedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
+
+    const uint32_t curUrbMs =
+        (activeUrbRaw >= NUDDC_MIN_URB_MS && activeUrbRaw <= NUDDC_MAX_URB_MS)
+            ? activeUrbRaw
+            : m_cfg.initialUrbMs;
+    const uint32_t curQueueCount =
+        (activeQueueRaw >= NUDDC_MIN_QUEUE_COUNT && activeQueueRaw <= NUDDC_MAX_QUEUE_COUNT)
+            ? activeQueueRaw
+            : st.defaultQueueCount;
+
+    st.lastTuningGen = tuningGen;
+    if (genAdvanced) {
+        st.tuningGenCheckPrefBuf = true;
+    }
+    if (curUrbMs == st.lastActiveUrbMs &&
+        curQueueCount == st.lastActiveQueueCount &&
+        requestedCpu == st.lastRequestedCpu &&
+        packedAsioMode == st.lastPackedAsioMode) {
+        return;
+    }
+
+    if (requestedCpu != st.lastRequestedCpu) {
+        ApplyRequestedAffinity(requestedCpu, st.lastRequestedCpu, st.currentAppliedCpu);
+    }
+
+    uint32_t curBatchMult = st.lastBatchMult;
+    if (packedAsioMode != st.lastPackedAsioMode) {
+        st.lastPackedAsioMode = packedAsioMode;
+
+        const uint32_t newSimdMode = NUDDC_SHM_UNPACK_SIMD_MODE(packedAsioMode);
+        if (newSimdMode != m_activeSimdMode) {
+            m_activeSimdMode     = newSimdMode;
+            m_activeInterleaveFn = ResolvePcmS32InterleaverForMode(newSimdMode);
+        }
+
+        curBatchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(
+            NUDDC_SHM_UNPACK_BATCH_CODE(packedAsioMode));
+    }
+
+    if (curUrbMs != st.lastActiveUrbMs ||
+        curQueueCount != st.lastActiveQueueCount ||
+        curBatchMult != st.lastBatchMult) {
+        const uint32_t prevUrbMs      = st.lastActiveUrbMs;
+        const uint32_t prevQueueCount = st.lastActiveQueueCount;
+        const uint32_t prevEffBatch   = st.effBatchMult;
+        const uint32_t prevTargetFill = st.targetFill;
+        const uint32_t prevLowWater   = st.lowWaterMark;
+
+        st.lastActiveUrbMs      = curUrbMs;
+        st.lastActiveQueueCount = curQueueCount;
+        st.lastBatchMult        = curBatchMult;
+        st.effBatchMult         = ComputeEffectiveAsioBatchMultiplier(m_cfg.asioBufferFrames,
+                                                                      curUrbMs,
+                                                                      m_cfg.sampleRateHz,
+                                                                      m_cfg.ringCapacityFrames,
+                                                                      curQueueCount,
+                                                                      curBatchMult);
+        st.usbFloor             = ComputeUsbSafetyFloorFrames(curUrbMs,
+                                                              m_cfg.sampleRateHz,
+                                                              curQueueCount);
+        st.targetFill           = ComputeTargetRingFill(m_cfg.asioBufferFrames,
+                                                        curUrbMs,
+                                                        m_cfg.sampleRateHz,
+                                                        m_cfg.ringCapacityFrames,
+                                                        curQueueCount,
+                                                        st.effBatchMult);
+        st.lowWaterMark         = ComputeNotifyLowWaterMark(st.targetFill,
+                                                            m_cfg.asioBufferFrames,
+                                                            st.effBatchMult,
+                                                            st.usbFloor);
+        st.waitTimeoutMs        = CalcAsioWaitTimeoutMs(st.blockMs, st.effBatchMult);
+        if (st.lowWaterMark != st.lastNotifyThreshold) {
+            st.lastNotifyThreshold = st.lowWaterMark;
+            ShmStoreRelease32(&m_cfg.shmHeader->Producer.NotifyThreshold, st.lowWaterMark);
+        }
+        if (curUrbMs != prevUrbMs ||
+            curQueueCount != prevQueueCount ||
+            st.effBatchMult != prevEffBatch ||
+            st.targetFill != prevTargetFill ||
+            st.lowWaterMark != prevLowWater) {
+            st.latencyChangedPending = true;
+        }
+    }
+}
+
+__declspec(noinline) void MmcssAudioThread::DispatchPostRefillNotificationsCold() noexcept
+{
+    RunLoopLiveState& st = m_liveTuning;
+    if (st.latencyChangedPending) {
+        st.latencyChangedPending = false;
+        if (m_cfg.notifyLatenciesChanged) {
+            if (m_cfg.onLatenciesChanged != nullptr) {
+                m_cfg.onLatenciesChanged(m_cfg.latenciesChangedCtx, m_cfg.callbacks.asioMessage);
+            } else if (m_cfg.callbacks.asioMessage != nullptr) {
+                LaunchStandaloneAsyncAsioMessage(m_cfg.callbacks.asioMessage, kAsioLatenciesChanged);
+            }
+        }
+    }
+    if (m_cfg.onCheckPrefBufChange != nullptr) {
+        const uint64_t nowTick = GetTickCount64();
+        if (st.tuningGenCheckPrefBuf || (nowTick - st.lastPrefBufPollTick) >= 1000ULL) {
+            st.tuningGenCheckPrefBuf = false;
+            st.lastPrefBufPollTick   = nowTick;
+            (void)m_cfg.onCheckPrefBufChange(m_cfg.prefBufCheckCtx);
+        }
     }
 }
 
@@ -1036,21 +1255,7 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
     const MmcssThreadConfig::WorkerExitFinalFn exitFinalFn  = self->m_cfg.onWorkerExitFinal;
     void* const                                exitFinalCtx = self->m_cfg.workerExitCtx;
 
-    self->RunLoop();
-
-    // Clear worker TID BEFORE invoking exitFinalFn and NEVER touch `self` afterwards:
-    // exitFinalFn may destroy the owning NuddcAsioDriver and call FreeLibraryAndExitThread.
-    self->m_workerThreadId.store(0U, std::memory_order_release);
-
-    if (exitFinalFn != nullptr) {
-        exitFinalFn(exitFinalCtx);
-    }
-    return 0;
-}
-
-void MmcssAudioThread::RunLoop() noexcept
-{
-    m_workerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    self->m_workerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
     // 1. Elevate to MMCSS "Pro Audio" + AVRT_PRIORITY_CRITICAL (never calling timeBeginPeriod),
     //    and disable Windows dynamic priority boosting for strictly deterministic scheduling.
@@ -1069,227 +1274,46 @@ void MmcssAudioThread::RunLoop() noexcept
     PreTouchWorkerStackPages();
     ScopedPlaybackProcessQos processQosGuard(GetGlobalPlaybackProcessQos());
 
-    // 2. Capture ActiveTuningGen FIRST with acquire semantics BEFORE reading any tuning
-    //    field so a concurrent startup SET_TUNING_LIVE cannot slip past syncLiveTuning().
-    uint32_t lastTuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+    // Initialize off-stack tuning & ASIOTime state before entering the pure hot RunLoop().
+    self->InitRunLoopCold();
+    const bool kernelAbortedUnexpectedly = self->RunLoop();
 
-    // 3. Apply initial target CPU affinity (public default: auto / OS scheduler).
-    //    When auto (NUDDC_CPU_UNCHANGED) and not pre-pinned in Start(), leave OS/host
-    //    affinity and CPU Sets untouched (zero syscalls). If Start() pre-pinned and a
-    //    concurrent live update switched back to auto before RunLoop() entered, unpin cleanly.
-    uint32_t lastRequestedCpu  = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
-    uint32_t initialTargetCpu  = (lastRequestedCpu == NUDDC_CPU_UNCHANGED)
-        ? NUDDC_DEFAULT_ASIO_CPU
-        : lastRequestedCpu;
-    uint32_t currentAppliedCpu = GetCurrentProcessorNumber();
+    self->m_inBufferSwitch = false;
+    self->m_blockCommitted = true;
+    if (hAvrt != nullptr) {
+        AvRevertMmThreadCharacteristics(hAvrt);
+    }
+    processQosGuard.ReleaseNow();
 
-    if (initialTargetCpu != NUDDC_CPU_UNCHANGED || m_prePinnedOnStart) {
-        if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, currentAppliedCpu)) {
-            // Fallback if target CPU exceeds logical CPU count or is blocked by process mask.
-            currentAppliedCpu = GetCurrentProcessorNumber();
+    const bool wasRunning = self->m_running.exchange(false, std::memory_order_acq_rel);
+    if (kernelAbortedUnexpectedly && wasRunning) {
+        // NEVER invoke callbacks.asioMessage(kAsioResetRequest) synchronously on the worker thread.
+        // Dispatch asynchronously on a detached notifier thread and exit ThreadEntryProc immediately.
+        if (self->m_cfg.onUnexpectedKernelStop != nullptr) {
+            self->m_cfg.onUnexpectedKernelStop(self->m_cfg.unexpectedStopCtx,
+                                               self->m_cfg.callbacks.asioMessage);
+        } else if (self->m_cfg.callbacks.asioMessage != nullptr) {
+            LaunchStandaloneAsyncAsioMessage(self->m_cfg.callbacks.asioMessage, kAsioResetRequest);
         }
     }
-    ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
 
-    // 4. Select initial SIMD interleave kernel and ASIO batch refill multiplier
-    //    from packed Consumer.RequestedSimdMode.
-    uint32_t lastPackedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
-    uint32_t initSimdMode       = NUDDC_SHM_UNPACK_SIMD_MODE(lastPackedAsioMode);
-    uint32_t activeBatchMult    = NUDDC_ASIO_BATCH_CODE_TO_MULT(
-        NUDDC_SHM_UNPACK_BATCH_CODE(lastPackedAsioMode));
+    // Clear worker TID BEFORE invoking exitFinalFn and NEVER touch `self` afterwards:
+    // exitFinalFn may destroy the owning NuddcAsioDriver and call FreeLibraryAndExitThread.
+    self->m_workerThreadId.store(0U, std::memory_order_release);
 
-    m_activeSimdMode     = initSimdMode;
-    m_activeInterleaveFn = ResolvePcmS32InterleaverForMode(initSimdMode);
-
-    // 5. Cache ActiveUrbMs / ActiveQueueCount / batchMult / targetFill / lowWaterMark
-    //    so steady-state wakeups execute zero 64-bit divisions.
-    const uint32_t defaultQueueCount =
-        (m_cfg.initialQueueCount >= NUDDC_MIN_QUEUE_COUNT && m_cfg.initialQueueCount <= NUDDC_MAX_QUEUE_COUNT)
-            ? m_cfg.initialQueueCount
-            : 3U;
-    uint32_t activeUrbMs      = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
-    if (activeUrbMs < NUDDC_MIN_URB_MS || activeUrbMs > NUDDC_MAX_URB_MS) {
-        activeUrbMs = m_cfg.initialUrbMs;
+    if (exitFinalFn != nullptr) {
+        exitFinalFn(exitFinalCtx);
     }
-    uint32_t activeQueueCount = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
-    if (activeQueueCount < NUDDC_MIN_QUEUE_COUNT || activeQueueCount > NUDDC_MAX_QUEUE_COUNT) {
-        activeQueueCount = defaultQueueCount;
-    }
-    uint32_t lastActiveUrbMs      = activeUrbMs;
-    uint32_t lastActiveQueueCount = activeQueueCount;
-    uint32_t lastBatchMult        = activeBatchMult;
-    uint32_t effBatchMult         = ComputeEffectiveAsioBatchMultiplier(m_cfg.asioBufferFrames,
-                                                                        activeUrbMs,
-                                                                        m_cfg.sampleRateHz,
-                                                                        m_cfg.ringCapacityFrames,
-                                                                        activeQueueCount,
-                                                                        activeBatchMult);
-    uint32_t usbFloor             = ComputeUsbSafetyFloorFrames(activeUrbMs,
-                                                                m_cfg.sampleRateHz,
-                                                                activeQueueCount);
-    uint32_t targetFill           = ComputeTargetRingFill(m_cfg.asioBufferFrames,
-                                                          activeUrbMs,
-                                                          m_cfg.sampleRateHz,
-                                                          m_cfg.ringCapacityFrames,
-                                                          activeQueueCount,
-                                                          effBatchMult);
-    uint32_t lowWaterMark         = ComputeNotifyLowWaterMark(targetFill,
-                                                              m_cfg.asioBufferFrames,
-                                                              effBatchMult,
-                                                              usbFloor);
-    uint32_t lastNotifyThreshold  = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.NotifyThreshold);
-    if (lowWaterMark != lastNotifyThreshold) {
-        lastNotifyThreshold = lowWaterMark;
-        ShmStoreRelease32(&m_cfg.shmHeader->Producer.NotifyThreshold, lowWaterMark);
-    }
+    return 0;
+}
 
-    // Dynamic safety timeout (>= 250 ms or max(4, 2*effBatchMult) x ASIO block duration)
-    // eliminates spurious timer wakeups during deep batch sleeps while guarding surprise disconnect.
-    const uint32_t blockMs = (m_cfg.sampleRateHz > 0U)
-        ? static_cast<uint32_t>((static_cast<uint64_t>(m_cfg.asioBufferFrames) * 1000ULL) /
-                                static_cast<uint64_t>(m_cfg.sampleRateHz))
-        : 20U;
-    auto calcWaitTimeoutMs = [blockMs](uint32_t batchMult) noexcept -> DWORD {
-        const uint32_t mult = (batchMult * 2U > 4U) ? (batchMult * 2U) : 4U;
-        return static_cast<DWORD>((std::max)(250U, blockMs * mult));
-    };
-    DWORD waitTimeoutMs         = calcWaitTimeoutMs(effBatchMult);
-    bool  latencyChangedPending = false;
-    bool  tuningGenCheckPrefBuf = false;
-    uint64_t lastPrefBufPollTick = GetTickCount64();
-
-    // When unpinned (TargetAsioCpuIndex == auto), keep Producer.ActiveAsioCpuIndex fresh
-    // with zero extra writes unless the OS scheduler actually migrated this thread to another core.
-    auto refreshUnpinnedActiveCpu = [&]() noexcept {
-        const uint32_t effectiveTargetCpu = (lastRequestedCpu == NUDDC_CPU_UNCHANGED)
-            ? NUDDC_DEFAULT_ASIO_CPU
-            : lastRequestedCpu;
-        if (effectiveTargetCpu == NUDDC_CPU_UNCHANGED) {
-            const uint32_t curCpu = GetCurrentProcessorNumber();
-            if (curCpu != currentAppliedCpu) {
-                currentAppliedCpu = curCpu;
-                ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
-            }
-        }
-    };
-
-    // Shared live-tuning sync helper invoked at outer loop, inner refill loop, and
-    // Dekker post-WAITING re-check so live URB/Queue/CPU/SIMD/Batch changes take effect
-    // immediately before deciding whether to sleep or continue refilling.
-    auto syncLiveTuning = [&]() noexcept {
-        const uint32_t tuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
-        if (tuningGen != 0U && tuningGen == lastTuningGen) {
-            return;
-        }
-        const bool genAdvanced = (tuningGen != 0U && tuningGen != lastTuningGen);
-        const uint32_t activeUrbRaw   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
-        const uint32_t activeQueueRaw = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
-        const uint32_t requestedCpu   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
-        const uint32_t packedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
-
-        const uint32_t curUrbMs =
-            (activeUrbRaw >= NUDDC_MIN_URB_MS && activeUrbRaw <= NUDDC_MAX_URB_MS)
-                ? activeUrbRaw
-                : m_cfg.initialUrbMs;
-        const uint32_t curQueueCount =
-            (activeQueueRaw >= NUDDC_MIN_QUEUE_COUNT && activeQueueRaw <= NUDDC_MAX_QUEUE_COUNT)
-                ? activeQueueRaw
-                : defaultQueueCount;
-
-        lastTuningGen = tuningGen;
-        if (genAdvanced) {
-            tuningGenCheckPrefBuf = true;
-        }
-        if (curUrbMs == lastActiveUrbMs &&
-            curQueueCount == lastActiveQueueCount &&
-            requestedCpu == lastRequestedCpu &&
-            packedAsioMode == lastPackedAsioMode) {
-            return;
-        }
-
-        if (requestedCpu != lastRequestedCpu) {
-            ApplyRequestedAffinity(requestedCpu, lastRequestedCpu, currentAppliedCpu);
-        }
-
-        uint32_t curBatchMult = lastBatchMult;
-        if (packedAsioMode != lastPackedAsioMode) {
-            lastPackedAsioMode = packedAsioMode;
-
-            const uint32_t newSimdMode = NUDDC_SHM_UNPACK_SIMD_MODE(packedAsioMode);
-            if (newSimdMode != m_activeSimdMode) {
-                m_activeSimdMode     = newSimdMode;
-                m_activeInterleaveFn = ResolvePcmS32InterleaverForMode(newSimdMode);
-            }
-
-            curBatchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(
-                NUDDC_SHM_UNPACK_BATCH_CODE(packedAsioMode));
-        }
-
-        if (curUrbMs != lastActiveUrbMs ||
-            curQueueCount != lastActiveQueueCount ||
-            curBatchMult != lastBatchMult) {
-            const uint32_t prevUrbMs      = lastActiveUrbMs;
-            const uint32_t prevQueueCount = lastActiveQueueCount;
-            const uint32_t prevEffBatch   = effBatchMult;
-            const uint32_t prevTargetFill = targetFill;
-            const uint32_t prevLowWater   = lowWaterMark;
-
-            lastActiveUrbMs      = curUrbMs;
-            lastActiveQueueCount = curQueueCount;
-            lastBatchMult        = curBatchMult;
-            effBatchMult         = ComputeEffectiveAsioBatchMultiplier(m_cfg.asioBufferFrames,
-                                                                       curUrbMs,
-                                                                       m_cfg.sampleRateHz,
-                                                                       m_cfg.ringCapacityFrames,
-                                                                       curQueueCount,
-                                                                       curBatchMult);
-            usbFloor             = ComputeUsbSafetyFloorFrames(curUrbMs,
-                                                               m_cfg.sampleRateHz,
-                                                               curQueueCount);
-            targetFill           = ComputeTargetRingFill(m_cfg.asioBufferFrames,
-                                                         curUrbMs,
-                                                         m_cfg.sampleRateHz,
-                                                         m_cfg.ringCapacityFrames,
-                                                         curQueueCount,
-                                                         effBatchMult);
-            lowWaterMark         = ComputeNotifyLowWaterMark(targetFill,
-                                                             m_cfg.asioBufferFrames,
-                                                             effBatchMult,
-                                                             usbFloor);
-            waitTimeoutMs        = calcWaitTimeoutMs(effBatchMult);
-            if (lowWaterMark != lastNotifyThreshold) {
-                lastNotifyThreshold = lowWaterMark;
-                ShmStoreRelease32(&m_cfg.shmHeader->Producer.NotifyThreshold, lowWaterMark);
-            }
-            if (curUrbMs != prevUrbMs ||
-                curQueueCount != prevQueueCount ||
-                effBatchMult != prevEffBatch ||
-                targetFill != prevTargetFill ||
-                lowWaterMark != prevLowWater) {
-                latencyChangedPending = true;
-            }
-        }
-    };
-
-    // Prepare reusable ASIOTime structure and pre-encoded IEEE-754 integer bit patterns
-    // ONCE before entering the RT loop so steady-state bufferSwitchTimeInfo executes
-    // ZERO floating-point / XMM instructions inside RunLoop().
-    ASIOTime asioTime{};
-    uint64_t speedBits      = 0ULL;
-    uint64_t sampleRateBits = 0ULL;
-    {
-        const double one   = 1.0;
-        const double srDbl = static_cast<double>(m_cfg.sampleRateHz);
-        std::memcpy(&speedBits, &one, sizeof(speedBits));
-        std::memcpy(&sampleRateBits, &srDbl, sizeof(sampleRateBits));
-    }
-    std::memcpy(&asioTime.timeInfo.speed, &speedBits, sizeof(speedBits));
-    std::memcpy(&asioTime.timeInfo.sampleRate, &sampleRateBits, sizeof(sampleRateBits));
-
+__declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
+{
+    RunLoopLiveState& st = m_liveTuning;
     int32_t doubleBufferIndex         = 0;
     bool    kernelAbortedUnexpectedly = false;
 
-    // 5. Real-time event-driven producer loop with Zero-Copy contract & Dekker armed-wait.
+    // Pure real-time event-driven producer loop with Zero-Copy contract & SHM-lockless Dekker.
     while (m_running.load(std::memory_order_acquire)) {
         // S3 2-stage resume: while kernel is suspended (D0Exit -> SUSPENDED), park quietly
         // on hNotifyEvent using WaitForSingleObject (0 WaitForMultipleObjects imports) without
@@ -1313,7 +1337,15 @@ void MmcssAudioThread::RunLoop() noexcept
 
         // Keep unpinned ActiveAsioCpuIndex accurate across OS scheduler migrations
         // once per wakeup (zero extra writes when unchanged; zero cost when pinned).
-        refreshUnpinnedActiveCpu();
+        if (((st.lastRequestedCpu == NUDDC_CPU_UNCHANGED)
+                ? NUDDC_DEFAULT_ASIO_CPU
+                : st.lastRequestedCpu) == NUDDC_CPU_UNCHANGED) {
+            const uint32_t curCpu = GetCurrentProcessorNumber();
+            if (curCpu != st.currentAppliedCpu) {
+                st.currentAppliedCpu = curCpu;
+                ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, curCpu);
+            }
+        }
 
         // Refill ring up to targetFill in asioBufferFrames increments.
         // Zero-Copy safety contract:
@@ -1322,9 +1354,10 @@ void MmcssAudioThread::RunLoop() noexcept
         //   - pendingFrames uses SubmittedFrameIndex (already submitted to xHCI) so high
         //     sample rates / deep URB queues never stall refill and underrun.
         while (m_running.load(std::memory_order_acquire)) {
-            // Single 1-load ActiveTuningGen check at refill loop top (covers both outer wakeup
-            // and live URB/Queue/CPU/SIMD changes between consecutive host callbacks).
-            syncLiveTuning();
+            const uint32_t tuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+            if (tuningGen == 0U || tuningGen != st.lastTuningGen) {
+                SyncLiveTuningCold(tuningGen);
+            }
 
             const uint64_t readIdx       = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.ReadFrameIndex);
             const uint64_t submittedIdx  = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.SubmittedFrameIndex);
@@ -1339,7 +1372,7 @@ void MmcssAudioThread::RunLoop() noexcept
                 : 0ULL;
 
             const bool needMore =
-                (pendingFrames + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(targetFill)) &&
+                (pendingFrames + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
                 (freeFrames >= static_cast<uint64_t>(m_cfg.asioBufferFrames));
             if (!needMore) {
                 break;
@@ -1353,15 +1386,15 @@ void MmcssAudioThread::RunLoop() noexcept
             if ((m_cfg.useTimeInfo || m_cfg.callbacks.bufferSwitch == nullptr) &&
                 m_cfg.callbacks.bufferSwitchTimeInfo != nullptr) {
                 const TimingSnapshot timing = ReadInterpolatedPosition(m_cfg.shmHeader, m_cfg.sampleRateHz);
-                asioTime.timeInfo.flags =
+                m_asioTime.timeInfo.flags =
                     kSystemTimeValid | kSamplePositionValid | kSampleRateValid | kSpeedValid;
-                std::memcpy(&asioTime.timeInfo.speed, &speedBits, sizeof(speedBits));
-                std::memcpy(&asioTime.timeInfo.sampleRate, &sampleRateBits, sizeof(sampleRateBits));
-                AssignAsioTimeStamp(asioTime.timeInfo.systemTime, timing.systemTimeNs);
-                AssignAsioSamples(asioTime.timeInfo.samplePosition, timing.samplePosition);
-                asioTime.timeCode.flags = 0;
+                std::memcpy(&m_asioTime.timeInfo.speed, &st.speedBits, sizeof(st.speedBits));
+                std::memcpy(&m_asioTime.timeInfo.sampleRate, &st.sampleRateBits, sizeof(st.sampleRateBits));
+                AssignAsioTimeStamp(m_asioTime.timeInfo.systemTime, timing.systemTimeNs);
+                AssignAsioSamples(m_asioTime.timeInfo.samplePosition, timing.samplePosition);
+                m_asioTime.timeCode.flags = 0;
 
-                m_cfg.callbacks.bufferSwitchTimeInfo(&asioTime,
+                m_cfg.callbacks.bufferSwitchTimeInfo(&m_asioTime,
                                                      static_cast<ASIOInt32>(doubleBufferIndex),
                                                      ASIOTrue);
             } else if (m_cfg.callbacks.bufferSwitch != nullptr) {
@@ -1389,38 +1422,19 @@ void MmcssAudioThread::RunLoop() noexcept
             break;
         }
 
-        // Dispatch async host notifications strictly AFTER the ring is topped up to targetFill
-        // (maximum audio headroom, zero synchronous host callbacks on the RT worker thread).
-        if (latencyChangedPending) {
-            latencyChangedPending = false;
-            if (m_cfg.notifyLatenciesChanged) {
-                if (m_cfg.onLatenciesChanged != nullptr) {
-                    m_cfg.onLatenciesChanged(m_cfg.latenciesChangedCtx, m_cfg.callbacks.asioMessage);
-                } else if (m_cfg.callbacks.asioMessage != nullptr) {
-                    LaunchStandaloneAsyncAsioMessage(m_cfg.callbacks.asioMessage, kAsioLatenciesChanged);
-                }
-            }
-        }
-        if (m_cfg.onCheckPrefBufChange != nullptr) {
-            const uint64_t nowTick = GetTickCount64();
-            if (tuningGenCheckPrefBuf || (nowTick - lastPrefBufPollTick) >= 1000ULL) {
-                tuningGenCheckPrefBuf = false;
-                lastPrefBufPollTick   = nowTick;
-                (void)m_cfg.onCheckPrefBufChange(m_cfg.prefBufCheckCtx);
-            }
+        // Dispatch async host notifications strictly AFTER the ring is topped up to targetFill.
+        if (st.latencyChangedPending || m_cfg.onCheckPrefBufChange != nullptr) {
+            DispatchPostRefillNotificationsCold();
         }
 
-        // Dekker armed-wait handshake:
-        //   1) Publish NUDDC_PROD_FLAG_WAITING with full barrier (LOCK OR is already a full
-        //      StoreLoad barrier on x86/x64; signal fence avoids a redundant second LOCK/MFENCE).
-        //   2) Re-check StreamState, live tuning (URB/Queue growth), ReadFrameIndex, and
-        //      SubmittedFrameIndex.
-        //   3) Because MmcssAudioThread is the sole writer to ProducerFlags while streaming
-        //      (kernel only ReadAcquire's), clearing WAITING uses a lock-free Release store
-        //      of (prevFlags & ~WAITING) instead of a second LOCK AND bus transaction.
-        const uint32_t prevFlags    = ShmInterlockedOr32(&m_cfg.shmHeader->Producer.ProducerFlags, NUDDC_PROD_FLAG_WAITING);
+        // SHM-lockless Dekker armed-wait handshake:
+        //   1) Publish NUDDC_PROD_FLAG_WAITING via single-writer Release store + stack-local
+        //      StoreLoad fence (zero LOCK instruction on SHM Page 0; zero SSE2 mfence).
+        //   2) Re-check StreamState, live tuning, ReadFrameIndex, and SubmittedFrameIndex.
+        //   3) Clear WAITING with a plain Release store of (prevFlags & ~WAITING).
+        const uint32_t prevFlags    = ShmDekkerSetFlagLockless32(&m_cfg.shmHeader->Producer.ProducerFlags,
+                                                                 NUDDC_PROD_FLAG_WAITING);
         const uint32_t clearedFlags = prevFlags & ~NUDDC_PROD_FLAG_WAITING;
-        std::atomic_signal_fence(std::memory_order_seq_cst);
 
         const uint32_t postState = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.StreamState);
         if (postState == NUDDC_STATE_SUSPENDED) {
@@ -1441,7 +1455,10 @@ void MmcssAudioThread::RunLoop() noexcept
 
         // Re-sync live tuning BEFORE evaluating needNow so a concurrent URB/Queue growth
         // cannot put the worker to sleep with a stale targetFill/NotifyThreshold.
-        syncLiveTuning();
+        const uint32_t postGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+        if (postGen == 0U || postGen != st.lastTuningGen) {
+            SyncLiveTuningCold(postGen);
+        }
 
         const uint64_t postRead      = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.ReadFrameIndex);
         const uint64_t postSubmitted = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.SubmittedFrameIndex);
@@ -1456,12 +1473,12 @@ void MmcssAudioThread::RunLoop() noexcept
             : 0ULL;
 
         const bool needNow =
-            (postPending <= static_cast<uint64_t>(lowWaterMark)) &&
-            (postPending + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(targetFill)) &&
+            (postPending <= static_cast<uint64_t>(st.lowWaterMark)) &&
+            (postPending + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
             (postFree >= static_cast<uint64_t>(m_cfg.asioBufferFrames));
         if (needNow ||
-            latencyChangedPending ||
-            (m_cfg.onCheckPrefBufChange != nullptr && tuningGenCheckPrefBuf)) {
+            st.latencyChangedPending ||
+            (m_cfg.onCheckPrefBufChange != nullptr && st.tuningGenCheckPrefBuf)) {
             ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
             continue;
         }
@@ -1471,7 +1488,7 @@ void MmcssAudioThread::RunLoop() noexcept
             break;
         }
 
-        const DWORD waitRes = WaitForSingleObject(m_cfg.hNotifyEvent, waitTimeoutMs);
+        const DWORD waitRes = WaitForSingleObject(m_cfg.hNotifyEvent, st.waitTimeoutMs);
         ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
 
         if (waitRes == WAIT_FAILED || !m_running.load(std::memory_order_acquire)) {
@@ -1479,23 +1496,7 @@ void MmcssAudioThread::RunLoop() noexcept
         }
     }
 
-    m_inBufferSwitch = false;
-    m_blockCommitted = true;
-    if (hAvrt != nullptr) {
-        AvRevertMmThreadCharacteristics(hAvrt);
-    }
-    processQosGuard.ReleaseNow();
-    const bool wasRunning = m_running.exchange(false, std::memory_order_acq_rel);
-    const bool shouldNotifyReset = kernelAbortedUnexpectedly && wasRunning;
-    if (shouldNotifyReset) {
-        // NEVER invoke callbacks.asioMessage(kAsioResetRequest) synchronously on the worker thread.
-        // Dispatch asynchronously on a detached notifier thread and exit ThreadEntryProc immediately.
-        if (m_cfg.onUnexpectedKernelStop != nullptr) {
-            m_cfg.onUnexpectedKernelStop(m_cfg.unexpectedStopCtx, m_cfg.callbacks.asioMessage);
-        } else if (m_cfg.callbacks.asioMessage != nullptr) {
-            LaunchStandaloneAsyncAsioMessage(m_cfg.callbacks.asioMessage, kAsioResetRequest);
-        }
-    }
+    return kernelAbortedUnexpectedly;
 }
 
 // =========================================================================

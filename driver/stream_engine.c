@@ -2356,12 +2356,14 @@ NuddcPrepareOutSlotLocked(
         Slot->UrbPtr[poolIdx]->UrbIsochronousTransfer.IsoPacket
     );
 
-    totalBytes = totalFrames * NUDDC_FRAME_STRIDE_BYTES;
-    if (totalBytes > Slot->DmaBufBytes) {
-        return FALSE;
-    }
-    if (Owner == NUDDC_OWNER_ASIO && totalFrames > eng->ActiveRingCapFrames) {
-        return FALSE;
+    {
+        uint32_t maxFrames = (Owner == NUDDC_OWNER_ASIO) ? eng->ActiveRingCapFrames : 0xFFFFFFFFU;
+        uint32_t validMask = NuddcOutBoundsSpectreMask64(totalFrames, Slot->DmaBufBytes, maxFrames);
+        totalFrames &= validMask;
+        if (validMask == 0U) {
+            return FALSE;
+        }
+        totalBytes = totalFrames * NUDDC_FRAME_STRIDE_BYTES;
     }
 
     /* Frame scheduling: Explicit StartFrame (zero steady-state MMIO, anti-rewind) vs ASAP */
@@ -3031,8 +3033,9 @@ NuddcFailStreamOnFbLossLockedCold(
         } else if (*InOutOwnerOnErr == NUDDC_OWNER_ASIO &&
                    *InOutAsioErrEvent == NULL &&
                    DevCtx->Shm.NotifyEvent != NULL) {
+            /* Safe without ObRef: NuddcFbUrbCompletion holds +1 TotalActiveUrbCount execution pin
+             * past KeSetEvent, and NuddcEvtFileCleanup drains AllUrbsDrainedEvent before ObDeref. */
             *InOutAsioErrEvent = DevCtx->Shm.NotifyEvent;
-            ObReferenceObject(*InOutAsioErrEvent);
         }
         *InOutWakeUserOnErr = TRUE;
     }
@@ -3227,7 +3230,6 @@ NuddcFbUrbCompletion(
     if (wakeUserOnErr) {
         if (asioErrEvent != NULL) {
             KeSetEvent(asioErrEvent, IO_NO_INCREMENT, FALSE);
-            ObDereferenceObjectDeferDelete(asioErrEvent);
         } else if (ownerOnErr == NUDDC_OWNER_WASAPI) {
             NuddcKsSignalAllNotifyEvents(devCtx);
         }
@@ -3761,14 +3763,15 @@ NuddcOutUrbCompletion(
             }
         }
 
-        /* Capture referenced ASIO NotifyEvent under SpinLock when signaling is required */
+        /* Capture ASIO NotifyEvent under SpinLock when signaling is required.
+         * Safe without ObRef: NuddcOutUrbCompletion holds +1 TotalActiveUrbCount execution pin
+         * past KeSetEvent, and NuddcEvtFileCleanup drains AllUrbsDrainedEvent before ObDeref. */
         if (owner == NUDDC_OWNER_ASIO &&
             !submitPostroll &&
             !wasPostroll &&
             (shouldSignal || stopOnErr) &&
             devCtx->Shm.NotifyEvent != NULL) {
             asioNotifyEvent = devCtx->Shm.NotifyEvent;
-            ObReferenceObject(asioNotifyEvent);
         }
 
         /*
@@ -3821,7 +3824,6 @@ NuddcOutUrbCompletion(
     /* Wake active audio client AFTER USB URBs are submitted */
     if (asioNotifyEvent != NULL) {
         KeSetEvent(asioNotifyEvent, IO_NO_INCREMENT, FALSE);
-        ObDereferenceObjectDeferDelete(asioNotifyEvent);
     }
     if (waveRtPack.Count > 0U) {
         NuddcSignalWaveRtEventPack(&waveRtPack);
@@ -3966,8 +3968,8 @@ NuddcHandleOutDispatchFailCold(
         }
         if (curOwner == NUDDC_OWNER_ASIO && *InOutAsioNotifyEvent == NULL &&
             DevCtx->Shm.NotifyEvent != NULL) {
+            /* Safe without ObRef: caller NuddcOutUrbCompletion holds +1 execution pin past KeSetEvent. */
             *InOutAsioNotifyEvent = DevCtx->Shm.NotifyEvent;
-            ObReferenceObject(*InOutAsioNotifyEvent);
         } else if (curOwner == NUDDC_OWNER_WASAPI) {
             *InOutWakeWaveRtAfterFail = TRUE;
         }
@@ -4262,10 +4264,10 @@ NuddcStreamStartInitStateLocked(
     eng->LastNotifiedWriteIdx    = ~0ULL;
     eng->LastOutEndedWithSilence = 1U;
 
-    /* Zero contiguous hot & cold per-session reset blocks in 2 compact RtlZeroMemory calls */
+    /* Zero contiguous hot (124B) & cold per-session reset blocks in 2 compact RtlZeroMemory calls */
     RtlZeroMemory(
-        &eng->LastNotifiedThreshold,
-        FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard) - FIELD_OFFSET(NUDDC_STREAM_ENGINE, LastNotifiedThreshold)
+        &eng->TotalFramesSent,
+        FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining) - FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent)
     );
     RtlZeroMemory(
         &eng->DpcIntervalCount,

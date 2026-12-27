@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cmake_policy(SET CMP0091 NEW)
     project(nuddc_asio_standalone
-        VERSION 1.2.1.0
+        VERSION 1.2.2.0
         DESCRIPTION "NU-DDC Unofficial Minimal Low-Latency Audio COM DLL"
         LANGUAGES CXX
     )

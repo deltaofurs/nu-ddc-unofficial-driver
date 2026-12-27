@@ -384,7 +384,7 @@ StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t requestedSimdMode) n
             ? &NuddcInterleavePcmS32NoSimd
             : &NuddcInterleavePcmS32Sse2Nt;
     }
-    // Mode 0 (NUDDC_SIMD_SSE2, default): 128-bit SSE2 temporal store (avoids 256-bit AVX2
+    // Mode 0 (NUDDC_SIMD_SSE2): 128-bit SSE2 temporal store (avoids 256-bit AVX2
     // lane wake and keeps the 512 KB ASIO ring on-die in L2/L3). SSE2 is mandatory baseline
     // on Win10 x86/x64; InterleavePcmS32_Scalar serves as the portable pre-SSE2 fallback
     // (explicit 0-SIMD / 0-SIMD-NT modes dispatch above to NuddcInterleavePcmS32NoSimd*).

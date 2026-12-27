@@ -285,9 +285,9 @@ typedef enum _NUDDC_FB_FILTER_MODE {
 } NUDDC_FB_FILTER_MODE;
 
 typedef enum _NUDDC_SIMD_MODE {
-    NUDDC_SIMD_SSE2      = 0, /* 128-bit SSE2 temporal (default: avoids 256-bit AVX2 lane wakeup) */
+    NUDDC_SIMD_SSE2      = 0, /* 128-bit SSE2 temporal (avoids 256-bit AVX2 lane wakeup) */
     NUDDC_SIMD_AVX2      = 1, /* 256-bit AVX2 temporal (live comparison) */
-    NUDDC_SIMD_SSE2_NT   = 2, /* 128-bit SSE2 non-temporal MOVNTDQ + SFENCE (live comparison) */
+    NUDDC_SIMD_SSE2_NT   = 2, /* 128-bit SSE2 non-temporal MOVNTDQ + SFENCE (default: zero L2 snoop) */
     NUDDC_SIMD_NOSIMD    = 3, /* 0-SIMD pure integer GPR interleave (0 XMM/YMM/ZMM, 0 CRT memcpy/memset) */
     NUDDC_SIMD_NOSIMD_NT = 4  /* 0-SIMD pure integer GPR non-temporal MOVNTI + SFENCE (0 XMM/YMM/ZMM) */
 } NUDDC_SIMD_MODE;
@@ -463,7 +463,7 @@ typedef struct _NUDDC_TUNING_PARAMS {
     uint32_t FbUrbMs;               /* 0=Auto (<=384k:16ms, >=705.6k:4ms), or 4, 8, 16 */
     uint32_t FbPhaseAlign;          /* 0=ASAP, 1=Explicit StartFrame aligned with OUT (default 1) */
     uint32_t FeedbackFilterMode;    /* NUDDC_FB_FILTER_MODE (0=Legacy1st, 1=UltraPure2nd default) */
-    uint32_t AsioSimdMode;          /* NUDDC_SIMD_MODE (0=SSE2 default, 1=AVX2, 2=SSE2_NT, 3=NOSIMD, 4=NOSIMD_NT) */
+    uint32_t AsioSimdMode;          /* NUDDC_SIMD_MODE (0=SSE2, 1=AVX2, 2=SSE2_NT default, 3=NOSIMD, 4=NOSIMD_NT) */
     uint32_t TelemetryMode;         /* NUDDC_TELEMETRY_MODE (0=Silent default, 1=Full) */
     /* --- Output fields populated by driver --- */
     uint32_t EffectiveUrbMs;        /* Clamped effective OUT URB length (ms) */

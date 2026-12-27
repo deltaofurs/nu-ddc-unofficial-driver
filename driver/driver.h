@@ -92,9 +92,9 @@ typedef struct NUDDC_ALIGN64 _NUDDC_ZC_LINE {
 } NUDDC_ZC_LINE;
 C_ASSERT(sizeof(NUDDC_ZC_LINE) == 64);
 
-/* Single Isoch OUT URB slot (192B = 3 cache lines; mutable hot fields in 0..31) */
+/* Single Isoch OUT URB slot (192B = 3 cache lines; all hot mutable fields packed in CL0 0..39) */
 typedef struct NUDDC_ALIGN64 _NUDDC_OUT_URB_SLOT {
-    /* --- Hot per-URB mutable fields (0..31) --- */
+    /* --- Hot per-URB mutable fields (CL0: 0..39; CL1 & CL2 are 100% RO in steady state) --- */
     uint64_t              ZeroCopyStartFrame;  /*  0.. 7: Monotonic start frame in flight */
     uint32_t              SubmittedFrames;     /*  8..11 */
     uint32_t              SubmittedPackets;    /* 12..15 */
@@ -108,23 +108,24 @@ typedef struct NUDDC_ALIGN64 _NUDDC_OUT_URB_SLOT {
     uint8_t               UsedPostroll;        /* 29: 1 if graceful click-free stop post-roll URB */
     uint8_t               SyncRecursionDepth;  /* 30: Sync completion nesting depth (0 in async DPC) */
     uint8_t               UsedExplicitFrame;   /* 31: 1 if submitted with Explicit StartFrame */
-    /* --- Read-only after pool allocation (32..167) --- */
-    PNUDDC_DEVICE_CONTEXT DevCtx;              /* 32..39 */
-    WDFREQUEST            Request;             /* 40..47 */
-    WDFMEMORY             UrbMem[NUDDC_URB_SIZE_VARIANTS]; /* 48..87: 8,16,32,64,128-pkt URBs */
-    PURB                  UrbPtr[NUDDC_URB_SIZE_VARIANTS]; /* 88..127: Cached URB pointers */
-    PVOID                 DmaBuf;              /* 128..135: Rate-adaptive fallback copy buffer */
-    PMDL                  DmaMdl;              /* 136..143: MDL for fallback DmaBuf */
-    PMDL                  PartialMdl;          /* 144..151: Primary Zero-Copy partial MDL */
-    PMDL                  PartialMdl2;         /* 152..159: Secondary wraparound chained partial MDL */
-    uint32_t              SlotIndex;           /* 160..163 */
-    uint8_t               DmaBufIsContiguous;  /* 164: 1 if DmaBuf allocated contiguously */
-    uint8_t               DmaBufIsBelow4GB;    /* 165: 1 if DmaBuf physically < 4 GB */
-    uint16_t              Reserved1;           /* 166..167 */
-    ULONG_PTR             SubmitSp;            /* 168..175: Stack ptr at WdfRequestSend (0-call guard) */
+    ULONG_PTR             SubmitSp;            /* 32..39: Stack ptr at WdfRequestSend (0-call guard) */
+    /* --- Read-only after pool allocation (40..175; CL1 64..127 & CL2 128..191 are 100% RO) --- */
+    PNUDDC_DEVICE_CONTEXT DevCtx;              /* 40..47 */
+    WDFREQUEST            Request;             /* 48..55 */
+    WDFMEMORY             UrbMem[NUDDC_URB_SIZE_VARIANTS]; /* 56..95: 8,16,32,64,128-pkt URBs */
+    PURB                  UrbPtr[NUDDC_URB_SIZE_VARIANTS]; /* 96..135: Cached URB pointers */
+    PVOID                 DmaBuf;              /* 136..143: Rate-adaptive fallback copy buffer */
+    PMDL                  DmaMdl;              /* 144..151: MDL for fallback DmaBuf */
+    PMDL                  PartialMdl;          /* 152..159: Primary Zero-Copy partial MDL */
+    PMDL                  PartialMdl2;         /* 160..167: Secondary wraparound chained partial MDL */
+    uint32_t              SlotIndex;           /* 168..171 */
+    uint8_t               DmaBufIsContiguous;  /* 172: 1 if DmaBuf allocated contiguously */
+    uint8_t               DmaBufIsBelow4GB;    /* 173: 1 if DmaBuf physically < 4 GB */
+    uint16_t              Reserved1;           /* 174..175 */
     uint8_t               CacheLinePad[16];    /* 176..191: Pad to 192B (3 cache lines) */
 } NUDDC_OUT_URB_SLOT, *PNUDDC_OUT_URB_SLOT;
 C_ASSERT(sizeof(NUDDC_OUT_URB_SLOT) == 192);
+C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, SubmitSp) == 32);
 
 /* Single Feedback IN URB slot (128B = 2 cache lines; mutable hot fields in 0..31) */
 typedef struct NUDDC_ALIGN64 _NUDDC_FB_URB_SLOT {
@@ -218,88 +219,93 @@ typedef struct _NUDDC_KS_STATE {
 
 /* Isochronous streaming engine state (resides inside page-aligned NUDDC_HOT_RUNTIME) */
 typedef struct _NUDDC_STREAM_ENGINE {
-    /* --- Hot DISPATCH_LEVEL persistent region (preserved across StreamStart) --- */
+    /* --- CL0..CL4 (0..311): ActiveTuning (88B) + Pacing (224B), preserved across START --- */
     NUDDC_TUNING_PARAMS ActiveTuning;
     NUDDC_PACING_STATE  Pacing;
 
-    uint64_t            SubmittedFrameIndex;   /* Monotonic frame frontier submitted to USB */
-    uint64_t            SafeReadFrameIndex;    /* Monotonic DMA-safe reclaim frontier */
-    uint64_t            LastNotifiedWriteIdx;  /* Dekker deduplication: last notified WriteIdx */
-    uint32_t            PrerollFramesRemaining;/* Rate-change digital-zero pre-roll frames left */
-    uint32_t            PoolOutBufBytes;       /* Allocated bytes per OUT slot fallback DmaBuf */
+    /* --- CL4 tail + CL5 front (312..351): Hot-mutated fields preserved across START --- */
+    uint64_t            SubmittedFrameIndex;     /* 312..319: Monotonic frame frontier submitted to USB */
+    uint64_t            SafeReadFrameIndex;      /* 320..327: Monotonic DMA-safe reclaim frontier */
+    uint64_t            LastNotifiedWriteIdx;    /* 328..335: Dekker deduplication: last notified WriteIdx */
+    uint64_t            PresentedFrames;         /* 336..343: Kernel-private monotonic ASIO frames presented */
+    LONG                TimingSeq;               /* 344..347: Kernel-private seqlock counter (even at rest) */
+    uint8_t             LastOutEndedWithSilence; /* 348:      1 when last submitted OUT URB ended with silence */
+    uint8_t             ReservedHotCrossPad[3];  /* 349..351: Explicit 8B alignment padding */
 
-    uint8_t             FbSparseFallbackLatched;   /* 1 if 3-way fallback latched off Sparse 1-pkt */
-    uint8_t             ChainedMdlFallbackLatched; /* 1 if runtime circuit-breaker tripped */
-    uint8_t             PpmCacheHit;               /* 1 if current stream seeded from per-rate ppm cache */
-    uint8_t             PoolAllocated;
-    uint8_t             AllOutDmaContiguous;
-    uint8_t             AllOutDmaBelow4GB;
-    uint8_t             FbDmaPageIsContiguous;
-    uint8_t             FbDmaBelow4GB;
-    uint8_t             RunningBiasActive;
-    uint8_t             PoolOutSlots;          /* Rate/session-adaptive active OUT slot count (2..6) */
-    uint8_t             PoolOutVariants;       /* Rate/session-adaptive OUT URB variants (1..5) */
-    uint8_t             PoolFbVariants;        /* Rate-adaptive FB URB variants (1..3) */
-    uint8_t             PoolMaxUrbMs;          /* Max OUT URB ms supported by active pool (1..16) */
-    uint8_t             PoolMaxFbUrbMs;        /* Max FB URB ms supported by active pool (4..16) */
-    int8_t              ActiveRateSlot;        /* Cached NuddcPacingSampleRateToSlot(SampleRateHz) */
-    uint8_t             LastOutEndedWithSilence; /* 1 when last submitted OUT URB ended with silence */
-    uint16_t            RequestedPrerollMs;      /* Unclamped user/default RateChangePrerollMs (<=500) */
-    uint8_t             EffectiveTelemFull;      /* 1 when ActiveTuning.TelemetryMode==FULL or TelemetryLeaseCount>0 */
-    uint8_t             ReservedHotPad;
+    /*
+     * --- Hot per-session reset block (TotalFramesSent..PrerollFramesRemaining: 352..475 = 124B) ---
+     * Zeroed in one RtlZeroMemory call on START (34 session fields total):
+     *   - CL5 tail + CL6 front (352..413): steady-state hot-mutated session variables
+     *   - CL6 tail             (414..447): steady-state RO / rare-write session flags & error counters
+     *   - CL7 front            (448..475): CopyFallback + STOP-only post-roll fade (0 steady writes)
+     */
+    uint64_t            TotalFramesSent;         /* 352..359 */
+    uint64_t            TotalPacketsSent;        /* 360..367 */
+    uint64_t            ZeroCopyUrbCount;        /* 368..375 */
+    uint64_t            DpcCount;                /* 376..383 (end of CL5) */
+    uint32_t            LastNotifiedThreshold;   /* 384..387 (start of CL6): Dekker dedup threshold */
+    uint32_t            NextOutStartFrame;       /* 388..391 */
+    uint32_t            NextFbStartFrame;        /* 392..395 */
+    uint32_t            ConsecutiveBadStartFrames;/* 396..399 */
+    uint32_t            ConsecutiveOutErrors;    /* 400..403 */
+    uint32_t            ConsecutiveFbErrors;     /* 404..407 */
+    uint32_t            LastUsbdStatus;          /* 408..411 */
+    uint8_t             FbSparseActive;          /* 412: 1 while Sparse 1-pkt FB IN is actively armed */
+    uint8_t             FbSparseConsecZeroLen;   /* 413: Consecutive pktLen==0 count in Sparse FB mode */
 
-    /* Hot-read active stream format parameters (kept ahead of HotColdCacheGuard) */
-    uint32_t            SampleRateHz;
-    uint32_t            FormatTag;
-    uint32_t            AsioBufferFrames;
-    uint32_t            SilenceWord;
-    uint32_t            ActiveRingCapFrames;     /* Dynamic compact ASIO ring capacity (16384..65536) */
-    uint32_t            ActiveRingMask;          /* ActiveRingCapFrames - 1 */
+    /* Steady-state RO / rare-write session flags & error counters (CL6 tail: 414..447) */
+    uint8_t             ExplicitFrameSeeded;     /* 414 */
+    uint8_t             OutFrameEverSeeded;      /* 415: Prevents concurrent BAD_START_FRAME rewind */
+    uint8_t             FbFrameSeeded;           /* 416 */
+    uint8_t             HasLastDpcCpu;           /* 417 */
+    uint8_t             AsioUrbRampHoldCount;    /* 418: Bounded smooth URB growth ramp grace counter */
+    uint8_t             FbWindowHasValid;        /* 419: 1 if current 16ms window saw a valid 4B FB pkt */
+    uint8_t             FbContigConsecEmptyWin;  /* 420: Consecutive empty 16 ms windows in Contiguous FB */
+    uint8_t             DrainingPostroll;        /* 421: 1 while clean STOP/PAUSE zero-tail post-roll runs */
+    uint8_t             PostrollUrbsRemaining;   /* 422: Remaining post-roll URBs to submit (16-24 ms) */
+    uint8_t             ReservedSessionPad;      /* 423 */
+    uint32_t            ActiveOutCount;          /* 424..427 */
+    uint32_t            FbWindowMsAccum;         /* 428..431: Contiguous FB 16ms deduplication accumulator */
+    uint32_t            FbWindowLastValid16_16;  /* 432..435: Last valid 4B FB pkt in current 16ms window */
+    uint32_t            RingUnderrunCount;       /* 436..439 */
+    uint32_t            DroppedPacketCount;      /* 440..443 */
+    uint32_t            BadStartFrameCount;      /* 444..447 (end of CL6) */
 
-    uint64_t            PresentedFrames;       /* Kernel-private monotonic ASIO frames presented */
-    LONG                TimingSeq;             /* Kernel-private seqlock counter (always even at rest) */
-    uint32_t            ReservedTimingPad;     /* Explicit 8B alignment padding */
+    /* CopyFallback & STOP-only post-roll C1 smoothstep fade state (CL7 front: 448..475) */
+    uint64_t            CopyFallbackUrbCount;    /* 448..455 (start of CL7) */
+    int32_t             PostrollLastL;           /* 456..459 */
+    int32_t             PostrollLastR;           /* 460..463 */
+    uint32_t            PostrollFadeStepQ30;     /* 464..467 */
+    uint32_t            PostrollFadeUQ30;        /* 468..471 */
+    uint32_t            PostrollFadeRemainingFrames; /* 472..475 */
 
-    /* --- Hot per-session reset block (LastNotifiedThreshold..HotColdCacheGuard: zeroed on START) --- */
-    uint32_t            LastNotifiedThreshold; /* Dekker deduplication: last notified threshold */
-    uint32_t            NextOutStartFrame;
-    uint32_t            NextFbStartFrame;
-    uint32_t            ConsecutiveBadStartFrames;
-    uint32_t            ConsecutiveOutErrors;
-    uint32_t            ConsecutiveFbErrors;
-    uint32_t            ActiveOutCount;
-    uint32_t            FbWindowMsAccum;       /* Contiguous FB 16ms deduplication accumulator */
-    uint32_t            FbWindowLastValid16_16;/* Last valid 4B FB packet in current 16ms window */
-    uint8_t             FbWindowHasValid;      /* 1 if current 16ms window saw a valid 4B FB packet */
-    uint8_t             FbSparseActive;        /* 1 while Sparse 1-pkt FB IN is actively armed */
-    uint8_t             FbSparseConsecZeroLen; /* Consecutive pktLen==0 count in Sparse FB mode */
-    uint8_t             ExplicitFrameSeeded;
-    uint8_t             OutFrameEverSeeded;    /* Prevents concurrent BAD_START_FRAME rewind */
-    uint8_t             FbFrameSeeded;
-    uint8_t             HasLastDpcCpu;
-    uint8_t             AsioUrbRampHoldCount;  /* Bounded smooth URB growth ramp grace counter */
-    uint8_t             DrainingPostroll;      /* 1 while clean STOP/PAUSE zero-tail post-roll runs */
-    uint8_t             PostrollUrbsRemaining; /* Remaining post-roll URBs to submit (16-24 ms) */
-    uint8_t             FbContigConsecEmptyWin;/* Consecutive empty 16 ms windows in Contiguous FB mode */
-    uint8_t             ReservedSessionPad;
-
-    /* Graceful click-free stop post-roll PCM C1 smoothstep fade state (used only on STOP/PAUSE) */
-    int32_t             PostrollLastL;
-    int32_t             PostrollLastR;
-    uint32_t            PostrollFadeStepQ30;
-    uint32_t            PostrollFadeUQ30;
-    uint32_t            PostrollFadeRemainingFrames;
-    uint32_t            ReservedPostrollPad;
-
-    uint64_t            TotalFramesSent;
-    uint64_t            TotalPacketsSent;
-    uint64_t            ZeroCopyUrbCount;
-    uint64_t            CopyFallbackUrbCount;
-    uint32_t            RingUnderrunCount;
-    uint32_t            DroppedPacketCount;
-    uint32_t            BadStartFrameCount;
-    uint32_t            LastUsbdStatus;
-    uint64_t            DpcCount;
+    /* --- CL7 tail + CL8 front (476..527): Hot-read RO fields preserved across START --- */
+    uint32_t            PrerollFramesRemaining;  /* 476..479: Rate-change digital-zero pre-roll frames left */
+    uint32_t            PoolOutBufBytes;         /* 480..483: Allocated bytes per OUT slot fallback DmaBuf */
+    uint32_t            SampleRateHz;            /* 484..487 */
+    uint32_t            FormatTag;               /* 488..491 */
+    uint32_t            AsioBufferFrames;        /* 492..495 */
+    uint32_t            SilenceWord;             /* 496..499 */
+    uint32_t            ActiveRingCapFrames;     /* 500..503: Dynamic compact ASIO ring capacity */
+    uint32_t            ActiveRingMask;          /* 504..507: ActiveRingCapFrames - 1 */
+    uint16_t            RequestedPrerollMs;      /* 508..509: Unclamped user/default preroll (<=500) */
+    uint8_t             FbSparseFallbackLatched; /* 510: 1 if 3-way fallback latched off Sparse 1-pkt */
+    uint8_t             ChainedMdlFallbackLatched;/* 511: 1 if runtime circuit-breaker tripped (end of CL7) */
+    uint8_t             PpmCacheHit;             /* 512: 1 if stream seeded from per-rate ppm cache (CL8) */
+    uint8_t             PoolAllocated;           /* 513 */
+    uint8_t             AllOutDmaContiguous;     /* 514 */
+    uint8_t             AllOutDmaBelow4GB;       /* 515 */
+    uint8_t             FbDmaPageIsContiguous;   /* 516 */
+    uint8_t             FbDmaBelow4GB;           /* 517 */
+    uint8_t             RunningBiasActive;       /* 518 */
+    uint8_t             PoolOutSlots;            /* 519: Rate/session-adaptive active OUT slot count (2..6) */
+    uint8_t             PoolOutVariants;         /* 520: Rate/session-adaptive OUT URB variants (1..5) */
+    uint8_t             PoolFbVariants;          /* 521: Rate-adaptive FB URB variants (1..3) */
+    uint8_t             PoolMaxUrbMs;            /* 522: Max OUT URB ms supported by active pool (1..16) */
+    uint8_t             PoolMaxFbUrbMs;          /* 523: Max FB URB ms supported by active pool (4..16) */
+    int8_t              ActiveRateSlot;          /* 524: Cached NuddcPacingSampleRateToSlot(SampleRateHz) */
+    uint8_t             EffectiveTelemFull;      /* 525: 1 when TelemetryMode==FULL or TelemetryLease>0 */
+    uint8_t             ReservedHotRoPad[2];     /* 526..527 */
 
     /* --- Cold / synchronization / diagnostic region (64B guard prevents false sharing) --- */
     uint8_t             HotColdCacheGuard[64];
@@ -326,6 +332,26 @@ typedef struct _NUDDC_STREAM_ENGINE {
     uint32_t            CoreMigrationCount;
 } NUDDC_STREAM_ENGINE, *PNUDDC_STREAM_ENGINE;
 
+/* Compile-time verification of C6 dirty cache-line compaction & per-session zero span [TotalFramesSent..PrerollFramesRemaining) */
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, SubmittedFrameIndex) == 312);
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent)     == 352);
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining) == 476);
+C_ASSERT((FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining) - FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent)) == 124);
+/* Cross-START persistent fields MUST stay strictly outside [TotalFramesSent..PrerollFramesRemaining) */
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, TimingSeq)                 < FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, LastOutEndedWithSilence)   < FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, FbSparseFallbackLatched)  >= FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ChainedMdlFallbackLatched)>= FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, PpmCacheHit)              >= FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, PoolAllocated)            >= FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, EffectiveTelemFull)       >= FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+/* All 34 per-session reset fields MUST stay strictly inside [TotalFramesSent..PrerollFramesRemaining) */
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, LastNotifiedThreshold)    >= FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, PostrollFadeRemainingFrames) < FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, CopyFallbackUrbCount)      < FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, BadStartFrameCount)        < FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, FbContigConsecEmptyWin)    < FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
+/* Hot-read active stream parameters remain ahead of HotColdCacheGuard */
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, SampleRateHz)     < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, FormatTag)        < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, AsioBufferFrames) < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
@@ -335,6 +361,7 @@ C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, DrainingPostroll) < FIELD_OFFSET(NUDD
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, LastOutEndedWithSilence) < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ActiveRingCapFrames)     < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ActiveRingMask)          < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, EffectiveTelemFull)      < FIELD_OFFSET(NUDDC_STREAM_ENGINE, HotColdCacheGuard));
 
 /*
  * Single page-aligned (>= 4096 B) non-paged hot runtime allocation.
@@ -360,6 +387,8 @@ C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, ZcLine)    % 64) == 0);
 C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, OutSlots)  % 64) == 0);
 C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, FbSlots)   % 64) == 0);
 C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine)    % 64) == 0);
+C_ASSERT((sizeof(NUDDC_HOT_RUNTIME) % 64) == 0);
+C_ASSERT(sizeof(NUDDC_HOT_RUNTIME) <= 2496);
 
 /* Top-level WDFDEVICE context (16B-aligned by KMDF; points to page-aligned Hot runtime) */
 typedef struct _NUDDC_DEVICE_CONTEXT {

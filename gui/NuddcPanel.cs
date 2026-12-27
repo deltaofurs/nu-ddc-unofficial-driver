@@ -40,8 +40,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyCompany("NU-DDC Unofficial Driver Project")]
 [assembly: AssemblyProduct("NU-DDC Unofficial Minimal Driver")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 NU-DDC Unofficial Driver Project (GPL-3.0-only)")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 namespace NuddcPanel
 {
@@ -447,7 +447,7 @@ namespace NuddcPanel
         public int IirShiftKEff = 6;
         public string StartMode = "explicit";
         public string TargetAsioCpuArg = "auto";
-        public string SimdMode = "sse2";
+        public string SimdMode = "sse2-nt";
         public int BatchMultiplier = 1;
         public int BatchMultiplierEff = 1;
         public int TelemetryMode;
@@ -493,7 +493,7 @@ namespace NuddcPanel
         public int IirK = 6;
         public string Pacing = "ds";
         public string StartMode = "explicit";
-        public string SimdMode = "sse2";
+        public string SimdMode = "sse2-nt";
         public int BatchRefill = 1;
         public int PpmCache = 1;
         public int PrerollMs = 40;
@@ -583,11 +583,15 @@ namespace NuddcPanel
 
         public static string NormalizeSimdMode(string raw)
         {
-            if (string.IsNullOrEmpty(raw)) { return "sse2"; }
+            if (string.IsNullOrEmpty(raw)) { return "sse2-nt"; }
             string s = raw.Trim();
-            if (string.Equals(s, "avx2", StringComparison.OrdinalIgnoreCase)) { return "avx2"; }
+            if (string.Equals(s, "sse2", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "0", StringComparison.Ordinal)) { return "sse2"; }
+            if (string.Equals(s, "avx2", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "1", StringComparison.Ordinal)) { return "avx2"; }
             if (string.Equals(s, "sse2-nt", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(s, "sse2_nt", StringComparison.OrdinalIgnoreCase)) { return "sse2-nt"; }
+                string.Equals(s, "sse2_nt", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "2", StringComparison.Ordinal)) { return "sse2-nt"; }
             if (string.Equals(s, "no-simd-nt", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(s, "no_simd_nt", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(s, "nosimd-nt", StringComparison.OrdinalIgnoreCase) ||
@@ -599,8 +603,9 @@ namespace NuddcPanel
                 string.Equals(s, "no_simd", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(s, "nosimd", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(s, "0-simd", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(s, "scalar", StringComparison.OrdinalIgnoreCase)) { return "no-simd"; }
-            return "sse2";
+                string.Equals(s, "scalar", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "3", StringComparison.Ordinal)) { return "no-simd"; }
+            return "sse2-nt";
         }
 
         public void NormalizeInPlace()
@@ -821,7 +826,7 @@ namespace NuddcPanel
                     d.IirK = ReadInt(key, "IirK", 6);
                     d.Pacing = ReadStr(key, "Pacing", "ds");
                     d.StartMode = ReadStr(key, "StartMode", "explicit");
-                    d.SimdMode = ReadStr(key, "SimdMode", "sse2");
+                    d.SimdMode = ReadStr(key, "SimdMode", "sse2-nt");
                     d.BatchRefill = ReadInt(key, "BatchRefill", 1);
                     d.PpmCache = ReadInt(key, "PpmCache", 1);
                     d.PrerollMs = ReadInt(key, "PrerollMs", 40);
@@ -1333,7 +1338,7 @@ namespace NuddcPanel
             if (commonModern &&
                 uqUrbKMatch &&
                 t.QueueReq == 3 &&
-                string.Equals(t.SimdMode, "sse2", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(t.SimdMode, "sse2-nt", StringComparison.OrdinalIgnoreCase) &&
                 (prerollClamped || t.RateChangePrerollMs == 40))
             {
                 return "ultra-quiet";
@@ -1638,7 +1643,7 @@ namespace NuddcPanel
                 if (v != null) { return v.ToString(4); }
             }
             catch (Exception) { }
-            return "1.2.1.0";
+            return "1.2.2.0";
         }
 
         public static string ParseInfDriverVersion(string infContent)
@@ -3033,9 +3038,9 @@ namespace NuddcPanel
                 "「FB Filter=高精度」かつ「1以上」のとき、約4秒後に自動で+2段階深いCrystal Lock（例：6→8、352.8/384kHzは上限6）へ移行します。"));
 
             list.Add(new GuideEntry(
-                "simd", "ASIO変換命令", "ASIO SIMD", true, "おすすめ：SSE2 / 0-SIMD-NT",
+                "simd", "ASIO変換命令", "ASIO SIMD", true, "おすすめ：SSE2-NT / 0-SIMD-NT",
                 "音楽アプリ（ASIO）から受け取った左右の音を、NU-DDC向けに並べ替えるときのCPUの処理方式を選びます（どれを選んでも音データ自体は100%完全一致です）。",
-                "・SSE2（推奨）：4音ずつまとめて最短時間（0.3µs未満）で終わらせ、すぐCPUを休ませる標準方式。\n・0-SIMD（純整数）：高速計算用の専用回路を一切起こさず、通常の整数処理だけで消費電力の急変を抑える方式。\n・-NT付き（SSE2-NT / 0-SIMD-NT）：キャッシュに溜めずメモリへ直接書き込むことで、USB側が読み出す際のCPU間やり取り（ノイズ源）をなくす方式。",
+                "・SSE2-NT（推奨）：4音ずつ最短時間で並べ替えつつキャッシュを汚さずメモリへ直接書き込むことで、USB側が読み出す際のCPU間やり取り（L2スヌープ）をなくす最静粛方式。\n・SSE2（通常）：標準的なキャッシュ経由のSSE2書き込み。\n・0-SIMD / 0-SIMD-NT（純整数）：SIMD専用回路を一切起こさず、通常の整数処理だけで消費電力の急変を抑える方式（-NTは直接書き込み）。",
                 "ASIO再生時だけ有効です（WASAPIはもともと最もシンプルな純整数方式）。AVX2は一番大きな回路を動かす比較用です。再生中に1クリックで聴き比べできます。"));
 
             list.Add(new GuideEntry(
@@ -3083,7 +3088,7 @@ namespace NuddcPanel
 
             map["preset-ultra-quiet"] = new GuideEntry(
                 "preset-ultra-quiet", "音質モード：極限静音", "ultra-quiet", "おすすめ・最静粛",
-                "USB転送間隔16ms（384kHz時は4ms）・メモリ直結・省通信フィードバック・高精度フィルタ・SSE2など最静粛の最適設定を一括適用します。",
+                "USB転送間隔16ms（384kHz時は4ms）・メモリ直結・省通信フィードバック・高精度フィルタ・SSE2-NTなど最静粛の最適設定を一括適用します。",
                 "パソコンの割り込み回数（毎秒62.5回・送受信1:1同期）と電力変動を極限まで減らし、背景の静けさと見通しの良さを最優先にします。",
                 "変更した設定はドライバ内に自動保存され、PC再起動後も自動で復元されます。");
 
@@ -5423,8 +5428,8 @@ namespace NuddcPanel
             }, 6);
             _cmbSimd = CreateTuneCombo("--simd", new ComboItem[]
             {
-                new ComboItem("SSE2 (推奨)", "sse2"),
-                new ComboItem("SSE2-NT (直書)", "sse2-nt"),
+                new ComboItem("SSE2-NT (推奨・直書)", "sse2-nt"),
+                new ComboItem("SSE2 (通常)", "sse2"),
                 new ComboItem("0-SIMD (純整数)", "no-simd"),
                 new ComboItem("0-SIMD-NT (純整数直書)", "no-simd-nt"),
                 new ComboItem("AVX2 (比較用)", "avx2")
@@ -6673,8 +6678,8 @@ namespace NuddcPanel
                 AppendOpLog("[ERR] スクリプトが見つかりません: " + scriptPath);
                 SetStatusBarMessage("切り替え用パッケージが見つかりません", UiTheme.RedText);
                 string missingMsg = string.Equals(plan.ScriptFileName, "install_or_switch.ps1", StringComparison.OrdinalIgnoreCase)
-                    ? "ドライバ切替用パッケージ（scripts / drivers フォルダ）が見つかりませんでした。\n\n配布 ZIP（NU-DDC_Unofficial_Driver_v1.2.1_win64.zip）を展開したフォルダが移動・削除されている可能性があります。\nZIP を再度すべて展開し、展開フォルダ内の「0_コントロールパネルを開く.cmd」から起動してください。\n\n（音質モード・詳細設定・アンインストールはこの画面のまま利用できます）"
-                    : "アンインストール用スクリプトが見つかりませんでした。\n\n配布 ZIP（NU-DDC_Unofficial_Driver_v1.2.1_win64.zip）をすべて展開し、展開フォルダ内の「4_アンインストール（元のドライバへ戻す）.cmd」を実行してください。";
+                    ? "ドライバ切替用パッケージ（scripts / drivers フォルダ）が見つかりませんでした。\n\n配布 ZIP（NU-DDC_Unofficial_Driver_v1.2.2_win64.zip）を展開したフォルダが移動・削除されている可能性があります。\nZIP を再度すべて展開し、展開フォルダ内の「0_コントロールパネルを開く.cmd」から起動してください。\n\n（音質モード・詳細設定・アンインストールはこの画面のまま利用できます）"
+                    : "アンインストール用スクリプトが見つかりませんでした。\n\n配布 ZIP（NU-DDC_Unofficial_Driver_v1.2.2_win64.zip）をすべて展開し、展開フォルダ内の「4_アンインストール（元のドライバへ戻す）.cmd」を実行してください。";
                 MessageBox.Show(this, missingMsg, "パッケージが見つかりません", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -8108,7 +8113,7 @@ namespace NuddcPanel
             {
                 failures.Add("ultra-quiet failed to match when PrerollMs clamped by WASAPI Shared.");
             }
-            t.UrbMsReq = 4; t.IirShiftKReq = 5;
+            t.UrbMsReq = 4; t.IirShiftKReq = 5; t.SimdMode = "sse2";
             if (DriverService.DetectMatchingPreset(t, 48000) != "balanced")
             {
                 failures.Add("Preset detection failed for balanced.");
@@ -8288,6 +8293,38 @@ namespace NuddcPanel
                         !summary.Contains("疎FB OFF") || !summary.Contains("Batch 4x"))
                     {
                         failures.Add("CustomPresetData.BuildSummarySubtitle() unexpected: " + summary);
+                    }
+
+                    // v1.2.2 SIMD default & backwards-compatibility checks:
+                    //   (a) NormalizeSimdMode("") / unknown -> "sse2-nt"; explicit "sse2" preserved.
+                    //   (b) Missing "SimdMode" HKCU value falls back to "sse2-nt".
+                    //   (c) Explicitly saved "SimdMode" = "sse2" in HKCU loads back as "sse2".
+                    if (CustomPresetData.NormalizeSimdMode("") != "sse2-nt" ||
+                        CustomPresetData.NormalizeSimdMode("bogus-mode") != "sse2-nt" ||
+                        CustomPresetData.NormalizeSimdMode("sse2") != "sse2" ||
+                        CustomPresetData.NormalizeSimdMode("0") != "sse2")
+                    {
+                        failures.Add("NormalizeSimdMode sse2-nt default / explicit sse2 preservation check failed.");
+                    }
+                    using (RegistryKey kMissing = Registry.CurrentUser.OpenSubKey(testSubKey, true))
+                    {
+                        if (kMissing != null) { kMissing.DeleteValue("SimdMode", false); }
+                    }
+                    CustomPresetData missingSimdLoaded = CustomPresetStore.Load(testSubKey);
+                    if (missingSimdLoaded == null || missingSimdLoaded.SimdMode != "sse2-nt")
+                    {
+                        failures.Add("CustomPresetStore.Load missing SimdMode fallback expected 'sse2-nt', got '" +
+                                     (missingSimdLoaded != null ? missingSimdLoaded.SimdMode : "<null>") + "'.");
+                    }
+                    using (RegistryKey kLegacySse2 = Registry.CurrentUser.OpenSubKey(testSubKey, true))
+                    {
+                        if (kLegacySse2 != null) { kLegacySse2.SetValue("SimdMode", "sse2", RegistryValueKind.String); }
+                    }
+                    CustomPresetData legacySse2Loaded = CustomPresetStore.Load(testSubKey);
+                    if (legacySse2Loaded == null || legacySse2Loaded.SimdMode != "sse2")
+                    {
+                        failures.Add("CustomPresetStore.Load explicit 'sse2' compat check failed (got '" +
+                                     (legacySse2Loaded != null ? legacySse2Loaded.SimdMode : "<null>") + "').");
                     }
                 }
 
@@ -9073,10 +9110,10 @@ namespace NuddcPanel
             snap.CustomDriverResponding = true;
             snap.Pnp.FoundPresent = true;
             snap.Pnp.Service = "nuddc_drv";
-            snap.Pnp.DriverVersion = "1.2.1.0";
-            snap.Pnp.DriverDate = "12-27-2026";
+            snap.Pnp.DriverVersion = "1.2.2.0";
+            snap.Pnp.DriverDate = "12-28-2026";
             snap.Pnp.InfPath = "oem23.inf";
-            snap.PackagedDriverVersion = "1.2.1.0";
+            snap.PackagedDriverVersion = "1.2.2.0";
             snap.Pnp.EnableWasapiChild = 1;
             snap.Pnp.KsChildPresent = ksAttached;
             snap.Pnp.KsChildProblemCode = 0U;
@@ -9110,7 +9147,7 @@ namespace NuddcPanel
                 "  Start Mode : explicit (margin 6 ms)\n" +
                 "  Debug EP0 Poll : 0 ms (OFF - silent)\n" +
                 "  Target ASIO CPU: auto (OS scheduler)\n" +
-                "  ASIO SIMD Mode : sse2\n" +
+                "  ASIO SIMD Mode : sse2-nt\n" +
                 "  ASIO Batch     : 1x\n" +
                 "  Telemetry Mode : 0 (Silent)\n" +
                 "  Rate Preroll   : 40 ms (rate-change only)\n" +
@@ -9292,7 +9329,7 @@ namespace NuddcPanel
                 !s.AsioBufferFrames.HasValue || s.AsioBufferFrames.Value != 1024 ||
                 s.Tuning.Generation != 7 || s.Tuning.UrbMsEff != 16 || s.Tuning.QueueEff != 3 || s.Tuning.FbUrbReq != "auto" ||
                 s.Tuning.FbUrbEff != 16 || s.Tuning.FbFilter != "ultra-pure" || s.Tuning.Pacing != "ds" ||
-                s.Tuning.IirShiftKEff != 6 || s.Tuning.TargetAsioCpuArg != "auto" || s.Tuning.SimdMode != "sse2" ||
+                s.Tuning.IirShiftKEff != 6 || s.Tuning.TargetAsioCpuArg != "auto" || s.Tuning.SimdMode != "sse2-nt" ||
                 s.Tuning.BatchMultiplier != 1 ||
                 s.Tuning.FbSparseReq != 1 || s.Tuning.ChainedMdlReq != 1 || s.Tuning.PpmCacheReq != 1 ||
                 s.Tuning.RateChangePrerollMs != 40 || s.Tuning.FbSparseStatus != "ON" ||
@@ -9437,7 +9474,7 @@ namespace NuddcPanel
             }
             DriverStatusSnapshot carried = new DriverStatusSnapshot();
             DriverService.CarryForwardLiveTickContext(s, carried);
-            if (carried.PackagedDriverVersion != "1.2.1.0")
+            if (carried.PackagedDriverVersion != "1.2.2.0")
             {
                 failures.Add("CarryForwardLiveTickContext failed to preserve PackagedDriverVersion (got '" + carried.PackagedDriverVersion + "').");
             }
@@ -9541,31 +9578,31 @@ namespace NuddcPanel
                 {
                     failures.Add("8192 ASIO buffer normalization or combo selection failed (got '" + mw.SelectedAsioBufferComboValue + "').");
                 }
-                if (DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/27/2026,9.9.9.9\r\nDriverVer = 12/27/2026,1.2.1.0 ; comment\r\n") != "1.2.1.0" ||
+                if (DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/27/2026,9.9.9.9\r\nDriverVer = 12/27/2026,1.2.2.0 ; comment\r\n") != "1.2.2.0" ||
                     DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/27/2026,9.9.9.9\r\n") != string.Empty ||
-                    !DriverService.IsNewerDriverVersion("1.2.0.0", "1.2.1.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.1.0", "1.2.1.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.2.0", "1.2.1.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.1", "1.2.1.0") ||
-                    DriverService.IsNewerDriverVersion("1.10.0.0", "1.2.1.0") ||
-                    !DriverService.IsNewerDriverVersion("1.2.1.0", "1.10.0.0") ||
-                    mw.CurrentHeaderVersionText != "v1.2.1.0")
+                    !DriverService.IsNewerDriverVersion("1.2.1.0", "1.2.2.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.2.0", "1.2.2.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.3.0", "1.2.2.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.2", "1.2.2.0") ||
+                    DriverService.IsNewerDriverVersion("1.10.0.0", "1.2.2.0") ||
+                    !DriverService.IsNewerDriverVersion("1.2.2.0", "1.10.0.0") ||
+                    mw.CurrentHeaderVersionText != "v1.2.2.0")
                 {
                     failures.Add("Header version badge / ParseInfDriverVersion / IsNewerDriverVersion check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.0.0";
+                snap.Pnp.DriverVersion = "1.2.1.0";
                 mw.ApplyStatusToUi(snap);
-                if (mw.CurrentHeaderVersionText != "v1.2.0.0 (最新 v1.2.1.0)")
+                if (mw.CurrentHeaderVersionText != "v1.2.1.0 (最新 v1.2.2.0)")
                 {
                     failures.Add("Header version badge update-available check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.2.0";
+                snap.Pnp.DriverVersion = "1.2.3.0";
                 mw.ApplyStatusToUi(snap);
-                if (mw.CurrentHeaderVersionText != "v1.2.2.0")
+                if (mw.CurrentHeaderVersionText != "v1.2.3.0")
                 {
                     failures.Add("Header version badge newer-live-than-pkg check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.1.0";
+                snap.Pnp.DriverVersion = "1.2.2.0";
                 mw.ApplyStatusToUi(snap);
 
                 // Verify quiet-mode DiagnosticsWindow snapshot strip (zero timers, shows SHM 64b-SG / Pool<4GB)
@@ -9588,14 +9625,14 @@ namespace NuddcPanel
                     string fakeHybridInf = System.IO.Path.Combine(tempCtlRoot, "drivers", "hybrid", "nuddc_hybrid.inf");
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(fakeHybridCtl));
                     File.WriteAllText(fakeHybridCtl, "dummy", Encoding.ASCII);
-                    File.WriteAllText(fakeHybridInf, "[Version]\r\nDriverVer = 12/27/2026,1.2.1.0\r\n", Encoding.ASCII);
+                    File.WriteAllText(fakeHybridInf, "[Version]\r\nDriverVer = 12/27/2026,1.2.2.0\r\n", Encoding.ASCII);
                     string resolvedCtl = PathResolver.FindCtlExe(tempCtlRoot);
                     if (!string.Equals(resolvedCtl, fakeHybridCtl, StringComparison.OrdinalIgnoreCase))
                     {
                         failures.Add("PathResolver.FindCtlExe did not prefer repo drivers\\hybrid over Program Files (got '" + resolvedCtl + "').");
                     }
                     string pkgVer = DriverService.ReadPackagedDriverVersion(tempCtlRoot);
-                    if (pkgVer != "1.2.1.0")
+                    if (pkgVer != "1.2.2.0")
                     {
                         failures.Add("DriverService.ReadPackagedDriverVersion failed on drivers\\hybrid\\nuddc_hybrid.inf (got '" + pkgVer + "').");
                     }

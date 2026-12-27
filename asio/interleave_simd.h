@@ -32,7 +32,7 @@ SimdLevel GetMaxSupportedSimdLevel() noexcept;
 StereoInterleaveFn SelectPcmS32Interleaver(SimdLevel level) noexcept;
 
 // Resolves the PCM S32LE interleave kernel for a live-requested ABI SIMD mode
-// (0 = SSE2 default, 1 = AVX2, 2 = SSE2_NT non-temporal, 3 = NOSIMD pure integer GPR,
+// (0 = SSE2 temporal, 1 = AVX2, 2 = SSE2_NT non-temporal default, 3 = NOSIMD pure integer GPR,
 //  4 = NOSIMD_NT pure integer GPR MOVNTI + SFENCE), safely falling back if unsupported.
 StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t requestedSimdMode) noexcept;
 

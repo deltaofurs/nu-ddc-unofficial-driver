@@ -1,9 +1,36 @@
-# Changelog / パッチノート（`v1.0.0.0` → `v1.2.1`）
+# Changelog / パッチノート（`v1.0.0.0` → `v1.2.2`）
 
-WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.1`）までの全更新履歴です。  
+WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.2`）までの全更新履歴です。  
 USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0）であり、XMOS / Thesycon / JLsounds 製ドライバのコードやバイナリは一切含みません。
 
 > `v1.0.0.0` 〜 `v1.1.0.21` は個人開発フェーズの更新履歴、`v1.2.0` 以降が一般公開向け **Public Edition** です。
+
+---
+
+## `v1.2.2`（2026-12-28 — 先行版 / Preview）
+
+ABI・GUI レイアウト互換を 100% 維持したまま、全層でさらにバイナリサイズと CPU 負荷（L2 スヌープ・キャッシュライン書換え・ロック競合・スタック使用量）を削減した先行版アップデートです。
+
+### 音質・静粛性のさらなる改善（既定値 ＆ 内部最適化）
+- **既定 ＆ `極限静音` プリセットの ASIO SIMD を `SSE2-NT` へ更新**：CPU の L2 キャッシュへ音声データを滞留させずメモリへ直接書き込むことで、USB 転送時のキャッシュやり取り（L2 HITM スヌープ）を抑えた最静粛動作を既定にしました（全 x86-64 CPU 対応・音データ 100% ビットパーフェクト一致）。
+  - ※ `v1.2.0` / `v1.2.1` から上書き更新する場合、保存済みの `SSE2` 設定は自動破壊されません。`SSE2-NT` へ切り替えるにはコントロールパネルで **「極限静音」を 1 回押し直す** か、`ASIO SIMD` を `SSE2-NT` に変更してください。
+- **カーネル完了処理のさらなる軽量化 ＆ 省電力最適化**：USB 転送完了時の不要なイベント参照カウント操作と Spectre-V1 バリア（`lfence`）をゼロ化し、16 ms ごとに書き換わるキャッシュライン数も圧縮してカーネル本体をさらに縮小しました。
+- **ASIO 再生ループの超軽量化 ＆ 共有メモリロック撤去**：ASIO ワーカースレッドの待機同期から共有メモリ上の `LOCK` 命令を排除し、冷たい設定更新処理とバッファ構造体をメインループ外へ分離してスタック使用量を大幅削減しました。
+
+### コントロールパネル ＆ 互換性改善
+- **SIMD 選択肢の表記を整理**：`SSE2-NT (推奨・直書)` / `SSE2 (通常)` へ統一し、ガイド説明と表記を完全一致させました。
+- **カスタムプリセット互換保護**：`SimdMode` 未保存キーの既定フォールバックを `sse2-nt` へ更新しつつ、明示保存済みの `sse2` 設定はそのまま保持されます。
+
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+- **`#1` 既定／`極限静音` `ASIO SIMD = SSE2-NT` 全層ロックステップ更新**：`driver/pacing_core.h`・`asio/mmcss_thread.h`・`asio/mmcss_thread.cpp`・`asio/nuddc_asio.cpp`・`ctl/ctl_core.cpp`・`gui/NuddcPanel.cs`（`CustomPresetStore.Load` 欠損キーフォールバック・プルダウン表記含む）・全テスト・ドキュメントを同期。
+- **`#2` Hot-6 完了経路の `NotifyEvent` `ObRef`/`ObDeref` 撤去**（`driver/stream_engine.c`）：`NuddcOutUrbCompletion` / `NuddcFbUrbCompletion` / `NuddcFailStreamOnFbLossLockedCold` / `NuddcHandleOutDispatchFailCold` で `+1` 実行ピン保護下の `KeSetEvent` 直接呼び出しへ統一（`NuddcStreamLiveTuningCommitLocked` および Hybrid WASAPI `WaveRtEvents` の `ObRef`/`ObDeref` は厳格維持）。
+- **`#3` `NuddcOutBoundsSpectreMask64`（`lfence 5 → 0`）**：`driver/pacing_core.h`（非ページ）＋`NuddcPrepareOutSlotLocked` へ 64-bit 無分岐マスクを導入し、32-bit `0x20000000U * 8U` ラップ境界も同時解消。
+- **`#4` ダーティ・キャッシュライン圧縮**（`driver/driver.h` / `driver/stream_engine.c`）：`NUDDC_OUT_URB_SLOT.SubmitSp` を `+168 → +32`（CL0）へ移設し CL1/CL2 を定常 100% RO 化、`NUDDC_STREAM_ENGINE` のホット書換え変数を CL4 末尾〜CL6 前半へ集約し Per-session ゼロ初期化範囲を `[TotalFramesSent..PrerollFramesRemaining)`（124 B・34 フィールド）へ再構成（`C_ASSERT` 全検証）。
+- **`#5` ASIO SHM-Lockless Dekker ＋ `SyncLiveTuningCold` 分離**（`asio/mmcss_thread.h` / `asio/mmcss_thread.cpp`）：`ShmStoreLoadFenceStackLocal`（x64 `__faststorefence()` / x86 スタック `_InterlockedOr`・0 `mfence`）・`ShmDekkerSetFlagLockless32`・`CalcAsioWaitTimeoutMs` を導入し、`InitRunLoopCold` / `SyncLiveTuningCold` / `DispatchPostRefillNotificationsCold` を `__declspec(noinline)` 分離、`m_liveTuning` / `m_asioTime` を専用 64 B キャッシュラインへ退避（`RunLoop` `/GS = 0`・x64 `XMM = 0`・`<lambda_2> = 0`・SHM Page 0 `LOCK = 0`）。
+
+</details>
 
 ---
 

@@ -1529,7 +1529,7 @@ void BuildPresetTuning(TuningPreset preset, uint32_t sampleRateHz, NUDDC_TUNING_
             outParams.FbUrbMs               = NUDDC_FB_URB_MS_AUTO;
             outParams.FbPhaseAlign          = 1U;
             outParams.FeedbackFilterMode    = NUDDC_FB_FILTER_ULTRAPURE_2;
-            outParams.AsioSimdMode          = NUDDC_SIMD_SSE2;
+            outParams.AsioSimdMode          = NUDDC_SIMD_SSE2_NT;
             outParams.TelemetryMode         = NUDDC_TELEM_SILENT;
             outParams.RateChangePrerollMs   = static_cast<uint16_t>(NUDDC_DEFAULT_PREROLL_MS);
             outParams.ExtFlags              = static_cast<uint16_t>(NUDDC_EXT_REQ_DEFAULT_MASK);
