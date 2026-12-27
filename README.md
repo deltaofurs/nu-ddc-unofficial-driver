@@ -1,6 +1,11 @@
-# NU-DDC Unofficial Minimal Driver (`v1.2.1` Public Edition)
+# NU-DDC Unofficial Minimal Driver (Public Edition)
 
 WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向けの、**非公式・個人制作 Windows x64 カスタム USB Audio 2.0 ドライバ**です。
+
+> [!NOTE]
+> **リリースチャンネル（安定版 / 先行版）**
+> - **安定版（Stable / おすすめ）**：[`v1.2.0` (Latest)](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases/latest) — 通常利用はこちらをおすすめします。
+> - **先行版（Preview / Pre-release）**：[`v1.2.1`〜 (Releases 一覧)](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases) — 新しい改善や修正をいち早く試したい方向けです（`Pre-release` ラベル付き）。
 
 > [!WARNING]
 > **非公式・無保証（AS-IS）**
