@@ -1,9 +1,61 @@
-# Changelog / パッチノート（`v1.0.0.0` → `v1.2.2`）
+# Changelog / パッチノート（`v1.0.0.0` → `v1.2.3`）
 
-WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.2`）までの全更新履歴です。  
+WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.3`）までの全更新履歴です。  
 USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0）であり、XMOS / Thesycon / JLsounds 製ドライバのコードやバイナリは一切含みません。
 
 > `v1.0.0.0` 〜 `v1.1.0.21` は個人開発フェーズの更新履歴、`v1.2.0` 以降が一般公開向け **Public Edition** です。
+
+---
+
+## `v1.2.3`（2026-12-29 — 先行版 / Preview）
+
+ABI・GUI レイアウト互換を 100% 維持したまま、ASIO 起動時の不要 DLL 排除・再生中キャッシュラインの追加圧縮・起動時スパイク耐性強化・WASAPI バッファ制御の静粛化・リング折返し最適化をまとめて実施し、コントロールパネルと README の解説も平易な日本語へ刷新した先行版アップデートです。
+
+### 音質・静粛性・同期精度の改善
+- **ASIO / CLI から不要な Windows システム DLL 13 本を完全排除**：デバイス探索を `SETUPAPI.dll` から軽量な `cfgmgr32.dll` へ完全移行し、ASIO ホスト起動時に巻き込まれていた不要 DLL 13 本（約 1.6 MB のメモリ・不要待機スレッド 2 本）を撤去。デバイス列挙も約 7 倍高速化しました。
+- **全バイナリを大幅軽量化 ＆ ASIO 常駐コードページをさらに削減**：ASIO DLL から MSVC 遅延初期化ロック（`_Init_thread_*`）と `SleepConditionVariableSRW`／`WakeAllConditionVariable` 依存を完全撤去し、非再生系コードの小型化＋ホットパス最高速維持により、ロックされる ASIO 実行コードおよび Hybrid 子ドライバ（`nuddc_ks.sys`）のページ数をさらに削減しました。
+- **再生中に書き換わるキャッシュライン数をさらに削減**：カーネルのペーシング状態・OUT スロット・疎フィードバック（Sparse 1-pkt FB）スロットの配置を再設計し、不要な書込み専用フィールドを撤去。定常 Sparse 1-pkt FB 処理を 1 キャッシュライン（64 B）内で完結させ、Hot-6 完了処理もさらに小型化しました。
+- **再生開始直後のクロック異常値（スパイク）耐性を大幅強化**：起動捕捉（Capture）を 0-DIV 3 点 Med3-Hampel 方式へ刷新し、1〜4 発目のどこに `±300 ppm` 級のスパイクが混入しても同期ズレ残留 **0.0000 ppm**・履歴窓への汚染 0 を達成しつつ、通常起動時の精度劣化も **0.000%** に抑えました。
+- **WASAPI 再生の静粛性と安全制御を大幅改善**：厳密なフレーム数ベースの安全クランプへ統一し、音切れ防止の余裕を守りつつ WASAPI 排他（例：`foobar2000 Event 100 ms` 等）での転送間隔を `8ms×Q3 → 16ms×Q2` へ静粛化。周波数切替時の無音プリロール上限も滑らかに連続化し、ライブ設定変更の自由度を高めました。
+- **ASIO メモリ直書転送のリング折返しを最適化 ＆ 停止／列挙の安全性を強化**：`SSE2-NT` / `0-SIMD-NT` モードでバッファ末尾から先頭へ折り返す際の書き込み完了同期（`_mm_sfence()`）を 1 回へ統合し、ライブ URB 縮小直後の停止フェード早期打切り防止・ppm キャッシュ初期化境界保護・GUI/CLI デバイス列挙の安全化も実施しました。
+- **ASIO 単一コア自動追従 ＆ 上級者向け「隔離コア限定 NO-MMCSS（オプトイン）」を追加（既定 OFF）**：音楽プレーヤーを任意の単一隔離コアへ固定している環境では `--asio-cpu` を手動設定せずともそのコアへ自動追従し、5 重安全ガード（オプトイン・CPU #2 以上ハード固定検証・4 論理 CPU 以上・プロセス優先度 HIGH/REALTIME・メモリピン留め＋`HARDWS_MIN`）をすべて満たす上級環境に限り、Windows（MMCSS）の毎秒約 196 回の優先度切替を止めて一定の最上位優先度で動作できます（通常環境は既定 OFF・条件未達や再生中のコア解除時は自動で標準 MMCSS へ安全復帰）。
+
+### コントロールパネル ＆ ドキュメントの改善
+- **GUI に上級設定欄 `[上級者向] 隔離コア限定 NO-MMCSS（オプトイン）` を追加**：右側カード（`Crystal Lock` の直上）および説明一覧ウィンドウへ追加し、UAC 不要の HKCU 保存・警告確認ダイアログ（既定「いいえ」）・ライブ監視競合保護を実装しました。
+- **WASAPI 自動調整時の GUI 表示を正確化**：`URB Queue（同時転送本数）` 行にも実効値タグ（`→Q2` 等）を表示できるよう対応し、転送間隔のみ／同時本数のみ／両方調整時のステータス表記を「`WASAPI再生中は...`」へ統一（未取得時の誤表示フォールバック保護も追加）。
+- **設定ガイドを「結論先出し・専門語ゼロ・1 行箇条書き」へ刷新**：`ASIO Batch`・`URB同期バッファ`・`Pacing`・`ASIO SIMD` の解説文を GUI（右下ライブガイド＋詳細説明一覧）と `README.md` で完全統一し、`176.4 kHz` の URB 同期（通常・長め共通、7056 fr）で完全同期させる手動 `2x` 案内や「迷ったときの選び方・聴き比べのコツ」を追加しました。
+- **ガイド表示の保護 ＆ スクリーンショット刷新**：右下ライブガイドへ縮小・高 DPI 時の自動スクロール保護（通常画面ではスクロールバー非表示）を追加し、`--self-test` へ禁則語ガードおよび `cfgmgr32` Multi-SZ 検証を追加。`README.md` の GUI スクリーンショットも `v1.2.3.0` / `SSE2-NT` 基準へ更新しました。
+
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+- **`[S-1]` `SETUPAPI.dll` → `cfgmgr32.dll` 完全置換 ＆ 不要 DLL 13 本撤去**（`asio/nuddc_asio.{h,cpp}` / `asio/CMakeLists.txt` / `ctl/ctl_core.{h,cpp}` / `ctl/main.cpp` / `ctl/CMakeLists.txt`）：
+  - `asio` から `#include <setupapi.h>`・`setupapi` リンクを完全削除し、`LoadLibraryExW(L"cfgmgr32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)` による動的解決（全終了経路で `FreeLibrary`・`CR_BUFFER_SMALL` 最大 4 回リトライ・`stackBuf[1024]`＋上限 `1048576` 文字 [2 MiB]＋NUL 終端保証）へ移行。
+  - `ctl` も `cfgmgr32` / `advapi32` のみリンクし、`CM_Get_Device_Interface_List*`・`CM_Get_Device_ID_List*`・`CM_Locate_DevNodeW`・`CM_Get_DevNode_Registry_PropertyW` へ置換（`nuddc_asio64/32.dll`・`nuddc-ctl.exe` すべてで `SETUPAPI` / `WINTRUST` / `CRYPT32` / `bcrypt` 依存 0）。
+- **バイナリ最適化 ＆ 無駄コード削減 ＆ 汎用監査バグ修正**（`driver/` / `driver_ks/` / `asio/` / `ctl/` / `gui/`）：
+  - **`driver_ks`**：`nuddc_ks.vcxproj` Release を `/O1 /Os` 化し、非ページ Hot-4 WaveRT 関数（`GetPosition` / `SetWritePacket` / `GetOutputStreamPresentationPosition` / `GetPacketCount`）のみ `#pragma optimize("t", on)` で最高速維持。未使用 `POOL_TYPE` `operator new/delete` および書込専用 3 メンバ（`m_ContainerBitsPerSample` / `m_ActualBytes` / `m_NotificationCount`）を削除。
+  - **`asio`**：`mmcss_thread.cpp` / `interleave_simd.cpp` の関数内 `static` を単一 `ResolveKernel32Proc`＋名前空間 `std::atomic` キャッシュへ置換し、MSVC マジック静的ガード（`_Init_thread_* = 0`）と `SleepConditionVariableSRW`／`WakeAllConditionVariable` インポートを完全削除。コールド COM 3 TU（`dllmain.cpp` / `class_factory.cpp` / `nuddc_asio.cpp`）のみ `/O1` 化（D9025 警告 0・ホット 3 TU は厳格 `/O2`・`outputReady()` は `/Ot` 維持、`DeviceIoControlRetryBusy` `noinline` 化）、stats→tuning キャッシュ同期を `ApplyStatsTuningToCache` / `SyncCachedTuningFromStats` へ統合、未使用 `ShmInterlockedOr32()` および起動前重複ピン留め（`m_prePinnedOnStart`）を削除、`InterleavePcmS32_Scalar` を厳格 `0 XMM` 化。
+  - **`driver`**：`NuddcInvalidatePpmCacheLocked` の `RtlZeroMemory` 範囲を `[CachedRate16_48 .. CachedFamilyValid]` へ明示限定（連続性 `C_ASSERT` 追加）、`NuddcStreamStopBeginLocked` のドレイン待機計算へ実インフライト `OutSlots[s].UrbMsInFlight` 合計を採用（ライブ URB 縮小直後の停止フェード早期打切り防止）、`ioctl.c` / `ks_bus.c` の重複 `NuddcKernelSampleRateToBit` 呼び出しを `rateBit` へキャッシュ、到達不能・恒真判定（`ioctl.c` / `stream_engine.c` / `pacing_core.h`）を整理。
+  - **`ctl` ＆ `gui`**：`ctl/main.cpp` から未使用 `<cmath>` を削除し `RegQueryValueExW` / `CM_DRP_DRIVER` の NUL 終端を明示保護。CLI / GUI に残っていた旧プリセット名 `v334-like` を `compat` へ完全統一。`gui/NuddcPanel.cs` の `FindFirstNuddcDeviceInterfacePath()` へ `CR_BUFFER_SMALL` 最大 4 回リトライ・`1048576` 文字上限・`VID_20B1&PID_3066` 優先 Multi-SZ 走査を追加。
+- **`[A-2]` 厳密フレーム領域 WaveRT クランプ統一 ＆ プリロール連続化 ＆ GUI 表記改善**（`driver/pacing_core.h` / `driver/stream_engine.c` / `gui/NuddcPanel.cs`）：
+  - `PAGE` ヘルパ `NuddcIsWasapiUrbQueueSafe` / `NuddcCalcWasapiSafeUrbQueue` へ統合（`Hot-6 +0 B`、Event `+100 ppm` / Push `+500 ppm`＋Shared/`<= 12 ms` 余裕ガード）。`NuddcCalcPoolGeometry` を `(maxUrbMs, Q2)` / `(1 ms, maxSlots)` の 2 重クエリ化し、`RateChangePrerollMs` 上限を `periodMsRound` 基準の `min(200, periodMsRound * 2)` へ連続化。
+  - `gui/NuddcPanel.cs` で `_rowQueue`（`URB Queue` 行）を紐づけて `urbClamped` / `queueClamped` を厳密分離（`HasValues == false` や `Eff == 0` 時は `"0ms"` / `"→Q0"` を描画せず `"安全制限を自動適用中"`＋空タグへフォールバック）し、WASAPI 調整ピル文言を統一。
+- **`[B-2]` `interleave_simd.cpp` リング折返し単一 `_mm_sfence()` 統合**（`asio/interleave_simd.cpp`）：
+  - `SSE2-NT` / `0-SIMD-NT` の非インライン・非フェンス内部コアを分離し、`WriteInterleavedToRing` / `WriteSilenceToRingForMode` の 2 セグメント折返し外側で `_mm_sfence()` を 1 回だけ実行（公開単体カーネルの `_mm_sfence()`・`0-SIMD-NT` の `0 XMM`・`RunLoop +0 B` を維持）。
+- **`[K2-P1]` ダーティ CL 追加圧縮 ＆ デッドフィールド撤去 ＆ 1-CL 疎 FB 完結化**（`driver/pacing_core.h` / `driver/driver.h` / `driver/stream_engine.c`）：
+  - `NUDDC_PACING_STATE`（`224 B` 不変・暗黙パディング 0）を RO/起動専用（`0..103 B`）・FB 専用 RW（`104..167 B`）・Q16.48 コア＋`Rate32_32 (@208)`/`PhaseAcc32_32 (@216)`（`168..223 B`）へ分離し、末尾 CL `0x7C0` を `Engine.SubmittedFrameIndex` と共有。
+  - `NUDDC_OUT_URB_SLOT`（`192 B` 不変）から書込み専用デッドフィールド `ZeroCopyStartFrame`（11 書込 / 0 読出）を完全撤去し、`SubmitSp` を `+0` へ配置（CL1/CL2 100% RO）。
+  - `NUDDC_FB_URB_SLOT`（`128 B` 不変）の `FbMsInFlight`/`SubmittedPackets` を `uint8_t` へ狭幅化し、Sparse 1-pkt FB の全ホット RW/RO フィールドを CL0（`0..63 B`）へ完結収容（CL1 アクセス 0）。
+- **`[B3-Med3Hampel]` 0-DIV 3 点 Med3-Hampel 起動捕捉**（`driver/pacing_core.h`）：
+  - 64-bit 逆数テーブル＋`((cnt - 1U) & 15U)` マスクの `NuddcDivSmallToQ32`（`0 div/idiv`・`0 lfence`・`0 XMM`・`0 /GS`・`|dSum| < 429M` で 0 ULP）を導入。
+  - `NuddcPacingSnapAndRecapture`（`resetHist != 0 || CaptureRemaining > 0` 履歴初期化）と `NuddcPacingCaptureStep`（Sample `#0/#1/#2/#3+` Med3-Hampel インライア平均＋スパイク棄却時の `FbHist16_16[0..2]` 必須サニタイズ、`+0 B` 構造体増分）を実装。
+- **`[B-1]` ASIO 単一コア自動追従 ＆ 隔離コア限定 `NO-MMCSS` オプトイン（5 重安全ガード付・既定 OFF）**（`asio/mmcss_thread.{h,cpp}` / `asio/nuddc_asio.{h,cpp}` / `gui/NuddcPanel.cs`）：
+  - `ResolveAutoFollowTargetCpu` / `ResolveEffectiveAsioTargetCpu` を `Start()`・`ThreadEntryProc()`・`ApplyRequestedAffinity()` の 3 箇所へ統一適用（単一ビット `ProcessAffinityMask` 環境は任意の論理コアへ自動追従、複数コア環境は公開版既定 `auto` を 100% 維持・`RunLoop()` 本体 0 変更）。
+  - `HKCU\Software\NuddcUnofficial\NoMmcssDedicatedCore`（`REG_DWORD == 1` 厳格一致・x64/x86 WoW64 共有・UAC 不要）による既定 OFF オプトインと `ShouldUseDedicatedCoreNoMmcss` 5 重ガード（`HIGH/REALTIME` 厳密等値比較・`VerifyCurrentThreadHardPinnedToCpu`・4 CPU 以上・`m_doubleBuf.IsLocked() && IsShmActiveRangeFullyLocked()`＋オプトイン時限定 `HARDWS_MIN` 有効化で既定 OFF の M4 クォータ挙動を維持）を実装。再生中に `SyncLiveTuningCold()` で `CPU < 2` 変更・ピン失敗・外部アフィニティ解除を検知したら `FallbackEnrollMmcssCold()` で即座に標準 MMCSS へ安全復帰（`m_hAvrt` / `m_usingNoMmcss` は `m_asioTime` 後方配置で `CacheLineOffsets` 64 B 配置不変）。
+  - GUI 右側カード（`_rowCrystalLock` 直上）および `HelpReferenceWindow`（琥珀カード「上級」バッジを `CrystalLockAuto` 直上）へ `_rowNoMmcss` を追加し、警告確認ダイアログ（既定 `No`）・`CarryForwardLiveTickContext` 引き継ぎ・厳格 `RegistryValueKind.DWord` 型検証・`_switchConfirmOpen` / `++_statusEpoch` 競合遮断を完備。
+- **GUI 解説刷新 ＆ テスト拡充**：`gui/NuddcPanel.cs`（`GuideCatalog` 4 項目平易化・`NoMmcssAdvanced` 追加・`BuildGuidePanelCard` `ScrollViewer` 保護・`--self-test` 禁則語 0 件＆通常画面スクロールバー非表示検査＆`[A-2]` クランプ／`_rowQueue`／`_rowNoMmcss` DPI 検査＆`cfgmgr32` Multi-SZ 検査・144 DPI プレビュー出力）、`README.md` 同期、`docs/images/` スクショ再生成、`tests/test_pacing.cpp` / `tests/test_abi_layout.cpp` / `tests/test_asio_core.cpp` / `tests/test_ctl_core.cpp` 追加。
+
+</details>
 
 ---
 

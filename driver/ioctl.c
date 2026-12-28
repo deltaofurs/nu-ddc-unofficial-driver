@@ -112,7 +112,6 @@ NuddcIoctlApplyEngineFormat(
         if (RequestCompactRing &&
             DevCtx->ChainedMdlsSupported &&
             ((tuning.ExtFlags & NUDDC_EXT_REQ_CHAINED_MDL) != 0U) &&
-            ((tuning.ExtFlags & NUDDC_EXT_STAT_CHAINED_MDL_FALLBACK) == 0U) &&
             (snap.ChainedMdlFallbackLatched == 0U) &&
             (tuning.ZeroCopyMode != 0U)) {
             uint32_t batchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_EXT_GET_BATCH_CODE(tuning.ExtFlags));
@@ -239,6 +238,7 @@ NuddcHandleSetFormat(
     NUDDC_ALT_CAP        targetAlt;
     uint32_t             silenceWord;
     uint32_t             ringCap = NUDDC_RING_CAPACITY_FRAMES;
+    uint32_t             rateBit;
     LONG                 curState;
 
     PAGED_CODE();
@@ -256,7 +256,8 @@ NuddcHandleSetFormat(
     RtlCopyMemory(&reqIn, inBuf, sizeof(reqIn));
 
     /* Validate v1 PCM 44.1..384 kHz format parameters strictly before taking lock */
-    if ((NuddcKernelSampleRateToBit(reqIn.SampleRateHz) & NUDDC_RATE_MASK_V1_ALL) == 0U) {
+    rateBit = NuddcKernelSampleRateToBit(reqIn.SampleRateHz);
+    if ((rateBit & NUDDC_RATE_MASK_V1_ALL) == 0U) {
         return STATUS_NOT_SUPPORTED;
     }
     if (reqIn.FormatTag != NUDDC_FMT_PCM_S32LE) {
@@ -278,7 +279,7 @@ NuddcHandleSetFormat(
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
     }
-    if ((DevCtx->Caps.SupportedRatesMask & NuddcKernelSampleRateToBit(reqIn.SampleRateHz)) == 0U) {
+    if ((DevCtx->Caps.SupportedRatesMask & rateBit) == 0U) {
         status = STATUS_NOT_SUPPORTED;
         goto Exit;
     }

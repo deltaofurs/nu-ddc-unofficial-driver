@@ -553,7 +553,6 @@ NuddcResetOutSlotLocked(
     Slot->UsedPreroll                          = 0U;
     Slot->UsedPostroll                         = 0U;
     Slot->UsedExplicitFrame                    = 0U;
-    Slot->ZeroCopyStartFrame                   = 0ULL;
     Hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = ~0ULL;
     Slot->InUse                                = 0U;
     if (eng->ActiveOutCount > 0U) {
@@ -973,7 +972,6 @@ NuddcStreamResetPoolsForIdleReuse(
             return;
         }
 
-        slot->ZeroCopyStartFrame = 0ULL;
         slot->SubmittedFrames    = 0U;
         slot->SubmittedPackets   = 0U;
         slot->UrbMsInFlight      = 0U;
@@ -1063,26 +1061,49 @@ NuddcCalcPoolGeometry(
         maxFbMs  = 16U;
     }
 
-    /* WaveRT session ceilings matching NuddcTuningApplyClampForWasapiEx (exact gcd beat lateness) */
+    /* WaveRT session ceilings unified via NuddcCalcWasapiSafeUrbQueue (dual query) */
     if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_WASAPI &&
         DevCtx->Ks.BufferFrames > 0U) {
-        uint32_t notifCount   = DevCtx->Ks.NotificationCount;
-        uint32_t periodFrames = (notifCount >= 2U)
-                              ? (DevCtx->Ks.BufferFrames / notifCount)
-                              : (DevCtx->Ks.BufferFrames / 2U);
-        uint32_t periodMs     = (uint32_t)(((uint64_t)periodFrames * 1000ULL) / (uint64_t)sampleRateHz);
-        uint32_t maxSafeMs    = NuddcCalcWasapiMaxSafeInFlightMs(periodMs);
+        uint32_t notifCount    = DevCtx->Ks.NotificationCount;
+        uint32_t periodFrames  = (notifCount >= 2U)
+                               ? (DevCtx->Ks.BufferFrames / notifCount)
+                               : (DevCtx->Ks.BufferFrames / 2U);
+        uint32_t effPacketMode = (uint32_t)NuddcKsIsPacketModeLocked(DevCtx);
+        uint32_t safeMaxUrbMs  = maxUrbMs;
+        uint32_t safeMaxSlots  = maxSlots;
+        uint32_t unusedQ       = 0U;
+        uint32_t unusedU       = 0U;
 
-        while (maxUrbMs > NUDDC_MIN_URB_MS) {
-            uint32_t lateness = NuddcCalcWasapiLatenessMs(periodMs, notifCount, maxUrbMs);
-            if ((maxUrbMs * NUDDC_MIN_QUEUE_COUNT) + lateness <= maxSafeMs) {
-                break;
+        if (effPacketMode == 0U && notifCount >= 2U && periodFrames > 0U) {
+            uint32_t periodMsRound = NuddcCalcWasapiPeriodMsRound(sampleRateHz, periodFrames);
+            if (periodMsRound == 10U) {
+                effPacketMode = 1U;
             }
-            maxUrbMs >>= 1;
         }
-        if (maxSafeMs < maxSlots) {
-            maxSlots = maxSafeMs;
-        }
+
+        /* Dual query: (maxUrbMs, Q2) for OutMaxUrbMs and (1 ms, maxSlots) for OutSlots cap */
+        NuddcCalcWasapiSafeUrbQueue(
+            sampleRateHz,
+            periodFrames,
+            notifCount,
+            effPacketMode,
+            maxUrbMs,
+            NUDDC_MIN_QUEUE_COUNT,
+            &safeMaxUrbMs,
+            &unusedQ
+        );
+        NuddcCalcWasapiSafeUrbQueue(
+            sampleRateHz,
+            periodFrames,
+            notifCount,
+            effPacketMode,
+            NUDDC_MIN_URB_MS,
+            maxSlots,
+            &unusedU,
+            &safeMaxSlots
+        );
+        maxUrbMs = safeMaxUrbMs;
+        maxSlots = safeMaxSlots;
     }
 
     if (maxSlots < NUDDC_MIN_QUEUE_COUNT) {
@@ -1232,7 +1253,6 @@ NuddcStreamAllocPools(
                 if (slot->DmaBuf != NULL) {
                     RtlZeroMemory(slot->DmaBuf, outBufBytes);
                 }
-                slot->ZeroCopyStartFrame = 0ULL;
                 slot->SubmittedFrames    = 0U;
                 slot->SubmittedPackets   = 0U;
                 slot->UrbMsInFlight      = 0U;
@@ -1763,7 +1783,6 @@ NuddcPrepareOutPrerollLockedCold(
     Slot->UsedChainedMdl                       = 0U;
     Slot->UsedPreroll                          = 1U;
     Slot->UsedPostroll                         = 0U;
-    Slot->ZeroCopyStartFrame                   = 0ULL;
     if (Owner == NUDDC_OWNER_ASIO) {
         Hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = ~0ULL;
     }
@@ -1827,7 +1846,6 @@ NuddcPrepareAsioCopyFallbackLockedCold(
     Slot->UsedZeroCopy                         = 0U;
     Slot->UsedChainedMdl                       = 0U;
     Slot->UsedPostroll                         = 0U;
-    Slot->ZeroCopyStartFrame                   = 0ULL;
     Hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = ~0ULL;
 
     if ((ProdFlags & NUDDC_PROD_FLAG_MUTE_REQUEST) != 0U) {
@@ -1881,7 +1899,6 @@ NuddcPrepareWasapiCopyFallbackLockedCold(
     Slot->UsedZeroCopy       = 0U;
     Slot->UsedChainedMdl     = 0U;
     Slot->UsedPostroll       = 0U;
-    Slot->ZeroCopyStartFrame = 0ULL;
 
     if (CopyFrames > 0U) {
         NuddcCopyRingFramesToDmaCold(
@@ -2023,7 +2040,6 @@ NuddcPrepareOutPostrollLockedCold(
     Slot->UsedChainedMdl     = 0U;
     Slot->UsedPreroll        = 0U;
     Slot->UsedPostroll       = 1U;
-    Slot->ZeroCopyStartFrame = 0ULL;
     if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_ASIO) {
         hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = ~0ULL;
     }
@@ -2213,7 +2229,6 @@ NuddcTrySetupZeroCopyOutLocked(
     if ((StartPos + TotalFrames) <= RingCap) {
         Slot->UsedZeroCopy       = 1U;
         Slot->UsedChainedMdl     = 0U;
-        Slot->ZeroCopyStartFrame = SubIdx;
         if (Owner == NUDDC_OWNER_ASIO) {
             hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = SubIdx;
             eng->SubmittedFrameIndex = SubIdx + (uint64_t)TotalFrames;
@@ -2244,7 +2259,6 @@ NuddcTrySetupZeroCopyOutLocked(
             (secondBytes > 0U)) {
             Slot->UsedZeroCopy       = 1U;
             Slot->UsedChainedMdl     = 1U;
-            Slot->ZeroCopyStartFrame = SubIdx;
             if (Owner == NUDDC_OWNER_ASIO) {
                 hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = SubIdx;
                 eng->SubmittedFrameIndex = SubIdx + (uint64_t)TotalFrames;
@@ -2893,8 +2907,10 @@ NuddcPrepareFbSlotLocked(
         }
     }
 
-    Slot->FbMsInFlight       = (uint16_t)fbMs;
-    Slot->SubmittedPackets   = (uint16_t)numPackets;
+    NT_ASSERT(fbMs <= 255U);
+    NT_ASSERT(numPackets <= 255U);
+    Slot->FbMsInFlight       = (uint8_t)fbMs;
+    Slot->SubmittedPackets   = (uint8_t)numPackets;
     Slot->StartFrameInFlight = startFrame;
     Slot->UsedExplicitFrame  = usedExplicit;
     Slot->UsedSparse1Pkt     = useSparse;
@@ -3543,7 +3559,6 @@ NuddcOutUrbCompletion(
         slot->UsedPreroll        = 0U;
         slot->UsedPostroll       = 0U;
         slot->UsedExplicitFrame  = 0U;
-        slot->ZeroCopyStartFrame = 0ULL;
         if (owner == NUDDC_OWNER_ASIO) {
             hot->ZcLine.ZcStartFrames[slot->SlotIndex] = ~0ULL;
         }
@@ -3874,7 +3889,6 @@ NuddcRetryChainedOutFallback(
     eng->ChainedMdlFallbackLatched = 1U;
     slot->UsedZeroCopy             = 0U;
     slot->UsedChainedMdl           = 0U;
-    slot->ZeroCopyStartFrame       = 0ULL;
     if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_ASIO) {
         hot->ZcLine.ZcStartFrames[slot->SlotIndex] = ~0ULL;
     }
@@ -4478,8 +4492,7 @@ NuddcStreamStopBeginLocked(
     _In_  BOOLEAN ForSuspend,
     _In_  uint32_t PrecomputedFadeFrames,
     _In_  uint32_t PrecomputedFadeStepQ30,
-    _Out_ uint32_t* OutPostrollEffUrbMs,
-    _Out_ uint32_t* OutPostrollTotalUrbs
+    _Out_ uint32_t* OutPostrollDrainMs
 )
 {
     PNUDDC_HOT_RUNTIME   hot         = DevCtx->Hot;
@@ -4487,8 +4500,7 @@ NuddcStreamStopBeginLocked(
     NUDDC_SHM_HEADER*    hdr;
     LONG                 prevState;
     BOOLEAN              doGraceful;
-    uint32_t             effUrbMsOut = 0U;
-    uint32_t             totalUrbs   = 0U;
+    uint32_t             drainMsOut  = 0U;
     KIRQL                oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
@@ -4529,8 +4541,17 @@ NuddcStreamStopBeginLocked(
         }
         /* effUrbMs is strictly power-of-two in {1,2,4,8,16} -> 16 >> poolIdx gives {16,8,4,2,1} with 0 DIVs */
         postrollUrbs = 16U >> NuddcUrbMsToPoolIndex(effUrbMs);
-        effUrbMsOut  = effUrbMs;
-        totalUrbs    = eng->ActiveOutCount + postrollUrbs;
+        {
+            uint32_t inFlightMs = 0U;
+            uint32_t slotIdx;
+            for (slotIdx = 0U; slotIdx < NUDDC_OUT_URB_SLOTS; ++slotIdx) {
+                if (hot->OutSlots[slotIdx].InUse != 0U) {
+                    uint32_t slotMs = hot->OutSlots[slotIdx].UrbMsInFlight;
+                    inFlightMs += (slotMs > 0U) ? slotMs : effUrbMs;
+                }
+            }
+            drainMsOut = inFlightMs + (postrollUrbs * effUrbMs);
+        }
 
         /* Read last transmitted PCM frame ONCE at stop (0 cost on steady-state DPC hot path) */
         if (isPcm &&
@@ -4601,8 +4622,7 @@ NuddcStreamStopBeginLocked(
     }
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 
-    *OutPostrollEffUrbMs  = effUrbMsOut;
-    *OutPostrollTotalUrbs = totalUrbs;
+    *OutPostrollDrainMs = drainMsOut;
     return doGraceful;
 }
 
@@ -4833,9 +4853,9 @@ NuddcStreamStart(
                     snap.KsNotificationCount >= 2U &&
                     eng->SampleRateHz > 0U &&
                     snap.KsBufferFrames > 0U) {
-                    uint32_t periodFrames = snap.KsBufferFrames / snap.KsNotificationCount;
-                    uint32_t periodMs     = (uint32_t)(((uint64_t)periodFrames * 1000ULL) / (uint64_t)eng->SampleRateHz);
-                    if (periodMs == 10U) {
+                    uint32_t periodFrames  = snap.KsBufferFrames / snap.KsNotificationCount;
+                    uint32_t periodMsRound = NuddcCalcWasapiPeriodMsRound(eng->SampleRateHz, periodFrames);
+                    if (periodMsRound == 10U) {
                         effPacketMode = 1U;
                     }
                 }
@@ -4857,12 +4877,8 @@ NuddcStreamStart(
                 eng->ActiveAltCap.OutMaxPacketSize,
                 clamped.FeedbackCaptureFrames
             );
-            {
-                uint32_t fbIntervalMs = ((clamped.ExtFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U)
-                                      ? NUDDC_FB_SPARSE_STRIDE_MS
-                                      : NUDDC_FB_WINDOW_DEDUP_MS;
-                NuddcPacingSetFbIntervalMs(&initPacing, fbIntervalMs);
-            }
+            C_ASSERT(NUDDC_FB_SPARSE_STRIDE_MS == NUDDC_FB_WINDOW_DEDUP_MS);
+            NuddcPacingSetFbIntervalMs(&initPacing, NUDDC_FB_WINDOW_DEDUP_MS);
             rateSlot = (int8_t)NuddcPacingSampleRateToSlot(eng->SampleRateHz);
             if ((clamped.ExtFlags & NUDDC_EXT_REQ_PPM_CACHE) != 0U &&
                 rateSlot >= 0 &&
@@ -5116,8 +5132,7 @@ NuddcStreamStopAndDrainInternal(
     {
         uint32_t fadeFrames  = (eng->SampleRateHz > 0U) ? ((eng->SampleRateHz * 2U) / 1000U) : 0U;
         uint32_t fadeStepQ30 = 0U;
-        uint32_t effUrbMs    = 0U;
-        uint32_t totalUrbs   = 0U;
+        uint32_t drainMs     = 0U;
 
         if (fadeFrames > 0U && fadeFrames < 16U) {
             fadeFrames = 16U;
@@ -5134,11 +5149,10 @@ NuddcStreamStopAndDrainInternal(
             ForSuspend,
             fadeFrames,
             fadeStepQ30,
-            &effUrbMs,
-            &totalUrbs
+            &drainMs
         );
         if (doGraceful) {
-            uint32_t tMs = (totalUrbs * effUrbMs) + 32U;
+            uint32_t tMs = drainMs + 32U;
             if (tMs < 60U) {
                 tMs = 60U;
             } else if (tMs > 200U) {
@@ -5943,9 +5957,9 @@ NuddcStreamApplyLiveTuning(
                 snap.KsNotificationCount >= 2U &&
                 snap.RateHz > 0U &&
                 snap.KsBufferFrames > 0U) {
-                uint32_t periodFrames = snap.KsBufferFrames / snap.KsNotificationCount;
-                uint32_t periodMs     = (uint32_t)(((uint64_t)periodFrames * 1000ULL) / (uint64_t)snap.RateHz);
-                if (periodMs == 10U) {
+                uint32_t periodFrames  = snap.KsBufferFrames / snap.KsNotificationCount;
+                uint32_t periodMsRound = NuddcCalcWasapiPeriodMsRound(snap.RateHz, periodFrames);
+                if (periodMsRound == 10U) {
                     effPacketMode = 1U;
                 }
             }
@@ -5981,10 +5995,8 @@ NuddcStreamApplyLiveTuning(
         }
 
         {
-            uint32_t fbIntervalMs = ((updated.ExtFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U)
-                                  ? NUDDC_FB_SPARSE_STRIDE_MS
-                                  : NUDDC_FB_WINDOW_DEDUP_MS;
-            int64_t  newMaxRateDot = NuddcPacingCalcMaxRateDot16_48(snap.RateHz, fbIntervalMs);
+            C_ASSERT(NUDDC_FB_SPARSE_STRIDE_MS == NUDDC_FB_WINDOW_DEDUP_MS);
+            int64_t newMaxRateDot = NuddcPacingCalcMaxRateDot16_48(snap.RateHz, NUDDC_FB_WINDOW_DEDUP_MS);
 
             if (NuddcStreamLiveTuningCommitLocked(
                     DevCtx,

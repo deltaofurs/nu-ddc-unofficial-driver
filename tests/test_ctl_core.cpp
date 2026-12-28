@@ -13,8 +13,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace nuddc;
 
@@ -33,15 +35,15 @@ NUDDC_TEST(PresetParsingAndBuildBounds) {
     NUDDC_EXPECT_EQ(preset, TuningPreset::LowLatency);
     NUDDC_EXPECT_EQ(std::string(TuningPresetToString(preset)), std::string("low-latency"));
 
-    NUDDC_EXPECT_TRUE(ParseTuningPreset("v334-like", preset));
-    NUDDC_EXPECT_EQ(preset, TuningPreset::V334Like);
-    NUDDC_EXPECT_EQ(std::string(TuningPresetToString(preset)), std::string("v334-like"));
-
     NUDDC_EXPECT_TRUE(ParseTuningPreset("compat", preset));
-    NUDDC_EXPECT_EQ(preset, TuningPreset::V334Like);
-    NUDDC_EXPECT_TRUE(ParseTuningPreset("reference", preset));
-    NUDDC_EXPECT_EQ(preset, TuningPreset::V334Like);
+    NUDDC_EXPECT_EQ(preset, TuningPreset::Compat);
+    NUDDC_EXPECT_EQ(std::string(TuningPresetToString(preset)), std::string("compat"));
 
+    NUDDC_EXPECT_TRUE(ParseTuningPreset("reference", preset));
+    NUDDC_EXPECT_EQ(preset, TuningPreset::Compat);
+
+    NUDDC_EXPECT_FALSE(ParseTuningPreset("v334-like", preset));
+    NUDDC_EXPECT_FALSE(ParseTuningPreset("v334", preset));
     NUDDC_EXPECT_FALSE(ParseTuningPreset("unknown-preset", preset));
 
     NUDDC_TUNING_PARAMS uq48{};
@@ -66,24 +68,24 @@ NUDDC_TEST(PresetParsingAndBuildBounds) {
     NUDDC_EXPECT_EQ(uq384.FeedbackIirShiftK, 6U);
     NUDDC_EXPECT_EQ(uq384.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
 
-    NUDDC_TUNING_PARAMS bal{}, ll{}, v334{};
+    NUDDC_TUNING_PARAMS bal{}, ll{}, compat{};
     BuildPresetTuning(TuningPreset::Balanced, 48000U, bal);
     BuildPresetTuning(TuningPreset::LowLatency, 48000U, ll);
-    BuildPresetTuning(TuningPreset::V334Like, 48000U, v334);
+    BuildPresetTuning(TuningPreset::Compat, 48000U, compat);
     NUDDC_EXPECT_EQ(bal.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
     NUDDC_EXPECT_EQ(bal.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_SSE2));
     NUDDC_EXPECT_EQ(ll.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
     NUDDC_EXPECT_EQ(ll.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_AVX2));
-    NUDDC_EXPECT_EQ(v334.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
-    NUDDC_EXPECT_EQ(v334.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_AVX2));
-    NUDDC_EXPECT_EQ(v334.StartMode, static_cast<uint32_t>(NUDDC_START_ASAP));
-    NUDDC_EXPECT_EQ(v334.ZeroCopyMode, 0U);
-    NUDDC_EXPECT_EQ(v334.ExtFlags, 0U);
-    NUDDC_EXPECT_EQ(v334.RateChangePrerollMs, 0U);
+    NUDDC_EXPECT_EQ(compat.TargetAsioCpuIndex, NUDDC_DEFAULT_ASIO_CPU);
+    NUDDC_EXPECT_EQ(compat.AsioSimdMode, static_cast<uint32_t>(NUDDC_SIMD_AVX2));
+    NUDDC_EXPECT_EQ(compat.StartMode, static_cast<uint32_t>(NUDDC_START_ASAP));
+    NUDDC_EXPECT_EQ(compat.ZeroCopyMode, 0U);
+    NUDDC_EXPECT_EQ(compat.ExtFlags, 0U);
+    NUDDC_EXPECT_EQ(compat.RateChangePrerollMs, 0U);
 
     NUDDC_EXPECT_EQ(PresetRecommendedBufferFrames(TuningPreset::UltraQuiet), 0U);
     NUDDC_EXPECT_EQ(PresetRecommendedBufferFrames(TuningPreset::LowLatency), 256U);
-    NUDDC_EXPECT_EQ(PresetRecommendedBufferFrames(TuningPreset::V334Like), 1024U);
+    NUDDC_EXPECT_EQ(PresetRecommendedBufferFrames(TuningPreset::Compat), 1024U);
 }
 
 NUDDC_TEST(ParseTuneArgsFullCoverageAndGuards) {
@@ -292,9 +294,9 @@ NUDDC_TEST(ParsePresetArgsAndKeepTelemetryFlag) {
         NUDDC_EXPECT_TRUE(saveBuffer);
         NUDDC_EXPECT_TRUE(keepTelemetry);
 
-        const char* argsB[] = { "--keep-telemetry", "v334-like", "--save-buffer" };
+        const char* argsB[] = { "--keep-telemetry", "compat", "--save-buffer" };
         NUDDC_EXPECT_TRUE(ParsePresetArgs(3, argsB, preset, saveBuffer, keepTelemetry, err));
-        NUDDC_EXPECT_EQ(preset, TuningPreset::V334Like);
+        NUDDC_EXPECT_EQ(preset, TuningPreset::Compat);
         NUDDC_EXPECT_TRUE(saveBuffer);
         NUDDC_EXPECT_TRUE(keepTelemetry);
     }
@@ -349,7 +351,7 @@ NUDDC_TEST(V19SimdNoSimdNtBatchAndHarmonicBufferCli) {
         TuningPreset::UltraQuiet,
         TuningPreset::Balanced,
         TuningPreset::LowLatency,
-        TuningPreset::V334Like
+        TuningPreset::Compat
     };
     for (TuningPreset pr : allPresets) {
         NUDDC_TUNING_PARAMS tp{};
@@ -531,16 +533,16 @@ NUDDC_TEST(V20InfraPaceBlk16CliParsingAndPresetsUnchanged) {
     NUDDC_EXPECT_FALSE(ParseTuneArgs(2, badPacing, p, modified, asioOnly, err));
     NUDDC_EXPECT_TRUE(err.find("'ds', 'simple', or 'blk16'") != std::string::npos);
 
-    /* 3. Presets remain strictly opt-in (UltraQuiet/Balanced/LowLatency -> DS1, V334Like -> SimpleChunk) */
-    NUDDC_TUNING_PARAMS uq{}, bal{}, ll{}, v334{};
+    /* 3. Presets remain strictly opt-in (UltraQuiet/Balanced/LowLatency -> DS1, Compat -> SimpleChunk) */
+    NUDDC_TUNING_PARAMS uq{}, bal{}, ll{}, compat{};
     BuildPresetTuning(TuningPreset::UltraQuiet, 44100U, uq);
     BuildPresetTuning(TuningPreset::Balanced, 44100U, bal);
     BuildPresetTuning(TuningPreset::LowLatency, 44100U, ll);
-    BuildPresetTuning(TuningPreset::V334Like, 44100U, v334);
+    BuildPresetTuning(TuningPreset::Compat, 44100U, compat);
     NUDDC_EXPECT_EQ(uq.PacingMode, static_cast<uint32_t>(NUDDC_PACING_DELTA_SIGMA_1ST));
     NUDDC_EXPECT_EQ(bal.PacingMode, static_cast<uint32_t>(NUDDC_PACING_DELTA_SIGMA_1ST));
     NUDDC_EXPECT_EQ(ll.PacingMode, static_cast<uint32_t>(NUDDC_PACING_DELTA_SIGMA_1ST));
-    NUDDC_EXPECT_EQ(v334.PacingMode, static_cast<uint32_t>(NUDDC_PACING_SIMPLE_CHUNK));
+    NUDDC_EXPECT_EQ(compat.PacingMode, static_cast<uint32_t>(NUDDC_PACING_SIMPLE_CHUNK));
 }
 
 NUDDC_TEST(V21StatusBitsAndSuspendedStateFormatting) {
@@ -620,7 +622,7 @@ NUDDC_TEST(DiagHelpersIoctlMatrixAndTelemetryClassification) {
         NUDDC_EXPECT_TRUE(leaseErrOnly.message.find("0x808 active") != std::string::npos);
     }
 
-    /* 2. TelemetryMode=1 classification separates intentional v334-like from accidental latch */
+    /* 2. TelemetryMode=1 classification separates intentional compat preset from accidental latch */
     {
         NUDDC_TUNING_PARAMS uq{};
         BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, uq);
@@ -643,31 +645,31 @@ NUDDC_TEST(DiagHelpersIoctlMatrixAndTelemetryClassification) {
         NUDDC_EXPECT_FALSE(leasedRes.isWarn);
         NUDDC_EXPECT_FALSE(leasedRes.isInfo);
 
-        /* Intentional v334-like preset -> [INFO] (not [WARN]), even with live status/clamp bits */
-        NUDDC_TUNING_PARAMS v334{};
-        BuildPresetTuning(TuningPreset::V334Like, 48000U, v334);
-        v334.ExtFlags = static_cast<uint16_t>(
+        /* Intentional compat preset -> [INFO] (not [WARN]), even with live status/clamp bits */
+        NUDDC_TUNING_PARAMS compat{};
+        BuildPresetTuning(TuningPreset::Compat, 48000U, compat);
+        compat.ExtFlags = static_cast<uint16_t>(
             NUDDC_EXT_REQ_PREROLL_EXPLICIT | NUDDC_EXT_STAT_CRYSTAL_LOCKED);
-        v334.ClampedFlags = NUDDC_CLAMP_PREROLL_MS;
-        NUDDC_EXPECT_TRUE(IsV334LikePresetTuning(v334));
-        const TelemetryModeDiagResult v334Info = ClassifyTelemetryModeDiag(v334);
-        NUDDC_EXPECT_EQ(v334Info.status, TelemetryModeDiagStatus::IntentionalV334Preset);
-        NUDDC_EXPECT_FALSE(v334Info.isWarn);
-        NUDDC_EXPECT_TRUE(v334Info.isInfo);
-        NUDDC_EXPECT_TRUE(v334Info.message.find("v334-like") != std::string::npos);
+        compat.ClampedFlags = NUDDC_CLAMP_PREROLL_MS;
+        NUDDC_EXPECT_TRUE(IsCompatPresetTuning(compat));
+        const TelemetryModeDiagResult compatInfo = ClassifyTelemetryModeDiag(compat);
+        NUDDC_EXPECT_EQ(compatInfo.status, TelemetryModeDiagStatus::IntentionalCompatPreset);
+        NUDDC_EXPECT_FALSE(compatInfo.isWarn);
+        NUDDC_EXPECT_TRUE(compatInfo.isInfo);
+        NUDDC_EXPECT_TRUE(compatInfo.message.find("compat") != std::string::npos);
 
-        /* Mutating a persisted tuning field out of v334-like restores [WARN] */
-        NUDDC_TUNING_PARAMS modifiedV334 = v334;
-        modifiedV334.ZeroCopyMode = 1U;
-        NUDDC_EXPECT_FALSE(IsV334LikePresetTuning(modifiedV334));
-        const TelemetryModeDiagResult modWarn = ClassifyTelemetryModeDiag(modifiedV334);
+        /* Mutating a persisted tuning field out of compat restores [WARN] */
+        NUDDC_TUNING_PARAMS modifiedCompat = compat;
+        modifiedCompat.ZeroCopyMode = 1U;
+        NUDDC_EXPECT_FALSE(IsCompatPresetTuning(modifiedCompat));
+        const TelemetryModeDiagResult modWarn = ClassifyTelemetryModeDiag(modifiedCompat);
         NUDDC_EXPECT_EQ(modWarn.status, TelemetryModeDiagStatus::UnexpectedLatchedFull);
         NUDDC_EXPECT_TRUE(modWarn.isWarn);
 
-        NUDDC_TUNING_PARAMS batchedV334 = v334;
-        batchedV334.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(batchedV334.ExtFlags, NUDDC_ASIO_BATCH_2X);
-        NUDDC_EXPECT_FALSE(IsV334LikePresetTuning(batchedV334));
-        const TelemetryModeDiagResult batchWarn = ClassifyTelemetryModeDiag(batchedV334);
+        NUDDC_TUNING_PARAMS batchedCompat = compat;
+        batchedCompat.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(batchedCompat.ExtFlags, NUDDC_ASIO_BATCH_2X);
+        NUDDC_EXPECT_FALSE(IsCompatPresetTuning(batchedCompat));
+        const TelemetryModeDiagResult batchWarn = ClassifyTelemetryModeDiag(batchedCompat);
         NUDDC_EXPECT_EQ(batchWarn.status, TelemetryModeDiagStatus::UnexpectedLatchedFull);
         NUDDC_EXPECT_TRUE(batchWarn.isWarn);
     }
@@ -793,6 +795,160 @@ NUDDC_TEST(AuditFixes_ParseStatsArgsAndParserEdgeCases) {
         NUDDC_EXPECT_FALSE(ParseBufferFramesArg(nullptr, frames, err));
         for (const char* bad : { "", "-64", "+64", " 64", "64f", "4294967296", "99999999999999999999" }) {
             NUDDC_EXPECT_FALSE(ParseBufferFramesArg(bad, frames, err));
+        }
+    }
+}
+
+NUDDC_TEST(S1_CfgMgr32MultiSzAndDeviceIdParsers) {
+    /* 1. Strict 1M-wchar (2 MiB) cap validation */
+    NUDDC_EXPECT_EQ(kCmMaxListChars, 1048576UL);
+    NUDDC_EXPECT_FALSE(IsCmListSizeValid(0UL));
+    NUDDC_EXPECT_TRUE(IsCmListSizeValid(1UL));
+    NUDDC_EXPECT_TRUE(IsCmListSizeValid(2UL));
+    NUDDC_EXPECT_TRUE(IsCmListSizeValid(kCmMaxListChars));
+    NUDDC_EXPECT_FALSE(IsCmListSizeValid(kCmMaxListChars + 1UL));
+    NUDDC_EXPECT_FALSE(IsCmListSizeValid(0xFFFFFFFFUL));
+
+    /* 2. Normal Multi-SZ interface list parsing & indexed selection */
+    {
+        const wchar_t multi[] =
+            L"\\\\?\\usb#vid_20b1&pid_3066#0001#{6e3d7a41-9b12-4f8c-a310-20b130660001}\0"
+            L"\\\\?\\usb#vid_20b1&pid_3066#0002#{6e3d7a41-9b12-4f8c-a310-20b130660001}\0";
+        const size_t multiChars = sizeof(multi) / sizeof(multi[0]); /* includes trailing double NUL */
+
+        std::vector<std::wstring> entries;
+        NUDDC_EXPECT_TRUE(ParseMultiSzListW(multi, multiChars, entries));
+        NUDDC_EXPECT_EQ(entries.size(), static_cast<size_t>(2U));
+        NUDDC_EXPECT_TRUE(entries[0].find(L"#0001#") != std::wstring::npos);
+        NUDDC_EXPECT_TRUE(entries[1].find(L"#0002#") != std::wstring::npos);
+
+        std::wstring selected;
+        NUDDC_EXPECT_TRUE(SelectMultiSzEntryW(multi, multiChars, 0U, selected));
+        NUDDC_EXPECT_TRUE(selected == entries[0]);
+        NUDDC_EXPECT_TRUE(SelectMultiSzEntryW(multi, multiChars, 1U, selected));
+        NUDDC_EXPECT_TRUE(selected == entries[1]);
+        NUDDC_EXPECT_FALSE(SelectMultiSzEntryW(multi, multiChars, 2U, selected));
+        NUDDC_EXPECT_TRUE(selected.empty());
+    }
+
+    /* 3. Single-NUL, empty, and trailing-padding Multi-SZ handling */
+    {
+        const wchar_t singleNul[] = { L'A', L'B', L'\0' };
+        std::vector<std::wstring> entries;
+        NUDDC_EXPECT_TRUE(ParseMultiSzListW(singleNul, 3U, entries));
+        NUDDC_EXPECT_EQ(entries.size(), static_cast<size_t>(1U));
+        NUDDC_EXPECT_TRUE(entries[0] == std::wstring(L"AB"));
+
+        const wchar_t emptyDoubleNul[2] = { L'\0', L'\0' };
+        NUDDC_EXPECT_TRUE(ParseMultiSzListW(emptyDoubleNul, 2U, entries));
+        NUDDC_EXPECT_TRUE(entries.empty());
+        NUDDC_EXPECT_TRUE(ParseMultiSzListW(emptyDoubleNul, 1U, entries));
+        NUDDC_EXPECT_TRUE(entries.empty());
+
+        std::wstring selected = L"stale";
+        NUDDC_EXPECT_FALSE(SelectMultiSzEntryW(emptyDoubleNul, 2U, 0U, selected));
+        NUDDC_EXPECT_TRUE(selected.empty());
+
+        /* Stops cleanly at double-NUL even if trailing garbage exists after it */
+        const wchar_t trailingJunk[] = { L'X', L'\0', L'\0', L'Y', L'Z' };
+        NUDDC_EXPECT_TRUE(ParseMultiSzListW(trailingJunk, 5U, entries));
+        NUDDC_EXPECT_EQ(entries.size(), static_cast<size_t>(1U));
+        NUDDC_EXPECT_TRUE(entries[0] == std::wstring(L"X"));
+    }
+
+    /* 4. Malformed / unterminated / null / oversized (1M-wchar cap) rejection */
+    {
+        std::vector<std::wstring> entries;
+        std::wstring selected;
+
+        NUDDC_EXPECT_FALSE(ParseMultiSzListW(nullptr, 4U, entries));
+        NUDDC_EXPECT_FALSE(SelectMultiSzEntryW(nullptr, 4U, 0U, selected));
+
+        const wchar_t okBuf[2] = { L'\0', L'\0' };
+        NUDDC_EXPECT_FALSE(ParseMultiSzListW(okBuf, 0U, entries));
+        NUDDC_EXPECT_FALSE(SelectMultiSzEntryW(okBuf, 0U, 0U, selected));
+
+        /* Unterminated single entry */
+        const wchar_t noNul[] = { L'U', L'S', L'B' };
+        NUDDC_EXPECT_FALSE(ParseMultiSzListW(noNul, 3U, entries));
+        NUDDC_EXPECT_TRUE(entries.empty());
+        NUDDC_EXPECT_FALSE(SelectMultiSzEntryW(noNul, 3U, 0U, selected));
+
+        /* Second entry unterminated -> ParseMultiSzListW fails atomically */
+        const wchar_t secondNoNul[] = { L'A', L'\0', L'B', L'C' };
+        NUDDC_EXPECT_FALSE(ParseMultiSzListW(secondNoNul, 4U, entries));
+        NUDDC_EXPECT_TRUE(entries.empty());
+        NUDDC_EXPECT_FALSE(SelectMultiSzEntryW(secondNoNul, 4U, 1U, selected));
+
+        /* Strict 1M-wchar cap boundary: exact cap accepted, cap + 1 rejected */
+        std::vector<wchar_t> capBuf(static_cast<size_t>(kCmMaxListChars), L'\0');
+        capBuf[0] = L'O';
+        capBuf[1] = L'K';
+        capBuf[2] = L'\0';
+        capBuf[3] = L'\0';
+        NUDDC_EXPECT_TRUE(ParseMultiSzListW(capBuf.data(), capBuf.size(), entries));
+        NUDDC_EXPECT_EQ(entries.size(), static_cast<size_t>(1U));
+        NUDDC_EXPECT_TRUE(entries[0] == std::wstring(L"OK"));
+        NUDDC_EXPECT_TRUE(SelectMultiSzEntryW(capBuf.data(), capBuf.size(), 0U, selected));
+        NUDDC_EXPECT_TRUE(selected == std::wstring(L"OK"));
+
+        NUDDC_EXPECT_FALSE(ParseMultiSzListW(capBuf.data(), static_cast<size_t>(kCmMaxListChars) + 1U, entries));
+        NUDDC_EXPECT_FALSE(SelectMultiSzEntryW(capBuf.data(), static_cast<size_t>(kCmMaxListChars) + 1U, 0U, selected));
+    }
+
+    /* 5. USB Device-ID parent matcher & Multi-SZ collector (excludes &MI_ child interfaces) */
+    {
+        NUDDC_EXPECT_TRUE(IsNuDdcParentUsbDeviceIdW(L"USB\\VID_20B1&PID_3066\\0001"));
+        NUDDC_EXPECT_TRUE(IsNuDdcParentUsbDeviceIdW(L"usb\\vid_20b1&pid_3066\\serial_abc"));
+        NUDDC_EXPECT_FALSE(IsNuDdcParentUsbDeviceIdW(L"USB\\VID_20B1&PID_3066&MI_00\\7&1234&0&0000"));
+        NUDDC_EXPECT_FALSE(IsNuDdcParentUsbDeviceIdW(L"usb\\vid_20b1&pid_3066&mi_01\\7&1234&0&0001"));
+        NUDDC_EXPECT_FALSE(IsNuDdcParentUsbDeviceIdW(L"USB\\VID_046D&PID_C52B\\5&1234"));
+        NUDDC_EXPECT_FALSE(IsNuDdcParentUsbDeviceIdW(L""));
+
+        const wchar_t usbList[] =
+            L"USB\\VID_046D&PID_C52B\\5&1111\0"
+            L"USB\\VID_20B1&PID_3066&MI_00\\7&2222&0&0000\0"
+            L"USB\\VID_20B1&PID_3066\\0001\0"
+            L"usb\\vid_20b1&pid_3066\\0002\0";
+        const size_t usbChars = sizeof(usbList) / sizeof(usbList[0]);
+
+        std::vector<std::wstring> nuIds;
+        NUDDC_EXPECT_TRUE(CollectNuDdcParentUsbDeviceIdsW(usbList, usbChars, nuIds));
+        NUDDC_EXPECT_EQ(nuIds.size(), static_cast<size_t>(2U));
+        NUDDC_EXPECT_TRUE(nuIds[0] == std::wstring(L"USB\\VID_20B1&PID_3066\\0001"));
+        NUDDC_EXPECT_TRUE(nuIds[1] == std::wstring(L"usb\\vid_20b1&pid_3066\\0002"));
+
+        NUDDC_EXPECT_FALSE(CollectNuDdcParentUsbDeviceIdsW(usbList, static_cast<size_t>(kCmMaxListChars) + 1U, nuIds));
+        NUDDC_EXPECT_TRUE(nuIds.empty());
+    }
+
+    /* 6. Missing interface diagnosis formatting parity */
+    {
+        NUDDC_EXPECT_TRUE(
+            FormatMissingInterfaceDiagnosis(1U, false, "").find("device index 1") != std::string::npos);
+        NUDDC_EXPECT_TRUE(
+            FormatMissingInterfaceDiagnosis(0U, false, "").find("is not connected") != std::string::npos);
+        NUDDC_EXPECT_TRUE(
+            FormatMissingInterfaceDiagnosis(0U, true, "xmosusbaudio_u20").find("vendor/OEM") != std::string::npos);
+        NUDDC_EXPECT_TRUE(
+            FormatMissingInterfaceDiagnosis(0U, true, "tusbaudio").find("vendor/OEM") != std::string::npos);
+        NUDDC_EXPECT_TRUE(
+            FormatMissingInterfaceDiagnosis(0U, true, "usbaudio2").find("Windows inbox") != std::string::npos);
+        NUDDC_EXPECT_TRUE(
+            FormatMissingInterfaceDiagnosis(0U, true, "nuddc_drv").find("not active") != std::string::npos);
+        NUDDC_EXPECT_TRUE(
+            FormatMissingInterfaceDiagnosis(0U, true, "").find("Service=none") != std::string::npos);
+    }
+
+    /* 7. Read-only host smoke check for cfgmgr32 USB enumeration */
+    {
+        std::vector<wchar_t> liveMultiSz;
+        ULONG liveChars = 0UL;
+        if (EnumeratePresentUsbDeviceIdsW(liveMultiSz, liveChars)) {
+            NUDDC_EXPECT_TRUE(IsCmListSizeValid(liveChars));
+            NUDDC_EXPECT_GE(liveMultiSz.size(), static_cast<size_t>(liveChars) + 2U);
+            NUDDC_EXPECT_EQ(static_cast<uint16_t>(liveMultiSz[static_cast<size_t>(liveChars)]), static_cast<uint16_t>(0U));
+            NUDDC_EXPECT_EQ(static_cast<uint16_t>(liveMultiSz[static_cast<size_t>(liveChars) + 1U]), static_cast<uint16_t>(0U));
         }
     }
 }

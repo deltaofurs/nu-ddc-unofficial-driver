@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <windows.h>
-#include <setupapi.h>
+#include <cfgmgr32.h>
 #include <winioctl.h>
 
 #include "ctl_core.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -109,79 +111,44 @@ bool ParseUint32Strict(const std::string& text, uint32_t& outVal) {
 /* Read-only probe to distinguish unplugged vs vendor/OEM driver vs Windows inbox vs stopped driver. */
 std::string DiagnoseMissingInterface(uint32_t deviceIndex) {
     if (deviceIndex > 0U) {
-        char buf[160]{};
-        std::snprintf(buf, sizeof(buf),
-                      "WATERFALL NU-DDC custom driver device index %u not found "
-                      "(verify device count and nuddc_drv.sys binding).",
-                      deviceIndex);
-        return buf;
+        return FormatMissingInterfaceDiagnosis(deviceIndex, false, std::string());
     }
 
-    HDEVINFO usbInfo = SetupDiGetClassDevsW(
-        nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
-    if (usbInfo != INVALID_HANDLE_VALUE) {
-        SP_DEVINFO_DATA devData{};
-        devData.cbSize = sizeof(devData);
-        for (DWORD idx = 0U; SetupDiEnumDeviceInfo(usbInfo, idx, &devData) != FALSE; ++idx) {
-            wchar_t instanceId[256] = {};
-            if (SetupDiGetDeviceInstanceIdW(
-                    usbInfo, &devData, instanceId,
-                    static_cast<DWORD>(_countof(instanceId) - 1U), nullptr) == FALSE) {
-                continue;
-            }
-            if (!ContainsAsciiCaseInsensitive(instanceId, L"VID_20B1&PID_3066")) {
-                continue;
-            }
-            if (ContainsAsciiCaseInsensitive(instanceId, L"&MI_")) {
-                continue;
-            }
+    std::vector<wchar_t> multiSz;
+    ULONG listChars = 0UL;
+    if (EnumeratePresentUsbDeviceIdsW(multiSz, listChars) && !multiSz.empty() && listChars > 1UL) {
+        std::vector<std::wstring> nuIds;
+        if (CollectNuDdcParentUsbDeviceIdsW(multiSz.data(), static_cast<size_t>(listChars), nuIds)) {
+            for (const std::wstring& id : nuIds) {
+                DEVINST devInst = 0;
+                if (CM_Locate_DevNodeW(
+                        &devInst,
+                        const_cast<DEVINSTID_W>(id.c_str()),
+                        CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
+                    continue;
+                }
 
-            wchar_t svcBuf[128] = {};
-            DWORD regType = 0;
-            std::string serviceName = "none";
-            if (SetupDiGetDeviceRegistryPropertyW(
-                    usbInfo, &devData, SPDRP_SERVICE, &regType,
-                    reinterpret_cast<PBYTE>(svcBuf),
-                    static_cast<DWORD>(sizeof(svcBuf) - sizeof(wchar_t)), nullptr) != FALSE &&
-                svcBuf[0] != L'\0') {
-                serviceName = WideToUtf8(svcBuf);
+                wchar_t svcBuf[128] = {};
+                ULONG svcBytes = static_cast<ULONG>(sizeof(svcBuf) - sizeof(wchar_t));
+                ULONG regType = 0UL;
+                std::string serviceName = "none";
+                if (CM_Get_DevNode_Registry_PropertyW(
+                        devInst,
+                        CM_DRP_SERVICE,
+                        &regType,
+                        svcBuf,
+                        &svcBytes,
+                        0UL) == CR_SUCCESS &&
+                    svcBuf[0] != L'\0') {
+                    svcBuf[(sizeof(svcBuf) / sizeof(svcBuf[0])) - 1U] = L'\0';
+                    serviceName = WideToUtf8(svcBuf);
+                }
+                return FormatMissingInterfaceDiagnosis(deviceIndex, true, serviceName);
             }
-            SetupDiDestroyDeviceInfoList(usbInfo);
-
-            char msg[320]{};
-            if (StartsWithI(serviceName.c_str(), "xmosusbaudio") ||
-                StartsWithI(serviceName.c_str(), "tusbaudio")) {
-                std::snprintf(msg, sizeof(msg),
-                              "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected, but currently bound to "
-                              "a vendor/OEM USB Audio driver (Service=%s). "
-                              "Switch to nuddc_drv.sys (Direct or Hybrid) first.",
-                              serviceName.c_str());
-                return msg;
-            }
-            if (EqI(serviceName.c_str(), "usbaudio2") ||
-                EqI(serviceName.c_str(), "usbaudio") ||
-                EqI(serviceName.c_str(), "usbccgp")) {
-                std::snprintf(msg, sizeof(msg),
-                              "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected, but currently bound to "
-                              "Windows inbox driver (Service=%s). Switch to nuddc_drv.sys first.",
-                              serviceName.c_str());
-                return msg;
-            }
-            if (EqI(serviceName.c_str(), "nuddc_drv")) {
-                return "WATERFALL NU-DDC is bound to nuddc_drv.sys, but GUID_DEVINTERFACE_NUDDC is "
-                       "not active (device may be stopped, disabled, or failed to start in Device Manager).";
-            }
-            std::snprintf(msg, sizeof(msg),
-                          "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected with Service=%s "
-                          "(not nuddc_drv.sys). Verify driver binding.",
-                          serviceName.c_str());
-            return msg;
         }
-        SetupDiDestroyDeviceInfoList(usbInfo);
     }
 
-    return "WATERFALL NU-DDC (USB\\VID_20B1&PID_3066) is not connected. "
-           "Check USB cable/power and verify nuddc_drv.sys is bound.";
+    return FormatMissingInterfaceDiagnosis(deviceIndex, false, std::string());
 }
 
 }  // namespace
@@ -310,58 +277,71 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
     Close();
     lastWin32Error_ = ERROR_SUCCESS;
 
-    HDEVINFO devInfo = SetupDiGetClassDevsW(
-        &kNuddcDevInterfaceGuid,
-        nullptr,
-        nullptr,
-        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (devInfo == INVALID_HANDLE_VALUE) {
-        lastWin32Error_ = GetLastError();
-        outError = "SetupDiGetClassDevsW failed: " + FormatWin32Error(lastWin32Error_);
-        return false;
-    }
+    GUID ifaceGuid = kNuddcDevInterfaceGuid;
+    std::vector<wchar_t> ifaceList;
+    ULONG listChars = 0UL;
+    CONFIGRET cr = CR_FAILURE;
 
-    SP_DEVICE_INTERFACE_DATA ifData{};
-    ifData.cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
-    if (!SetupDiEnumDeviceInterfaces(
-            devInfo, nullptr, &kNuddcDevInterfaceGuid, deviceIndex, &ifData)) {
-        const DWORD err = GetLastError();
-        lastWin32Error_ = err;
-        SetupDiDestroyDeviceInfoList(devInfo);
-        if (err == ERROR_NO_MORE_ITEMS) {
-            outError = DiagnoseMissingInterface(deviceIndex);
-        } else {
-            outError = "SetupDiEnumDeviceInterfaces failed: " + FormatWin32Error(err);
+    for (uint32_t attempt = 0U; attempt < kCmListMaxRetries; ++attempt) {
+        listChars = 0UL;
+        cr = CM_Get_Device_Interface_List_SizeW(
+            &listChars,
+            &ifaceGuid,
+            nullptr,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (cr != CR_SUCCESS) {
+            break;
         }
+        if (listChars > kCmMaxListChars) {
+            lastWin32Error_ = ERROR_INSUFFICIENT_BUFFER;
+            char capBuf[128]{};
+            std::snprintf(capBuf, sizeof(capBuf),
+                          "CM_Get_Device_Interface_List_SizeW exceeded safety cap (%lu > %lu chars).",
+                          static_cast<unsigned long>(listChars),
+                          static_cast<unsigned long>(kCmMaxListChars));
+            outError = capBuf;
+            return false;
+        }
+        if (listChars <= 1UL) {
+            ifaceList.clear();
+            cr = CR_SUCCESS;
+            break;
+        }
+
+        ifaceList.assign(static_cast<size_t>(listChars) + 2U, L'\0');
+        cr = CM_Get_Device_Interface_ListW(
+            &ifaceGuid,
+            nullptr,
+            ifaceList.data(),
+            listChars,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (cr == CR_SUCCESS) {
+            ifaceList[static_cast<size_t>(listChars)] = L'\0';
+            ifaceList[static_cast<size_t>(listChars) + 1U] = L'\0';
+            break;
+        }
+        if (cr != CR_BUFFER_SMALL) {
+            break;
+        }
+    }
+
+    if (cr != CR_SUCCESS) {
+        lastWin32Error_ = CM_MapCrToWin32Err(cr, ERROR_GEN_FAILURE);
+        char crBuf[96]{};
+        std::snprintf(crBuf, sizeof(crBuf),
+                      "CM_Get_Device_Interface_ListW failed (CR=0x%lX): ",
+                      static_cast<unsigned long>(cr));
+        outError = std::string(crBuf) + FormatWin32Error(lastWin32Error_);
         return false;
     }
 
-    DWORD requiredSize = 0;
-    SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, nullptr, 0, &requiredSize, nullptr);
-    const DWORD sizeErr = GetLastError();
-    if (requiredSize < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) ||
-        sizeErr != ERROR_INSUFFICIENT_BUFFER) {
-        lastWin32Error_ = sizeErr;
-        SetupDiDestroyDeviceInfoList(devInfo);
-        outError = "SetupDiGetDeviceInterfaceDetailW(size) failed: " + FormatWin32Error(sizeErr);
+    std::wstring wPath;
+    if (ifaceList.empty() ||
+        !SelectMultiSzEntryW(ifaceList.data(), static_cast<size_t>(listChars), deviceIndex, wPath)) {
+        lastWin32Error_ = ERROR_NO_MORE_ITEMS;
+        outError = DiagnoseMissingInterface(deviceIndex);
         return false;
     }
-
-    std::vector<uint8_t> detailBuf(static_cast<size_t>(requiredSize) + sizeof(wchar_t), 0);
-    auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
-    detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-
-    if (!SetupDiGetDeviceInterfaceDetailW(
-            devInfo, &ifData, detail, requiredSize, nullptr, nullptr)) {
-        const DWORD err = GetLastError();
-        lastWin32Error_ = err;
-        SetupDiDestroyDeviceInfoList(devInfo);
-        outError = "SetupDiGetDeviceInterfaceDetailW failed: " + FormatWin32Error(err);
-        return false;
-    }
-
-    const std::wstring wPath(detail->DevicePath);
-    SetupDiDestroyDeviceInfoList(devInfo);
 
     const DWORD access = writeAccess ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
     HANDLE h = CreateFileW(
@@ -1447,8 +1427,8 @@ bool ParseTuningPreset(const std::string& text, TuningPreset& outPreset) {
         outPreset = TuningPreset::LowLatency;
         return true;
     }
-    if (EqI(s, "v334-like") || EqI(s, "v334") || EqI(s, "compat") || EqI(s, "reference")) {
-        outPreset = TuningPreset::V334Like;
+    if (EqI(s, "compat") || EqI(s, "reference")) {
+        outPreset = TuningPreset::Compat;
         return true;
     }
     return false;
@@ -1482,7 +1462,7 @@ bool ParsePresetArgs(int argc,
         } else if (!hasPreset) {
             if (!ParseTuningPreset(arg, outPreset)) {
                 outError = std::string("Unknown preset '") + arg +
-                           "'. Expected: ultra-quiet|balanced|low-latency|compat|v334-like.";
+                           "'. Expected: ultra-quiet|balanced|low-latency|compat.";
                 return false;
             }
             hasPreset = true;
@@ -1493,7 +1473,7 @@ bool ParsePresetArgs(int argc,
     }
 
     if (!hasPreset) {
-        outError = "Usage: nuddc-ctl preset <ultra-quiet|balanced|low-latency|compat|v334-like> [--save-buffer] [--keep-telemetry]";
+        outError = "Usage: nuddc-ctl preset <ultra-quiet|balanced|low-latency|compat> [--save-buffer] [--keep-telemetry]";
         return false;
     }
     return true;
@@ -1504,7 +1484,7 @@ const char* TuningPresetToString(TuningPreset preset) {
         case TuningPreset::UltraQuiet: return "ultra-quiet";
         case TuningPreset::Balanced:   return "balanced";
         case TuningPreset::LowLatency: return "low-latency";
-        case TuningPreset::V334Like:   return "v334-like";
+        case TuningPreset::Compat:     return "compat";
     }
     return "unknown";
 }
@@ -1575,7 +1555,7 @@ void BuildPresetTuning(TuningPreset preset, uint32_t sampleRateHz, NUDDC_TUNING_
             outParams.ExtFlags              = static_cast<uint16_t>(NUDDC_EXT_REQ_DEFAULT_MASK);
             break;
 
-        case TuningPreset::V334Like:
+        case TuningPreset::Compat:
             outParams.UrbMs                 = 8U;
             outParams.UrbQueueCount         = 4U;
             outParams.PacingMode            = NUDDC_PACING_SIMPLE_CHUNK;
@@ -1617,7 +1597,7 @@ uint32_t PresetRecommendedBufferFrames(TuningPreset preset) {
         case TuningPreset::UltraQuiet: return 0U;    /* auto: 1024/2048/4096 */
         case TuningPreset::Balanced:   return 0U;    /* auto: 1024/2048/4096 */
         case TuningPreset::LowLatency: return 256U;
-        case TuningPreset::V334Like:   return 1024U;
+        case TuningPreset::Compat:     return 1024U;
     }
     return 0U;
 }
@@ -1627,7 +1607,7 @@ const char* PresetRecommendedBufferLabel(TuningPreset preset) {
         case TuningPreset::UltraQuiet: return "auto (1024 @ <=48kHz, 2048 @ 88.2/96kHz, 4096 @ >=176.4kHz)";
         case TuningPreset::Balanced:   return "auto (1024 @ <=48kHz, 2048 @ 88.2/96kHz, 4096 @ >=176.4kHz)";
         case TuningPreset::LowLatency: return "256 frames";
-        case TuningPreset::V334Like:   return "1024 frames (compatibility / reference preset)";
+        case TuningPreset::Compat:     return "1024 frames (compatibility / reference preset)";
     }
     return "auto";
 }
@@ -1699,7 +1679,7 @@ KernelIoctlProbeResult ClassifyKernelIoctlProbes(bool leaseProbeOk,
     return res;
 }
 
-bool IsV334LikePresetTuning(const NUDDC_TUNING_PARAMS& tuning) noexcept {
+bool IsCompatPresetTuning(const NUDDC_TUNING_PARAMS& tuning) noexcept {
     const uint16_t persistExt = static_cast<uint16_t>(tuning.ExtFlags & NUDDC_EXT_REQ_PERSIST_MASK);
     const bool prerollClamped = (tuning.ClampedFlags & NUDDC_CLAMP_PREROLL_MS) != 0U;
     return (tuning.UrbMs == 8U) &&
@@ -1724,10 +1704,10 @@ TelemetryModeDiagResult ClassifyTelemetryModeDiag(const NUDDC_TUNING_PARAMS& tun
         return res;
     }
 
-    if (IsV334LikePresetTuning(tuning)) {
-        res.status = TelemetryModeDiagStatus::IntentionalV334Preset;
+    if (IsCompatPresetTuning(tuning)) {
+        res.status = TelemetryModeDiagStatus::IntentionalCompatPreset;
         res.isInfo = true;
-        res.message = "TelemetryMode=1 (Full) is active as part of the compatibility ('v334-like') preset. "
+        res.message = "TelemetryMode=1 (Full) is active as part of the compatibility ('compat') preset. "
                       "Switch to 'ultra-quiet' or run 'nuddc-ctl tune --telem 0' to restore silent mode.";
         return res;
     }
@@ -1737,6 +1717,186 @@ TelemetryModeDiagResult ClassifyTelemetryModeDiag(const NUDDC_TUNING_PARAMS& tun
     res.message = "TelemetryMode=1 (Full) is permanently latched ON without a TelemetryLease! "
                   "Run 'nuddc-ctl tune --telem 0' to restore silent mode.";
     return res;
+}
+
+/* =========================================================================
+ * [S-1] CfgMgr32 Multi-SZ / USB Device-ID List Helpers
+ * ========================================================================= */
+
+bool IsCmListSizeValid(ULONG listChars) noexcept {
+    return listChars > 0UL && listChars <= kCmMaxListChars;
+}
+
+bool ParseMultiSzListW(const wchar_t* multiSz,
+                       size_t bufferChars,
+                       std::vector<std::wstring>& outEntries) {
+    outEntries.clear();
+    if (multiSz == nullptr || bufferChars == 0U || bufferChars > static_cast<size_t>(kCmMaxListChars)) {
+        return false;
+    }
+
+    std::vector<std::wstring> parsed;
+    size_t pos = 0U;
+    while (pos < bufferChars) {
+        if (multiSz[pos] == L'\0') {
+            break;
+        }
+        size_t end = pos;
+        while (end < bufferChars && multiSz[end] != L'\0') {
+            ++end;
+        }
+        if (end == bufferChars) {
+            /* Entry is not NUL-terminated within bufferChars (malformed/truncated). */
+            return false;
+        }
+        parsed.emplace_back(multiSz + pos, end - pos);
+        pos = end + 1U;
+    }
+
+    outEntries = std::move(parsed);
+    return true;
+}
+
+bool SelectMultiSzEntryW(const wchar_t* multiSz,
+                         size_t bufferChars,
+                         uint32_t targetIndex,
+                         std::wstring& outEntry) {
+    outEntry.clear();
+    if (multiSz == nullptr || bufferChars == 0U || bufferChars > static_cast<size_t>(kCmMaxListChars)) {
+        return false;
+    }
+
+    size_t pos = 0U;
+    uint32_t idx = 0U;
+    while (pos < bufferChars) {
+        if (multiSz[pos] == L'\0') {
+            return false;
+        }
+        size_t end = pos;
+        while (end < bufferChars && multiSz[end] != L'\0') {
+            ++end;
+        }
+        if (end == bufferChars) {
+            return false;
+        }
+        if (idx == targetIndex) {
+            outEntry.assign(multiSz + pos, end - pos);
+            return true;
+        }
+        ++idx;
+        pos = end + 1U;
+    }
+    return false;
+}
+
+bool IsNuDdcParentUsbDeviceIdW(const std::wstring& deviceId) noexcept {
+    if (deviceId.empty()) {
+        return false;
+    }
+    return ContainsAsciiCaseInsensitive(deviceId.c_str(), L"VID_20B1&PID_3066") &&
+           !ContainsAsciiCaseInsensitive(deviceId.c_str(), L"&MI_");
+}
+
+bool CollectNuDdcParentUsbDeviceIdsW(const wchar_t* multiSz,
+                                     size_t bufferChars,
+                                     std::vector<std::wstring>& outDeviceIds) {
+    outDeviceIds.clear();
+    std::vector<std::wstring> allIds;
+    if (!ParseMultiSzListW(multiSz, bufferChars, allIds)) {
+        return false;
+    }
+    for (std::wstring& id : allIds) {
+        if (IsNuDdcParentUsbDeviceIdW(id)) {
+            outDeviceIds.push_back(std::move(id));
+        }
+    }
+    return true;
+}
+
+std::string FormatMissingInterfaceDiagnosis(uint32_t deviceIndex,
+                                            bool foundPresentUsbDevice,
+                                            const std::string& serviceName) {
+    if (deviceIndex > 0U) {
+        char buf[160]{};
+        std::snprintf(buf, sizeof(buf),
+                      "WATERFALL NU-DDC custom driver device index %u not found "
+                      "(verify device count and nuddc_drv.sys binding).",
+                      deviceIndex);
+        return buf;
+    }
+    if (!foundPresentUsbDevice) {
+        return "WATERFALL NU-DDC (USB\\VID_20B1&PID_3066) is not connected. "
+               "Check USB cable/power and verify nuddc_drv.sys is bound.";
+    }
+
+    const std::string svc = serviceName.empty() ? std::string("none") : serviceName;
+    char msg[320]{};
+    if (StartsWithI(svc.c_str(), "xmosusbaudio") ||
+        StartsWithI(svc.c_str(), "tusbaudio")) {
+        std::snprintf(msg, sizeof(msg),
+                      "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected, but currently bound to "
+                      "a vendor/OEM USB Audio driver (Service=%s). "
+                      "Switch to nuddc_drv.sys (Direct or Hybrid) first.",
+                      svc.c_str());
+        return msg;
+    }
+    if (EqI(svc.c_str(), "usbaudio2") ||
+        EqI(svc.c_str(), "usbaudio") ||
+        EqI(svc.c_str(), "usbccgp")) {
+        std::snprintf(msg, sizeof(msg),
+                      "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected, but currently bound to "
+                      "Windows inbox driver (Service=%s). Switch to nuddc_drv.sys first.",
+                      svc.c_str());
+        return msg;
+    }
+    if (EqI(svc.c_str(), "nuddc_drv")) {
+        return "WATERFALL NU-DDC is bound to nuddc_drv.sys, but GUID_DEVINTERFACE_NUDDC is "
+               "not active (device may be stopped, disabled, or failed to start in Device Manager).";
+    }
+    std::snprintf(msg, sizeof(msg),
+                  "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected with Service=%s "
+                  "(not nuddc_drv.sys). Verify driver binding.",
+                  svc.c_str());
+    return msg;
+}
+
+bool EnumeratePresentUsbDeviceIdsW(std::vector<wchar_t>& outMultiSz, ULONG& outChars) {
+    outMultiSz.clear();
+    outChars = 0UL;
+
+    for (uint32_t attempt = 0U; attempt < kCmListMaxRetries; ++attempt) {
+        ULONG listChars = 0UL;
+        CONFIGRET cr = CM_Get_Device_ID_List_SizeW(
+            &listChars,
+            L"USB",
+            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
+        if (cr != CR_SUCCESS || !IsCmListSizeValid(listChars)) {
+            return false;
+        }
+        if (listChars <= 1UL) {
+            outMultiSz.assign(2U, L'\0');
+            outChars = 1UL;
+            return true;
+        }
+
+        std::vector<wchar_t> buf(static_cast<size_t>(listChars) + 2U, L'\0');
+        cr = CM_Get_Device_ID_ListW(
+            L"USB",
+            buf.data(),
+            listChars,
+            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
+        if (cr == CR_SUCCESS) {
+            buf[static_cast<size_t>(listChars)] = L'\0';
+            buf[static_cast<size_t>(listChars) + 1U] = L'\0';
+            outMultiSz = std::move(buf);
+            outChars = listChars;
+            return true;
+        }
+        if (cr != CR_BUFFER_SMALL) {
+            return false;
+        }
+    }
+    return false;
 }
 
 }  // namespace nuddc

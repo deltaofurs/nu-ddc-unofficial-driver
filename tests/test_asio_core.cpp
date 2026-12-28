@@ -26,7 +26,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <malloc.h>
 #include <thread>
 #include <vector>
@@ -3504,7 +3506,7 @@ NUDDC_TEST(V121_B6_PersistentVaMonotonicCommitAndObjectCodePin) {
     }
 }
 
-NUDDC_TEST(V121_A4_PreResumeAffinityPinAndGenericAutoPolicy) {
+NUDDC_TEST(V121_StartupAffinityPinAndGenericAutoPolicy) {
     DWORD_PTR procMask = 0;
     DWORD_PTR sysMask  = 0;
     NUDDC_ASSERT_TRUE(GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != FALSE);
@@ -3522,7 +3524,7 @@ NUDDC_TEST(V121_A4_PreResumeAffinityPinAndGenericAutoPolicy) {
     std::vector<int32_t> buf0L(kBlockFrames, 0), buf1L(kBlockFrames, 0);
     std::vector<int32_t> buf0R(kBlockFrames, 0), buf1R(kBlockFrames, 0);
 
-    /* Part A: Explicit target CPU is pre-pinned BEFORE ResumeThread() */
+    /* Part A: Explicit target CPU is pinned cleanly in InitRunLoopCold() before RunLoop() */
     {
         MmcssAudioThread worker;
         LiveHostFixture fx{};
@@ -3919,6 +3921,803 @@ NUDDC_TEST(V122_LocklessDekkerWaitTimeoutSyncColdAndCacheLineIsolation) {
         worker.Stop();
         g_liveFixture = nullptr;
         CloseHandle(hNotify);
+    }
+}
+
+NUDDC_TEST(V123_ScalarInterleavePureIntegerAndAtomicCaches) {
+    /* 1. Atomic QPC frequency & SIMD level caches (0 MSVC _Init_thread_* guards) must be
+     *    stable and positive across repeated calls. */
+    const uint64_t qpc1 = GetCachedQpcFrequencyHz();
+    const uint64_t qpc2 = GetCachedQpcFrequencyHz();
+    NUDDC_EXPECT_GE(qpc1, 1ULL);
+    NUDDC_EXPECT_EQ(qpc1, qpc2);
+
+    const SimdLevel lvl1 = GetMaxSupportedSimdLevel();
+    const SimdLevel lvl2 = GetMaxSupportedSimdLevel();
+    NUDDC_EXPECT_EQ(static_cast<int>(lvl1), static_cast<int>(lvl2));
+
+    /* 2. InterleavePcmS32_Scalar must be bit-exact across stereo, mono-L, mono-R, and
+     *    both-null silence (dispatched to pure-integer FillSilenceContiguousNoSimd)
+     *    with odd/prime frame counts and sentinel guards. */
+    constexpr uint32_t kCounts[] = { 0U, 1U, 3U, 7U, 16U, 37U, 131U };
+    constexpr int32_t  kGuard    = static_cast<int32_t>(0x5A3C9617U);
+
+    for (uint32_t frames : kCounts) {
+        std::vector<int32_t> ch0(frames + 4U);
+        std::vector<int32_t> ch1(frames + 4U);
+        for (uint32_t i = 0U; i < frames + 4U; ++i) {
+            ch0[i] = static_cast<int32_t>((i * 2654435761U) ^ 0x13579BDFU);
+            ch1[i] = static_cast<int32_t>((i * 2246822519U) ^ 0x2468ACE0U);
+        }
+
+        const size_t outWords = static_cast<size_t>(frames) * 2U + 4U;
+        std::vector<int32_t> dst(outWords, kGuard);
+
+        /* Stereo */
+        InterleavePcmS32_Scalar(dst.data() + 2, ch0.data() + 1, ch1.data() + 1, frames);
+        NUDDC_EXPECT_EQ(dst[0], kGuard);
+        NUDDC_EXPECT_EQ(dst[1], kGuard);
+        NUDDC_EXPECT_EQ(dst[2U + static_cast<size_t>(frames) * 2U], kGuard);
+        NUDDC_EXPECT_EQ(dst[3U + static_cast<size_t>(frames) * 2U], kGuard);
+        for (uint32_t i = 0U; i < frames; ++i) {
+            NUDDC_EXPECT_EQ(dst[2U + i * 2U], ch0[1U + i]);
+            NUDDC_EXPECT_EQ(dst[2U + i * 2U + 1U], ch1[1U + i]);
+        }
+
+        /* Mono-L */
+        std::fill(dst.begin(), dst.end(), kGuard);
+        InterleavePcmS32_Scalar(dst.data() + 2, ch0.data() + 1, nullptr, frames);
+        NUDDC_EXPECT_EQ(dst[1], kGuard);
+        NUDDC_EXPECT_EQ(dst[2U + static_cast<size_t>(frames) * 2U], kGuard);
+        for (uint32_t i = 0U; i < frames; ++i) {
+            NUDDC_EXPECT_EQ(dst[2U + i * 2U], ch0[1U + i]);
+            NUDDC_EXPECT_EQ(dst[2U + i * 2U + 1U], 0);
+        }
+
+        /* Mono-R */
+        std::fill(dst.begin(), dst.end(), kGuard);
+        InterleavePcmS32_Scalar(dst.data() + 2, nullptr, ch1.data() + 1, frames);
+        NUDDC_EXPECT_EQ(dst[1], kGuard);
+        NUDDC_EXPECT_EQ(dst[2U + static_cast<size_t>(frames) * 2U], kGuard);
+        for (uint32_t i = 0U; i < frames; ++i) {
+            NUDDC_EXPECT_EQ(dst[2U + i * 2U], 0);
+            NUDDC_EXPECT_EQ(dst[2U + i * 2U + 1U], ch1[1U + i]);
+        }
+
+        /* Both-null silence */
+        std::fill(dst.begin(), dst.end(), kGuard);
+        InterleavePcmS32_Scalar(dst.data() + 2, nullptr, nullptr, frames);
+        NUDDC_EXPECT_EQ(dst[1], kGuard);
+        NUDDC_EXPECT_EQ(dst[2U + static_cast<size_t>(frames) * 2U], kGuard);
+        for (uint32_t i = 0U; i < frames; ++i) {
+            NUDDC_EXPECT_EQ(dst[2U + i * 2U], 0);
+            NUDDC_EXPECT_EQ(dst[2U + i * 2U + 1U], 0);
+        }
+    }
+}
+
+NUDDC_TEST(V123_S1_CfgMgr32MultiSzDeviceInterfaceSelection) {
+    /* Verify strict 2 MiB (1,048,576 UTF-16 code units) Multi-SZ allocation cap constant */
+    static_assert(kCmMaxListChars == 1048576UL, "kCmMaxListChars must be 1048576 (2 MiB)");
+    NUDDC_EXPECT_EQ(kCmMaxListChars, 1048576UL);
+
+    wchar_t out[64];
+
+    /* 1. Single valid entry with standard Multi-SZ double-NUL terminator */
+    {
+        const wchar_t list[] = L"\\\\?\\usb#vid_20b1&pid_3066#0001\0";
+        out[0] = L'X';
+        NUDDC_EXPECT_TRUE(SelectFirstDeviceInterfaceFromMultiSz(
+            list, _countof(list), out, _countof(out)));
+        NUDDC_EXPECT_EQ(std::wcscmp(out, L"\\\\?\\usb#vid_20b1&pid_3066#0001"), 0);
+    }
+
+    /* 2. Single valid entry with single NUL terminator (multiSzChars == len + 1) */
+    {
+        const wchar_t list[] = L"\\\\?\\usb#single";
+        out[0] = L'X';
+        NUDDC_EXPECT_TRUE(SelectFirstDeviceInterfaceFromMultiSz(
+            list, _countof(list), out, _countof(out)));
+        NUDDC_EXPECT_EQ(std::wcscmp(out, L"\\\\?\\usb#single"), 0);
+    }
+
+    /* 3. Multi-entry list selects exact first entry cleanly */
+    {
+        const wchar_t list[] = L"\\\\?\\usb#first\0\\\\?\\usb#second\0\\\\?\\usb#third\0";
+        out[0] = L'X';
+        NUDDC_EXPECT_TRUE(SelectFirstDeviceInterfaceFromMultiSz(
+            list, _countof(list), out, _countof(out)));
+        NUDDC_EXPECT_EQ(std::wcscmp(out, L"\\\\?\\usb#first"), 0);
+    }
+
+    /* 4. Empty lists and null/invalid output buffer guards */
+    {
+        const wchar_t empty1[] = L"";
+        const wchar_t empty2[] = L"\0";
+        out[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(nullptr, 10U, out, _countof(out)));
+        NUDDC_EXPECT_EQ(out[0], L'\0');
+
+        out[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(empty1, 0U, out, _countof(out)));
+        NUDDC_EXPECT_EQ(out[0], L'\0');
+
+        out[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(empty1, _countof(empty1), out, _countof(out)));
+        NUDDC_EXPECT_EQ(out[0], L'\0');
+
+        out[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(empty2, _countof(empty2), out, _countof(out)));
+        NUDDC_EXPECT_EQ(out[0], L'\0');
+
+        const wchar_t valid[] = L"abc\0";
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(valid, _countof(valid), nullptr, 16U));
+        out[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(valid, _countof(valid), out, 0U));
+        out[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(valid, _countof(valid), out, 1U));
+        NUDDC_EXPECT_EQ(out[0], L'\0');
+    }
+
+    /* 5. Malformed unterminated buffer (no NUL within multiSzChars) must be rejected safely */
+    {
+        const wchar_t unterminated[5] = { L'\\', L'\\', L'?', L'\\', L'u' };
+        out[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(
+            unterminated, _countof(unterminated), out, _countof(out)));
+        NUDDC_EXPECT_EQ(out[0], L'\0');
+    }
+
+    /* 6. Exact-fit vs overlong entry handling (including multi-entry skip and unterminated tail) */
+    {
+        wchar_t tiny[6]; /* fits max 5 chars + NUL */
+        const wchar_t exactFit[] = L"12345\0";
+        tiny[0] = L'X';
+        NUDDC_EXPECT_TRUE(SelectFirstDeviceInterfaceFromMultiSz(
+            exactFit, _countof(exactFit), tiny, _countof(tiny)));
+        NUDDC_EXPECT_EQ(std::wcscmp(tiny, L"12345"), 0);
+
+        const wchar_t tooLong[] = L"123456\0";
+        tiny[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(
+            tooLong, _countof(tooLong), tiny, _countof(tiny)));
+        NUDDC_EXPECT_EQ(tiny[0], L'\0');
+
+        const wchar_t skipLongThenValid[] = L"123456789\0ok123\0";
+        tiny[0] = L'X';
+        NUDDC_EXPECT_TRUE(SelectFirstDeviceInterfaceFromMultiSz(
+            skipLongThenValid, _countof(skipLongThenValid), tiny, _countof(tiny)));
+        NUDDC_EXPECT_EQ(std::wcscmp(tiny, L"ok123"), 0);
+
+        /* Overlong entry followed by unterminated second entry -> rejected */
+        const wchar_t longThenUnterm[] = { L'1', L'2', L'3', L'4', L'5', L'6', L'\0', L'a', L'b' };
+        tiny[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(
+            longThenUnterm, _countof(longThenUnterm), tiny, _countof(tiny)));
+        NUDDC_EXPECT_EQ(tiny[0], L'\0');
+    }
+
+    /* 7. Strict cap enforcement: kCmMaxListChars accepted, kCmMaxListChars + 1 rejected */
+    {
+        const wchar_t valid[] = L"\\\\?\\usb#captest\0";
+        out[0] = L'X';
+        NUDDC_EXPECT_FALSE(SelectFirstDeviceInterfaceFromMultiSz(
+            valid, static_cast<size_t>(kCmMaxListChars) + 1U, out, _countof(out)));
+        NUDDC_EXPECT_EQ(out[0], L'\0');
+
+        std::vector<wchar_t> maxBuf(static_cast<size_t>(kCmMaxListChars), L'\0');
+        const wchar_t expected[] = L"\\\\?\\usb#atcap";
+        std::wmemcpy(maxBuf.data(), expected, _countof(expected));
+        out[0] = L'X';
+        NUDDC_EXPECT_TRUE(SelectFirstDeviceInterfaceFromMultiSz(
+            maxBuf.data(), maxBuf.size(), out, _countof(out)));
+        NUDDC_EXPECT_EQ(std::wcscmp(out, expected), 0);
+    }
+}
+
+NUDDC_TEST(V123_B2_SingleSfenceRingWrapBitExactAllModesAndHarmonic) {
+    constexpr uint32_t kAllModes[5] = {
+        static_cast<uint32_t>(NUDDC_SIMD_SSE2),
+        static_cast<uint32_t>(NUDDC_SIMD_AVX2),
+        static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT),
+        static_cast<uint32_t>(NUDDC_SIMD_NOSIMD),
+        static_cast<uint32_t>(NUDDC_SIMD_NOSIMD_NT),
+    };
+
+    /* 1. Direct single-buffer public NT kernels (SSE2-NT & 0-SIMD-NT) across stereo/mono/null
+     *    and 16B-aligned / +4B / +8B / +12B destination alignments */
+    {
+        const uint32_t counts[] = { 0U, 1U, 2U, 3U, 4U, 5U, 7U, 8U, 9U, 15U, 16U, 17U, 63U, 64U, 65U };
+        std::vector<int32_t> srcL(80U, 0), srcR(80U, 0);
+        for (uint32_t i = 0U; i < 80U; ++i) {
+            srcL[i] = SampleL(i + 500U);
+            srcR[i] = SampleR(i + 500U);
+        }
+
+        auto* alignedDst = static_cast<int32_t*>(_aligned_malloc((80U * 2U + 16U) * sizeof(int32_t), 64U));
+        NUDDC_ASSERT_TRUE(alignedDst != nullptr);
+
+        for (uint32_t count : counts) {
+            const size_t total = static_cast<size_t>(count) * 2U + 16U;
+            for (uint32_t lead = 0U; lead < 4U; ++lead) {
+                const size_t dstOff = 4U + lead; /* mod 16 = 0, 4, 8, 12 bytes */
+                for (int chMode = 0; chMode < 4; ++chMode) {
+                    const int32_t* ch0 = (chMode == 0 || chMode == 1) ? (srcL.data() + lead) : nullptr;
+                    const int32_t* ch1 = (chMode == 0 || chMode == 2) ? (srcR.data() + lead) : nullptr;
+
+                    std::vector<int32_t> ref(total, kCanary);
+                    InterleavePcmS32_Scalar(ref.data() + dstOff, ch0, ch1, count);
+
+                    for (StereoInterleaveFn ntFn : { &NuddcInterleavePcmS32Sse2Nt,
+                                                     &NuddcInterleavePcmS32NoSimdNt }) {
+                        for (size_t k = 0U; k < total; ++k) {
+                            alignedDst[k] = kCanary;
+                        }
+                        ntFn(alignedDst + dstOff, ch0, ch1, count);
+                        NUDDC_EXPECT_EQ(std::memcmp(ref.data(), alignedDst, total * sizeof(int32_t)), 0);
+                    }
+                }
+            }
+        }
+        _aligned_free(alignedDst);
+    }
+
+    /* 2. All 5 SIMD modes across 16k compact ring with Harmonic Sync / Harmonic-Long buffer sizes
+     *    (3072, 3528, 6144, 7056) and odd/tail sizes wrapping across the ring boundary */
+    {
+        constexpr uint32_t kRingCap = 16384U;
+        constexpr uint32_t kCanaryWords = 16U;
+        const size_t ringTotalWords = static_cast<size_t>(kRingCap) * 2U + kCanaryWords * 2U;
+
+        auto* refMem = static_cast<int32_t*>(_aligned_malloc(ringTotalWords * sizeof(int32_t), 64U));
+        auto* dutMem = static_cast<int32_t*>(_aligned_malloc(ringTotalWords * sizeof(int32_t), 64U));
+        NUDDC_ASSERT_TRUE(refMem != nullptr && dutMem != nullptr);
+
+        int32_t* refRing = refMem + kCanaryWords;
+        int32_t* dutRing = dutMem + kCanaryWords;
+
+        constexpr uint32_t kMaxBlock = 7056U;
+        std::vector<int32_t> srcL(kMaxBlock + 4U, 0), srcR(kMaxBlock + 4U, 0);
+        for (uint32_t i = 0U; i < kMaxBlock + 4U; ++i) {
+            srcL[i] = SampleL(i + 12345U);
+            srcR[i] = SampleR(i + 12345U);
+        }
+
+        struct WrapCase {
+            uint64_t writeIdx;
+            uint32_t frames;
+            int      chMode; /* 0=stereo, 1=monoL, 2=monoR, 3=nullBoth */
+        };
+        const WrapCase wrapCases[] = {
+            /* Harmonic 48k/96k/192k (3072): odd & even wrap splits */
+            { 16383ULL, 3072U, 0 },
+            { 16384ULL - 13ULL, 3072U, 0 },
+            { 16384ULL - 1536ULL, 3072U, 1 },
+            /* Harmonic 44.1k (3528): odd & even wrap splits */
+            { 16384ULL - 1ULL, 3528U, 0 },
+            { 16384ULL - 7ULL, 3528U, 0 },
+            { 16384ULL - 1765ULL, 3528U, 2 },
+            { 16384ULL - 3527ULL, 3528U, 3 },
+            /* Harmonic-Long 48k+ (6144) & 44.1k+ (7056) with high 64-bit write indices */
+            { (1ULL << 32) + 16384ULL - 5ULL, 6144U, 0 },
+            { (1ULL << 32) + 16384ULL - 3073ULL, 7056U, 0 },
+            { (1ULL << 32) + 16384ULL - 1025ULL, 7056U, 1 },
+            { (1ULL << 32) + 16384ULL - 257ULL, 7056U, 3 },
+            /* Non-wrap fast path (verify unchanged behavior on all 5 modes) */
+            { 127ULL, 3528U, 0 },
+            { 1024ULL, 7056U, 0 },
+            /* Tiny odd wrap splits (1+1, 1+2, 3+5, 5+14) */
+            { 16383ULL, 2U, 0 },
+            { 16383ULL, 3U, 0 },
+            { 16381ULL, 8U, 0 },
+            { 16379ULL, 19U, 2 },
+        };
+
+        for (const WrapCase& wc : wrapCases) {
+            const int32_t* ch0 = (wc.chMode == 0 || wc.chMode == 1) ? (srcL.data() + 1) : nullptr;
+            const int32_t* ch1 = (wc.chMode == 0 || wc.chMode == 2) ? (srcR.data() + 3) : nullptr;
+
+            for (size_t k = 0U; k < ringTotalWords; ++k) {
+                refMem[k] = kCanary;
+            }
+            WriteInterleavedToRing(&InterleavePcmS32_Scalar,
+                                   refRing,
+                                   kRingCap,
+                                   wc.writeIdx,
+                                   ch0,
+                                   ch1,
+                                   wc.frames);
+
+            for (uint32_t sm : kAllModes) {
+                const StereoInterleaveFn fn = ResolvePcmS32InterleaverForMode(sm);
+                NUDDC_ASSERT_TRUE(fn != nullptr);
+
+                for (size_t k = 0U; k < ringTotalWords; ++k) {
+                    dutMem[k] = kCanary;
+                }
+                WriteInterleavedToRing(fn, dutRing, kRingCap, wc.writeIdx, ch0, ch1, wc.frames);
+                NUDDC_EXPECT_EQ(std::memcmp(refMem, dutMem, ringTotalWords * sizeof(int32_t)), 0);
+            }
+        }
+
+        /* 3. WriteSilenceToRingForMode bit-exactness across all 5 SIMD modes & Harmonic wraps */
+        struct SilenceCase {
+            uint64_t writeIdx;
+            uint32_t frames;
+        };
+        const uint32_t silenceWords[] = { NUDDC_SILENCE_WORD_PCM, NUDDC_SILENCE_WORD_DSD };
+        const SilenceCase silenceCases[] = {
+            { 16383ULL, 3528U },
+            { 16384ULL - 7ULL, 3072U },
+            { 16384ULL - 1025ULL, 6144U },
+            { 16384ULL - 3527ULL, 7056U },
+            { 16383ULL, 2U },
+            { 16381ULL, 11U },
+            { 513ULL, 3528U },
+            { 777ULL, kRingCap * 2U },
+        };
+
+        for (uint32_t sw : silenceWords) {
+            for (const SilenceCase& sc : silenceCases) {
+                for (size_t k = 0U; k < ringTotalWords; ++k) {
+                    refMem[k] = kCanary;
+                }
+                const uint32_t effCount = (sc.frames >= kRingCap) ? kRingCap : sc.frames;
+                const uint32_t startIdx = (sc.frames >= kRingCap)
+                    ? 0U
+                    : static_cast<uint32_t>(sc.writeIdx & (kRingCap - 1U));
+                for (uint32_t i = 0U; i < effCount; ++i) {
+                    const uint32_t pos = (startIdx + i) & (kRingCap - 1U);
+                    refRing[pos * 2U]      = static_cast<int32_t>(sw);
+                    refRing[pos * 2U + 1U] = static_cast<int32_t>(sw);
+                }
+
+                for (uint32_t sm : kAllModes) {
+                    for (size_t k = 0U; k < ringTotalWords; ++k) {
+                        dutMem[k] = kCanary;
+                    }
+                    WriteSilenceToRingForMode(dutRing, kRingCap, sc.writeIdx, sc.frames, sw, sm);
+                    NUDDC_EXPECT_EQ(std::memcmp(refMem, dutMem, ringTotalWords * sizeof(int32_t)), 0);
+                }
+            }
+        }
+
+        _aligned_free(refMem);
+        _aligned_free(dutMem);
+    }
+}
+
+namespace {
+
+struct ScopedPriorityClassRestore {
+    DWORD origClass = NORMAL_PRIORITY_CLASS;
+    bool  changed   = false;
+
+    explicit ScopedPriorityClassRestore(DWORD newClass) noexcept {
+        origClass = GetPriorityClass(GetCurrentProcess());
+        if (origClass != 0U && origClass != newClass) {
+            if (SetPriorityClass(GetCurrentProcess(), newClass) != FALSE) {
+                changed = true;
+            }
+        }
+    }
+
+    ~ScopedPriorityClassRestore() noexcept {
+        if (changed && origClass != 0U) {
+            (void)SetPriorityClass(GetCurrentProcess(), origClass);
+        }
+    }
+};
+
+struct ScopedProcessAffinityRestore {
+    DWORD_PTR origProcMask = 0;
+    bool      valid        = false;
+
+    ScopedProcessAffinityRestore() noexcept {
+        DWORD_PTR sysMask = 0;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &origProcMask, &sysMask) != FALSE &&
+            origProcMask != 0) {
+            valid = true;
+        }
+    }
+
+    ~ScopedProcessAffinityRestore() noexcept {
+        if (valid && origProcMask != 0) {
+            (void)SetProcessAffinityMask(GetCurrentProcess(), origProcMask);
+        }
+    }
+};
+
+struct ScopedHkcuSubKeyCleanup {
+    std::wstring subKey;
+    ~ScopedHkcuSubKeyCleanup() noexcept {
+        if (!subKey.empty()) {
+            (void)RegDeleteTreeW(HKEY_CURRENT_USER, subKey.c_str());
+        }
+    }
+};
+
+std::atomic<DWORD> g_b1CapturedWorkerTid{0U};
+
+void MockB1CaptureTidBufferSwitch(ASIOInt32 /*idx*/, ASIOBool /*direct*/) {
+    g_b1CapturedWorkerTid.store(GetCurrentThreadId(), std::memory_order_release);
+}
+
+}  // namespace
+
+NUDDC_TEST(V123_B1_NoMmcssGuardsAutoFollowAndLiveFallback) {
+    /* 1. ShouldUseDedicatedCoreNoMmcss 5-guard full truth table (incl. BELOW/ABOVE_NORMAL trap) */
+    {
+        NUDDC_EXPECT_TRUE(IsHighOrRealtimePriorityClass(HIGH_PRIORITY_CLASS));
+        NUDDC_EXPECT_TRUE(IsHighOrRealtimePriorityClass(REALTIME_PRIORITY_CLASS));
+        NUDDC_EXPECT_FALSE(IsHighOrRealtimePriorityClass(NORMAL_PRIORITY_CLASS));
+        NUDDC_EXPECT_FALSE(IsHighOrRealtimePriorityClass(IDLE_PRIORITY_CLASS));
+        /* Win32 numerical trap: BELOW_NORMAL (0x4000) and ABOVE_NORMAL (0x8000) > HIGH (0x80) */
+        NUDDC_EXPECT_FALSE(IsHighOrRealtimePriorityClass(BELOW_NORMAL_PRIORITY_CLASS));
+        NUDDC_EXPECT_FALSE(IsHighOrRealtimePriorityClass(ABOVE_NORMAL_PRIORITY_CLASS));
+        NUDDC_EXPECT_FALSE(IsHighOrRealtimePriorityClass(0U));
+
+        NUDDC_EXPECT_TRUE(ShouldUseDedicatedCoreNoMmcss(
+            true, true, 4U, HIGH_PRIORITY_CLASS, true, true));
+        NUDDC_EXPECT_TRUE(ShouldUseDedicatedCoreNoMmcss(
+            true, true, 16U, REALTIME_PRIORITY_CLASS, true, true));
+
+        /* Flip each individual guard off -> MUST be false */
+        NUDDC_EXPECT_FALSE(ShouldUseDedicatedCoreNoMmcss(
+            false, true, 8U, HIGH_PRIORITY_CLASS, true, true));
+        NUDDC_EXPECT_FALSE(ShouldUseDedicatedCoreNoMmcss(
+            true, false, 8U, HIGH_PRIORITY_CLASS, true, true));
+        NUDDC_EXPECT_FALSE(ShouldUseDedicatedCoreNoMmcss(
+            true, true, 3U, HIGH_PRIORITY_CLASS, true, true));
+        NUDDC_EXPECT_FALSE(ShouldUseDedicatedCoreNoMmcss(
+            true, true, 8U, NORMAL_PRIORITY_CLASS, true, true));
+        NUDDC_EXPECT_FALSE(ShouldUseDedicatedCoreNoMmcss(
+            true, true, 8U, BELOW_NORMAL_PRIORITY_CLASS, true, true));
+        NUDDC_EXPECT_FALSE(ShouldUseDedicatedCoreNoMmcss(
+            true, true, 8U, ABOVE_NORMAL_PRIORITY_CLASS, true, true));
+        NUDDC_EXPECT_FALSE(ShouldUseDedicatedCoreNoMmcss(
+            true, true, 8U, HIGH_PRIORITY_CLASS, false, true));
+        NUDDC_EXPECT_FALSE(ShouldUseDedicatedCoreNoMmcss(
+            true, true, 8U, HIGH_PRIORITY_CLASS, true, false));
+    }
+
+    /* 2. ResolveAutoFollowTargetCpu truth table (multi-core, x64/x86 single-core, #0/#1, OOR) */
+    {
+        /* Multi-core mask: preserve requestedCpu or defaultCpu (Public Edition default=UNCHANGED) */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, 0xFFULL, 64U),
+                        NUDDC_CPU_UNCHANGED);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, 2U, true, 0x3ULL, 64U), 2U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(5U, NUDDC_CPU_UNCHANGED, true, 0xFFULL, 64U), 5U);
+
+        /* Single-core mask: auto-follow exact CPU regardless of requestedCpu / defaultCpu */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, (1ULL << 0), 64U), 0U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(4U, NUDDC_CPU_UNCHANGED, true, (1ULL << 1), 64U), 1U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, (1ULL << 5), 64U), 5U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(2U, NUDDC_CPU_UNCHANGED, true, (1ULL << 7), 64U), 7U);
+
+        /* x86 bit 31 valid vs bit 32 out-of-range; x64 bit 63 valid */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, (1ULL << 31), 32U), 31U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, (1ULL << 32), 32U),
+                        NUDDC_CPU_UNCHANGED);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(3U, NUDDC_CPU_UNCHANGED, true, (1ULL << 32), 32U), 3U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, (1ULL << 63), 64U), 63U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, (1ULL << 63), 128U), 63U);
+
+        /* Unavailable / zero procMask / zero maskBits -> fallback cleanly */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, false, (1ULL << 4), 64U),
+                        NUDDC_CPU_UNCHANGED);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(4U, NUDDC_CPU_UNCHANGED, false, (1ULL << 2), 64U), 4U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, 0ULL, 64U),
+                        NUDDC_CPU_UNCHANGED);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, (1ULL << 3), 0U),
+                        NUDDC_CPU_UNCHANGED);
+    }
+
+    /* 3. Isolated HKCU strict REG_DWORD == 1 opt-in reader test (rejects REG_SZ / REG_QWORD) */
+    {
+        wchar_t keyBuf[128] = {};
+        swprintf_s(keyBuf,
+                   L"Software\\NuddcUnofficial\\_UnitTest_B1_%lu_%llu",
+                   static_cast<unsigned long>(GetCurrentProcessId()),
+                   static_cast<unsigned long long>(GetTickCount64()));
+        ScopedHkcuSubKeyCleanup regCleanup{ keyBuf };
+
+        /* Absent key -> false */
+        NUDDC_EXPECT_FALSE(QueryNoMmcssDedicatedCoreOptInFromSubKey(keyBuf));
+        NUDDC_EXPECT_FALSE(QueryNoMmcssDedicatedCoreOptInFromSubKey(nullptr));
+        NUDDC_EXPECT_FALSE(QueryNoMmcssDedicatedCoreOptInFromSubKey(L""));
+
+        HKEY hKey = nullptr;
+        NUDDC_ASSERT_TRUE(RegCreateKeyExW(HKEY_CURRENT_USER, keyBuf, 0, nullptr, 0,
+                                          KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &hKey, nullptr) ==
+                          ERROR_SUCCESS);
+
+        /* Absent value -> false */
+        NUDDC_EXPECT_FALSE(QueryNoMmcssDedicatedCoreOptInFromSubKey(keyBuf));
+
+        /* REG_DWORD = 1 -> true */
+        DWORD dwVal = 1U;
+        NUDDC_ASSERT_TRUE(RegSetValueExW(hKey, L"NoMmcssDedicatedCore", 0, REG_DWORD,
+                                         reinterpret_cast<const BYTE*>(&dwVal), sizeof(dwVal)) ==
+                          ERROR_SUCCESS);
+        NUDDC_EXPECT_TRUE(QueryNoMmcssDedicatedCoreOptInFromSubKey(keyBuf));
+
+        /* REG_DWORD = 0 -> false */
+        dwVal = 0U;
+        NUDDC_ASSERT_TRUE(RegSetValueExW(hKey, L"NoMmcssDedicatedCore", 0, REG_DWORD,
+                                         reinterpret_cast<const BYTE*>(&dwVal), sizeof(dwVal)) ==
+                          ERROR_SUCCESS);
+        NUDDC_EXPECT_FALSE(QueryNoMmcssDedicatedCoreOptInFromSubKey(keyBuf));
+
+        /* REG_DWORD = 2 -> false */
+        dwVal = 2U;
+        NUDDC_ASSERT_TRUE(RegSetValueExW(hKey, L"NoMmcssDedicatedCore", 0, REG_DWORD,
+                                         reinterpret_cast<const BYTE*>(&dwVal), sizeof(dwVal)) ==
+                          ERROR_SUCCESS);
+        NUDDC_EXPECT_FALSE(QueryNoMmcssDedicatedCoreOptInFromSubKey(keyBuf));
+
+        /* REG_SZ "1" -> false (strict RRF_RT_REG_DWORD rejection) */
+        const wchar_t szOne[] = L"1";
+        NUDDC_ASSERT_TRUE(RegSetValueExW(hKey, L"NoMmcssDedicatedCore", 0, REG_SZ,
+                                         reinterpret_cast<const BYTE*>(szOne), sizeof(szOne)) ==
+                          ERROR_SUCCESS);
+        NUDDC_EXPECT_FALSE(QueryNoMmcssDedicatedCoreOptInFromSubKey(keyBuf));
+
+        /* REG_QWORD 1 -> false (strict RRF_RT_REG_DWORD rejection) */
+        const uint64_t qwOne = 1ULL;
+        NUDDC_ASSERT_TRUE(RegSetValueExW(hKey, L"NoMmcssDedicatedCore", 0, REG_QWORD,
+                                         reinterpret_cast<const BYTE*>(&qwOne), sizeof(qwOne)) ==
+                          ERROR_SUCCESS);
+        NUDDC_EXPECT_FALSE(QueryNoMmcssDedicatedCoreOptInFromSubKey(keyBuf));
+
+        RegCloseKey(hKey);
+    }
+
+    /* 4. VerifyCurrentThreadHardPinnedToCpu boundary & non-mutation checks */
+    {
+        NUDDC_EXPECT_FALSE(VerifyCurrentThreadHardPinnedToCpu(0U));
+        NUDDC_EXPECT_FALSE(VerifyCurrentThreadHardPinnedToCpu(1U));
+        NUDDC_EXPECT_FALSE(VerifyCurrentThreadHardPinnedToCpu(static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U)));
+        NUDDC_EXPECT_FALSE(VerifyCurrentThreadHardPinnedToCpu(NUDDC_CPU_UNCHANGED));
+    }
+
+    /* 5. Live worker thread end-to-end verification under explicit HIGH_PRIORITY_CLASS + HARDWS_MIN */
+    {
+        ScopedPriorityClassRestore   prioGuard(HIGH_PRIORITY_CLASS);
+        ScopedProcessAffinityRestore affGuard;
+        NUDDC_ASSERT_TRUE(affGuard.valid);
+
+        (void)TryExpandProcessWorkingSet(0U);
+        const DWORD  activePrio = GetPriorityClass(GetCurrentProcess());
+        const bool   hardWsOn   = IsProcessHardWsMinEnabled();
+        const DWORD  cpuCountG0 = GetActiveProcessorCount(0);
+        constexpr uint32_t kMaxMaskBits = static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U);
+
+        /* Find an isolated target core >= 3 (preferred) or >= 2 permitted in origProcMask */
+        uint32_t altCore = NUDDC_CPU_UNCHANGED;
+        for (uint32_t c = 3U; c < kMaxMaskBits; ++c) {
+            if ((affGuard.origProcMask & (static_cast<DWORD_PTR>(1) << c)) != 0) {
+                altCore = c;
+                break;
+            }
+        }
+        if (altCore == NUDDC_CPU_UNCHANGED && kMaxMaskBits > 2U &&
+            (affGuard.origProcMask & (static_cast<DWORD_PTR>(1) << 2U)) != 0) {
+            altCore = 2U;
+        }
+        const bool hasCpu0 = (affGuard.origProcMask & static_cast<DWORD_PTR>(1)) != 0;
+        const bool hasCpu1 = (affGuard.origProcMask & (static_cast<DWORD_PTR>(1) << 1U)) != 0;
+        const bool multiCoreHost = (affGuard.origProcMask & (affGuard.origProcMask - 1)) != 0;
+
+        NUDDC_ASSERT_TRUE(IsHighOrRealtimePriorityClass(activePrio));
+        NUDDC_ASSERT_TRUE(hardWsOn);
+
+        if (cpuCountG0 >= 4U &&
+            altCore != NUDDC_CPU_UNCHANGED &&
+            multiCoreHost) {
+            constexpr uint32_t kBlock = 256U;
+            std::vector<int32_t> b0L(kBlock, 0), b1L(kBlock, 0), b0R(kBlock, 0), b1R(kBlock, 0);
+
+            auto runWorkerProbe = [&](TestShm& shm,
+                                      HANDLE hNotify,
+                                      uint32_t reqCpu,
+                                      bool optIn,
+                                      bool memPinned,
+                                      MmcssAudioThread& worker) -> bool {
+                shm.hdr->Meta.SampleRateHz       = 48000U;
+                shm.hdr->Meta.FormatTag          = NUDDC_FMT_PCM_S32LE;
+                shm.hdr->Meta.AsioBufferFrames   = kBlock;
+                shm.hdr->Meta.RingCapacityFrames = NUDDC_RING_CAPACITY_FRAMES;
+                shm.hdr->Meta.RingMask           = NUDDC_RING_MASK;
+                shm.hdr->Consumer.StreamState    = NUDDC_STATE_RUNNING;
+                shm.hdr->Consumer.ActiveUrbMs    = 8U;
+                shm.hdr->Consumer.ActiveQueueCount = 3U;
+                shm.hdr->Consumer.ActiveTuningGen  = 1U;
+                shm.hdr->Consumer.RequestedAsioCpu = reqCpu;
+                shm.hdr->Consumer.RequestedSimdMode =
+                    NUDDC_SHM_PACK_ASIO_MODE(NUDDC_SIMD_SSE2_NT, NUDDC_ASIO_BATCH_1X);
+                shm.hdr->Producer.WriteFrameIndex    = 0ULL;
+                shm.hdr->Producer.ProducerBlocksDone = 0ULL;
+                shm.hdr->Producer.ProducerFlags      = NUDDC_PROD_FLAG_PRIMED;
+                shm.hdr->Consumer.ReadFrameIndex      = 0ULL;
+                shm.hdr->Consumer.SubmittedFrameIndex = 0ULL;
+                ResetEvent(hNotify);
+                g_b1CapturedWorkerTid.store(0U, std::memory_order_release);
+
+                MmcssThreadConfig cfg{};
+                cfg.shmHeader                 = shm.hdr;
+                cfg.ringBase                  = shm.ring;
+                cfg.ringCapacityFrames        = NUDDC_RING_CAPACITY_FRAMES;
+                cfg.asioBufferFrames          = kBlock;
+                cfg.sampleRateHz              = 48000U;
+                cfg.initialUrbMs              = 8U;
+                cfg.initialQueueCount         = 3U;
+                cfg.hNotifyEvent              = hNotify;
+                cfg.interleaveFn              = &NuddcInterleavePcmS32Sse2Nt;
+                cfg.channelBuffers[0][0]      = b0L.data();
+                cfg.channelBuffers[0][1]      = b1L.data();
+                cfg.channelBuffers[1][0]      = b0R.data();
+                cfg.channelBuffers[1][1]      = b1R.data();
+                cfg.callbacks.bufferSwitch    = &MockB1CaptureTidBufferSwitch;
+                cfg.noMmcssDedicatedCoreOptIn = optIn;
+                cfg.memoryPinned              = memPinned;
+                if (!worker.Start(cfg)) {
+                    return false;
+                }
+                const uint64_t t0 = GetTickCount64();
+                while (ShmLoadAcquire64(&shm.hdr->Producer.ProducerBlocksDone) == 0ULL &&
+                       (GetTickCount64() - t0) < 2500ULL) {
+                    Sleep(1U);
+                }
+                return ShmLoadAcquire64(&shm.hdr->Producer.ProducerBlocksDone) > 0ULL;
+            };
+
+            TestShm shm;
+            NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+            HANDLE hNotify = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            NUDDC_ASSERT_TRUE(hNotify != nullptr);
+
+            /* (1) Default OFF -> stays on standard MMCSS even when pinned on altCore */
+            {
+                MmcssAudioThread worker;
+                NUDDC_ASSERT_TRUE(runWorkerProbe(shm, hNotify, altCore, false, true, worker));
+                NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+                NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), altCore);
+                worker.Stop();
+            }
+
+            /* (2) Opt-in ON with memoryPinned=false -> Guard #5 forces standard MMCSS */
+            {
+                MmcssAudioThread worker;
+                NUDDC_ASSERT_TRUE(runWorkerProbe(shm, hNotify, altCore, true, false, worker));
+                NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+                NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), altCore);
+                worker.Stop();
+            }
+
+            /* (3) Single-core process pinned to altCore (>= 3): auto-follow + NO-MMCSS activates
+             *     and survives a live tuning update without dropping out of NO-MMCSS */
+            {
+                NUDDC_ASSERT_TRUE(SetProcessAffinityMask(
+                    GetCurrentProcess(), static_cast<DWORD_PTR>(1) << altCore) != FALSE);
+                MmcssAudioThread worker;
+                NUDDC_ASSERT_TRUE(runWorkerProbe(shm, hNotify, NUDDC_CPU_UNCHANGED, true, true, worker));
+                NUDDC_EXPECT_TRUE(worker.IsUsingNoMmcss());
+                NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), altCore);
+
+                /* Live tuning update (SIMD switch) must preserve NO-MMCSS on isolated core */
+                const uint64_t wBefore = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
+                ShmStoreRelease32(&shm.hdr->Consumer.RequestedSimdMode,
+                                  NUDDC_SHM_PACK_ASIO_MODE(NUDDC_SIMD_NOSIMD_NT, NUDDC_ASIO_BATCH_1X));
+                ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 2U);
+                ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, wBefore);
+                ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, wBefore);
+                SetEvent(hNotify);
+                const uint64_t t0 = GetTickCount64();
+                while (ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex) <= wBefore &&
+                       (GetTickCount64() - t0) < 2000ULL) {
+                    Sleep(1U);
+                }
+                NUDDC_EXPECT_TRUE(ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex) > wBefore);
+                NUDDC_EXPECT_TRUE(worker.IsUsingNoMmcss());
+                NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), altCore);
+                worker.Stop();
+                NUDDC_ASSERT_TRUE(SetProcessAffinityMask(GetCurrentProcess(), affGuard.origProcMask) != FALSE);
+            }
+
+            /* (4) Low core (#0 or #1 when allowed in process mask): single-core auto-follow
+             *     honestly follows #0/#1 AND Guard #2 (targetCpu >= 2) rejects NO-MMCSS.
+             *     When process mask excludes #0/#1, requesting CPU #0 still rejects NO-MMCSS. */
+            if (hasCpu0 || hasCpu1) {
+                const uint32_t lowCpu = hasCpu0 ? 0U : 1U;
+                NUDDC_ASSERT_TRUE(SetProcessAffinityMask(
+                    GetCurrentProcess(), static_cast<DWORD_PTR>(1) << lowCpu) != FALSE);
+                MmcssAudioThread worker;
+                NUDDC_ASSERT_TRUE(runWorkerProbe(shm, hNotify, NUDDC_CPU_UNCHANGED, true, true, worker));
+                NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), lowCpu);
+                NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+                worker.Stop();
+                NUDDC_ASSERT_TRUE(SetProcessAffinityMask(GetCurrentProcess(), affGuard.origProcMask) != FALSE);
+            } else {
+                MmcssAudioThread worker;
+                NUDDC_ASSERT_TRUE(runWorkerProbe(shm, hNotify, 0U, true, true, worker));
+                NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+                worker.Stop();
+            }
+
+            /* (5a) Multi-core host: start in NO-MMCSS on altCore, live-switch to CPU #0 -> FallbackEnrollMmcssCold */
+            {
+                MmcssAudioThread worker;
+                NUDDC_ASSERT_TRUE(runWorkerProbe(shm, hNotify, altCore, true, true, worker));
+                NUDDC_EXPECT_TRUE(worker.IsUsingNoMmcss());
+                NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), altCore);
+
+                const uint64_t wBefore = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
+                ShmStoreRelease32(&shm.hdr->Consumer.RequestedAsioCpu, 0U);
+                ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 2U);
+                ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, wBefore);
+                ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, wBefore);
+                SetEvent(hNotify);
+                const uint64_t t0 = GetTickCount64();
+                while (worker.IsUsingNoMmcss() && (GetTickCount64() - t0) < 2000ULL) {
+                    Sleep(1U);
+                }
+                NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+                if (hasCpu0) {
+                    NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), 0U);
+                }
+                worker.Stop();
+            }
+
+            /* (5b) Multi-core host: start in NO-MMCSS on altCore, live-switch to auto (UNCHANGED) -> FallbackEnrollMmcssCold */
+            {
+                MmcssAudioThread worker;
+                NUDDC_ASSERT_TRUE(runWorkerProbe(shm, hNotify, altCore, true, true, worker));
+                NUDDC_EXPECT_TRUE(worker.IsUsingNoMmcss());
+                NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.ActiveAsioCpuIndex), altCore);
+
+                const uint64_t wBefore = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
+                ShmStoreRelease32(&shm.hdr->Consumer.RequestedAsioCpu, NUDDC_CPU_UNCHANGED);
+                ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 2U);
+                ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, wBefore);
+                ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, wBefore);
+                SetEvent(hNotify);
+                const uint64_t t0 = GetTickCount64();
+                while (worker.IsUsingNoMmcss() && (GetTickCount64() - t0) < 2000ULL) {
+                    Sleep(1U);
+                }
+                NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+                worker.Stop();
+            }
+
+            /* (5c) Multi-core host: start in NO-MMCSS on altCore, externally widen thread affinity -> FallbackEnrollMmcssCold */
+            {
+                MmcssAudioThread worker;
+                NUDDC_ASSERT_TRUE(runWorkerProbe(shm, hNotify, altCore, true, true, worker));
+                NUDDC_EXPECT_TRUE(worker.IsUsingNoMmcss());
+                const DWORD workerTid = g_b1CapturedWorkerTid.load(std::memory_order_acquire);
+                NUDDC_ASSERT_TRUE(workerTid != 0U);
+
+                HANDLE hWorker = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, workerTid);
+                NUDDC_ASSERT_TRUE(hWorker != nullptr);
+                NUDDC_ASSERT_TRUE(SetThreadAffinityMask(hWorker, affGuard.origProcMask) != 0);
+                CloseHandle(hWorker);
+
+                const uint64_t wBefore = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
+                ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 2U);
+                ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, wBefore);
+                ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, wBefore);
+                SetEvent(hNotify);
+                const uint64_t t0 = GetTickCount64();
+                while (worker.IsUsingNoMmcss() && (GetTickCount64() - t0) < 2000ULL) {
+                    Sleep(1U);
+                }
+                NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+                worker.Stop();
+            }
+
+            CloseHandle(hNotify);
+        }
     }
 }
 

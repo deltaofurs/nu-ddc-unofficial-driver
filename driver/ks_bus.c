@@ -955,13 +955,15 @@ NuddcKsStartWaveRtStream(
     LONG                  curOwner;
     LONG                  curState;
     NUDDC_ALT_CAP         targetAlt;
+    uint32_t              rateBit;
 
     PAGED_CODE();
 
     if (devCtx == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if ((NuddcKernelSampleRateToBit(SampleRateHz) & NUDDC_RATE_MASK_V1_ALL) == 0U) {
+    rateBit = NuddcKernelSampleRateToBit(SampleRateHz);
+    if ((rateBit & NUDDC_RATE_MASK_V1_ALL) == 0U) {
         return STATUS_NOT_SUPPORTED;
     }
     if (ValidBitsPerSample != 32U && ValidBitsPerSample != 24U && ValidBitsPerSample != 16U) {
@@ -999,7 +1001,7 @@ NuddcKsStartWaveRtStream(
         goto Exit;
     }
 
-    if ((devCtx->Caps.SupportedRatesMask & NuddcKernelSampleRateToBit(SampleRateHz)) == 0U) {
+    if ((devCtx->Caps.SupportedRatesMask & rateBit) == 0U) {
         status = STATUS_NOT_SUPPORTED;
         goto Exit;
     }

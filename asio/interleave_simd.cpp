@@ -9,9 +9,14 @@
 #include <emmintrin.h> // SSE2 (+ _mm_stream_si128, _mm_sfence via xmmintrin.h)
 #include <intrin.h>    // __cpuid, __cpuidex, _xgetbv
 
+#include <atomic>
+
 namespace nuddc::asio {
 
 namespace {
+
+// Lock-free atomic SIMD level cache (0=uninit, 1=Scalar, 2=Sse2, 3=Avx2; 0 _Init_thread_*).
+std::atomic<uint32_t> g_cachedSimdLevel{0U};
 
 constexpr bool IsPowerOfTwo(uint32_t x) noexcept
 {
@@ -45,20 +50,21 @@ __declspec(noinline) void FillSilenceContiguousNoSimd(int32_t* dst,
 #endif
 }
 
-// True 0-SIMD pure-integer non-temporal silence fill (MOVNTI + SFENCE).
+// True 0-SIMD pure-integer non-temporal silence fill core (MOVNTI, no SFENCE).
 // Emits ZERO XMM/YMM/ZMM instructions and ZERO CRT memset calls, with safe alignment fallback.
-__declspec(noinline) void FillSilenceContiguousNoSimdNt(int32_t* dst,
-                                                        uint32_t frames,
-                                                        uint32_t silenceWord) noexcept
+// Returns true iff at least one weakly-ordered MOVNTI store was issued.
+__declspec(noinline) bool FillSilenceContiguousNoSimdNtNoFence(int32_t* dst,
+                                                               uint32_t frames,
+                                                               uint32_t silenceWord) noexcept
 {
     if (dst == nullptr || frames == 0U) {
-        return;
+        return false;
     }
     const size_t total = static_cast<size_t>(frames);
 #if defined(_M_X64)
     if ((reinterpret_cast<uintptr_t>(dst) & 7U) != 0U) {
         FillSilenceContiguousNoSimd(dst, frames, silenceWord);
-        return;
+        return false;
     }
     auto* dst64 = reinterpret_cast<__int64*>(dst);
     const __int64 pair = static_cast<__int64>(
@@ -68,11 +74,11 @@ __declspec(noinline) void FillSilenceContiguousNoSimdNt(int32_t* dst,
     for (size_t i = 0; i < total; ++i) {
         _mm_stream_si64(dst64 + i, pair);
     }
-    _mm_sfence();
+    return true;
 #elif defined(_M_IX86)
     if ((reinterpret_cast<uintptr_t>(dst) & 3U) != 0U) {
         FillSilenceContiguousNoSimd(dst, frames, silenceWord);
-        return;
+        return false;
     }
     auto* dst32 = reinterpret_cast<int*>(dst);
     const int word = static_cast<int>(silenceWord);
@@ -81,15 +87,18 @@ __declspec(noinline) void FillSilenceContiguousNoSimdNt(int32_t* dst,
         _mm_stream_si32(dst32 + i * 2U,      word);
         _mm_stream_si32(dst32 + i * 2U + 1U, word);
     }
-    _mm_sfence();
+    return true;
 #else
     FillSilenceContiguousNoSimd(dst, frames, silenceWord);
+    return false;
 #endif
 }
 
 // Default SSE2 temporal silence fill (SSE2 is mandatory baseline on Win10 x86/x64;
 // explicit 0-SIMD / 0-SIMD-NT modes dispatch to FillSilenceContiguousNoSimd* above).
-inline void FillSilenceContiguous(int32_t* dst, uint32_t frames, uint32_t silenceWord) noexcept
+__declspec(noinline) void FillSilenceContiguous(int32_t* dst,
+                                                uint32_t frames,
+                                                uint32_t silenceWord) noexcept
 {
     if (dst == nullptr || frames == 0U) {
         return;
@@ -115,17 +124,21 @@ inline void FillSilenceContiguous(int32_t* dst, uint32_t frames, uint32_t silenc
     }
 }
 
-inline void FillSilenceContiguousNt(int32_t* dst, uint32_t frames, uint32_t silenceWord) noexcept
+// Non-inlined SSE2 non-temporal silence fill core (MOVNTDQ, no SFENCE).
+// Returns true iff at least one weakly-ordered MOVNTDQ store was issued.
+__declspec(noinline) bool FillSilenceContiguousSse2NtNoFence(int32_t* dst,
+                                                             uint32_t frames,
+                                                             uint32_t silenceWord) noexcept
 {
     if (dst == nullptr || frames == 0U) {
-        return;
+        return false;
     }
 
 #if defined(_M_X64) || defined(_M_IX86)
     const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dst);
     if ((dstAddr & 7U) != 0U) {
         FillSilenceContiguous(dst, frames, silenceWord);
-        return;
+        return false;
     }
 
     const int32_t word  = static_cast<int32_t>(silenceWord);
@@ -168,11 +181,10 @@ inline void FillSilenceContiguousNt(int32_t* dst, uint32_t frames, uint32_t sile
         dst[i * 2U]      = word;
         dst[i * 2U + 1U] = word;
     }
-    if (issuedNtStore) {
-        _mm_sfence();
-    }
+    return issuedNtStore;
 #else
     FillSilenceContiguous(dst, frames, silenceWord);
+    return false;
 #endif
 }
 
@@ -186,11 +198,13 @@ inline void InterleaveNullSafe_Scalar(int32_t* dst,
         return;
     }
     if (ch0 != nullptr) {
+#pragma loop(no_vector)
         for (size_t i = 0; i < frames; ++i) {
             dst[i * 2U]      = ch0[i];
             dst[i * 2U + 1U] = 0;
         }
     } else {
+#pragma loop(no_vector)
         for (size_t i = 0; i < frames; ++i) {
             dst[i * 2U]      = 0;
             dst[i * 2U + 1U] = ch1[i];
@@ -239,21 +253,20 @@ inline void InterleaveNullSafe_Sse2(int32_t* dst,
     }
 }
 
-inline void InterleaveNullSafe_Sse2Nt(int32_t* dst,
-                                      const int32_t* ch0,
-                                      const int32_t* ch1,
-                                      uint32_t frames) noexcept
+inline bool InterleaveNullSafe_Sse2NtNoFence(int32_t* dst,
+                                             const int32_t* ch0,
+                                             const int32_t* ch1,
+                                             uint32_t frames) noexcept
 {
     if (ch0 == nullptr && ch1 == nullptr) {
-        FillSilenceContiguousNt(dst, frames, 0U);
-        return;
+        return FillSilenceContiguousSse2NtNoFence(dst, frames, 0U);
     }
 
 #if defined(_M_X64) || defined(_M_IX86)
     const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dst);
     if ((dstAddr & 7U) != 0U) {
         InterleaveNullSafe_Sse2(dst, ch0, ch1, frames);
-        return;
+        return false;
     }
 
     const size_t total = static_cast<size_t>(frames);
@@ -300,11 +313,168 @@ inline void InterleaveNullSafe_Sse2Nt(int32_t* dst,
         }
     }
 
-    if (issuedNtStore) {
-        _mm_sfence();
-    }
+    return issuedNtStore;
 #else
     InterleaveNullSafe_Sse2(dst, ch0, ch1, frames);
+    return false;
+#endif
+}
+
+// Non-inlined SSE2 non-temporal stereo interleave core (MOVNTDQ, no SFENCE).
+// Returns true iff at least one weakly-ordered MOVNTDQ store was issued.
+__declspec(noinline) bool InterleavePcmS32Sse2NtNoFence(int32_t* dstInterleaved,
+                                                        const int32_t* ch0,
+                                                        const int32_t* ch1,
+                                                        uint32_t frameCount) noexcept
+{
+    if (dstInterleaved == nullptr || frameCount == 0U) {
+        return false;
+    }
+    if (ch0 == nullptr || ch1 == nullptr) {
+        return InterleaveNullSafe_Sse2NtNoFence(dstInterleaved, ch0, ch1, frameCount);
+    }
+
+    // MOVNTDQ (_mm_stream_si128) strictly requires 16-byte destination alignment.
+    // Because each stereo frame is 8 bytes, any destination not 8-byte aligned cannot be
+    // aligned to 16 bytes by a frame head; fall back cleanly to unaligned temporal SSE2.
+    const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dstInterleaved);
+    if ((dstAddr & 7U) != 0U) {
+        InterleavePcmS32_Sse2(dstInterleaved, ch0, ch1, frameCount);
+        return false;
+    }
+
+    const size_t total = static_cast<size_t>(frameCount);
+    size_t i = 0;
+    bool issuedNtStore = false;
+
+    // 1-frame scalar head when dstAddr % 16 == 8 so all subsequent SIMD stores are 16B aligned.
+    if ((dstAddr & 15U) != 0U) {
+        dstInterleaved[0] = ch0[0];
+        dstInterleaved[1] = ch1[0];
+        i = 1U;
+    }
+
+    // 2x unrolled SSE2 non-temporal loop: 8 stereo frames (64B = 1 full cache line) per iter.
+    const size_t rem  = total - i;
+    const size_t end8 = i + (rem & ~static_cast<size_t>(7U));
+    for (; i < end8; i += 8U) {
+        const __m128i l0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i));
+        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i));
+        const __m128i l1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i + 4U));
+        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i + 4U));
+
+        const __m128i lo0 = _mm_unpacklo_epi32(l0, r0); // [L0, R0, L1, R1]
+        const __m128i hi0 = _mm_unpackhi_epi32(l0, r0); // [L2, R2, L3, R3]
+        const __m128i lo1 = _mm_unpacklo_epi32(l1, r1); // [L4, R4, L5, R5]
+        const __m128i hi1 = _mm_unpackhi_epi32(l1, r1); // [L6, R6, L7, R7]
+
+        int32_t* dst = dstInterleaved + i * 2U;
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst),       lo0);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 4U),  hi0);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 8U),  lo1);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 12U), hi1);
+        issuedNtStore = true;
+    }
+
+    // 4-frame (32-byte) 16B-aligned SSE2 non-temporal tail
+    if (i + 4U <= total) {
+        const __m128i l  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i));
+        const __m128i r  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i));
+        const __m128i lo = _mm_unpacklo_epi32(l, r);
+        const __m128i hi = _mm_unpackhi_epi32(l, r);
+        int32_t* dst = dstInterleaved + i * 2U;
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst),      lo);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 4U), hi);
+        i += 4U;
+        issuedNtStore = true;
+    }
+
+    // Scalar tail (< 4 frames)
+    for (; i < total; ++i) {
+        dstInterleaved[i * 2U]      = ch0[i];
+        dstInterleaved[i * 2U + 1U] = ch1[i];
+    }
+
+    return issuedNtStore;
+}
+
+// Non-inlined true 0-SIMD pure-integer GPR non-temporal stereo interleave core (MOVNTI, no SFENCE).
+// Emits ZERO XMM/YMM/ZMM instructions and ZERO CRT memcpy/memset calls.
+// Returns true iff at least one weakly-ordered MOVNTI store was issued.
+__declspec(noinline) bool InterleavePcmS32NoSimdNtNoFence(int32_t* dstInterleaved,
+                                                          const int32_t* ch0,
+                                                          const int32_t* ch1,
+                                                          uint32_t frameCount) noexcept
+{
+    if (dstInterleaved == nullptr || frameCount == 0U) {
+        return false;
+    }
+    if (ch0 == nullptr && ch1 == nullptr) {
+        return FillSilenceContiguousNoSimdNtNoFence(dstInterleaved, frameCount, 0U);
+    }
+
+    const size_t total = static_cast<size_t>(frameCount);
+#if defined(_M_X64)
+    // Require 8-byte alignment for 64-bit MOVNTI; fall back safely to pure-integer temporal GPR.
+    if ((reinterpret_cast<uintptr_t>(dstInterleaved) & 7U) != 0U) {
+        NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
+        return false;
+    }
+    auto* dst64 = reinterpret_cast<__int64*>(dstInterleaved);
+    if (ch0 != nullptr && ch1 != nullptr) {
+        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
+        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            const __int64 packed = static_cast<__int64>(
+                static_cast<uint64_t>(l[i]) |
+                (static_cast<uint64_t>(r[i]) << 32));
+            _mm_stream_si64(dst64 + i, packed);
+        }
+    } else if (ch0 != nullptr) {
+        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(l[i])));
+        }
+    } else {
+        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(r[i]) << 32));
+        }
+    }
+    return true;
+#elif defined(_M_IX86)
+    // Require 4-byte alignment for 32-bit MOVNTI x2; fall back safely to pure-integer temporal GPR.
+    if ((reinterpret_cast<uintptr_t>(dstInterleaved) & 3U) != 0U) {
+        NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
+        return false;
+    }
+    auto* dst32 = reinterpret_cast<int*>(dstInterleaved);
+    if (ch0 != nullptr && ch1 != nullptr) {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
+            _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
+        }
+    } else if (ch0 != nullptr) {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
+            _mm_stream_si32(dst32 + i * 2U + 1U, 0);
+        }
+    } else {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si32(dst32 + i * 2U,      0);
+            _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
+        }
+    }
+    return true;
+#else
+    NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
+    return false;
 #endif
 }
 
@@ -348,8 +518,12 @@ SimdLevel DetectSimdLevel() noexcept
 
 SimdLevel GetMaxSupportedSimdLevel() noexcept
 {
-    static const SimdLevel kMaxLevel = DetectSimdLevel();
-    return kMaxLevel;
+    uint32_t cached = g_cachedSimdLevel.load(std::memory_order_acquire);
+    if (cached == 0U) {
+        cached = static_cast<uint32_t>(DetectSimdLevel()) + 1U;
+        g_cachedSimdLevel.store(cached, std::memory_order_release);
+    }
+    return static_cast<SimdLevel>(cached - 1U);
 }
 
 StereoInterleaveFn SelectPcmS32Interleaver(SimdLevel level) noexcept
@@ -410,6 +584,7 @@ void InterleavePcmS32_Scalar(int32_t* dstInterleaved,
     }
 
     const size_t total = static_cast<size_t>(frameCount);
+#pragma loop(no_vector)
     for (size_t i = 0; i < total; ++i) {
         dstInterleaved[i * 2U]      = ch0[i];
         dstInterleaved[i * 2U + 1U] = ch1[i];
@@ -471,85 +646,20 @@ void InterleavePcmS32_Sse2(int32_t* dstInterleaved,
     }
 }
 
-void NuddcInterleavePcmS32Sse2Nt(int32_t* dstInterleaved,
-                                 const int32_t* ch0,
-                                 const int32_t* ch1,
-                                 uint32_t frameCount) noexcept
+__declspec(noinline) void NuddcInterleavePcmS32Sse2Nt(int32_t* dstInterleaved,
+                                                      const int32_t* ch0,
+                                                      const int32_t* ch1,
+                                                      uint32_t frameCount) noexcept
 {
-    if (dstInterleaved == nullptr || frameCount == 0U) {
-        return;
-    }
-    if (ch0 == nullptr || ch1 == nullptr) {
-        InterleaveNullSafe_Sse2Nt(dstInterleaved, ch0, ch1, frameCount);
-        return;
-    }
-
-    // MOVNTDQ (_mm_stream_si128) strictly requires 16-byte destination alignment.
-    // Because each stereo frame is 8 bytes, any destination not 8-byte aligned cannot be
-    // aligned to 16 bytes by a frame head; fall back cleanly to unaligned temporal SSE2.
-    const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dstInterleaved);
-    if ((dstAddr & 7U) != 0U) {
-        InterleavePcmS32_Sse2(dstInterleaved, ch0, ch1, frameCount);
-        return;
-    }
-
-    const size_t total = static_cast<size_t>(frameCount);
-    size_t i = 0;
-    bool issuedNtStore = false;
-
-    // 1-frame scalar head when dstAddr % 16 == 8 so all subsequent SIMD stores are 16B aligned.
-    if ((dstAddr & 15U) != 0U) {
-        dstInterleaved[0] = ch0[0];
-        dstInterleaved[1] = ch1[0];
-        i = 1U;
-    }
-
-    // 2x unrolled SSE2 non-temporal loop: 8 stereo frames (64B = 1 full cache line) per iter.
-    const size_t rem  = total - i;
-    const size_t end8 = i + (rem & ~static_cast<size_t>(7U));
-    for (; i < end8; i += 8U) {
-        const __m128i l0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i));
-        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i));
-        const __m128i l1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i + 4U));
-        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i + 4U));
-
-        const __m128i lo0 = _mm_unpacklo_epi32(l0, r0); // [L0, R0, L1, R1]
-        const __m128i hi0 = _mm_unpackhi_epi32(l0, r0); // [L2, R2, L3, R3]
-        const __m128i lo1 = _mm_unpacklo_epi32(l1, r1); // [L4, R4, L5, R5]
-        const __m128i hi1 = _mm_unpackhi_epi32(l1, r1); // [L6, R6, L7, R7]
-
-        int32_t* dst = dstInterleaved + i * 2U;
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst),       lo0);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 4U),  hi0);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 8U),  lo1);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 12U), hi1);
-        issuedNtStore = true;
-    }
-
-    // 4-frame (32-byte) 16B-aligned SSE2 non-temporal tail
-    if (i + 4U <= total) {
-        const __m128i l  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i));
-        const __m128i r  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i));
-        const __m128i lo = _mm_unpacklo_epi32(l, r);
-        const __m128i hi = _mm_unpackhi_epi32(l, r);
-        int32_t* dst = dstInterleaved + i * 2U;
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst),      lo);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 4U), hi);
-        i += 4U;
-        issuedNtStore = true;
-    }
-
-    // Scalar tail (< 4 frames)
-    for (; i < total; ++i) {
-        dstInterleaved[i * 2U]      = ch0[i];
-        dstInterleaved[i * 2U + 1U] = ch1[i];
-    }
-
-    // Flush Write-Combining buffers once per call so weakly-ordered MOVNTDQ stores are
-    // globally visible to the xHCI DPC core and USB DMA before WriteFrameIndex is published.
-    if (issuedNtStore) {
+#if defined(_M_X64) || defined(_M_IX86)
+    // Flush Write-Combining buffers once per single-buffer call so weakly-ordered MOVNTDQ
+    // stores are globally visible to the xHCI DPC core and USB DMA before WriteFrameIndex.
+    if (InterleavePcmS32Sse2NtNoFence(dstInterleaved, ch0, ch1, frameCount)) {
         _mm_sfence();
     }
+#else
+    InterleavePcmS32_Sse2(dstInterleaved, ch0, ch1, frameCount);
+#endif
 }
 
 __declspec(noinline) void NuddcInterleavePcmS32NoSimd(int32_t* dstInterleaved,
@@ -622,85 +732,22 @@ __declspec(noinline) void NuddcInterleavePcmS32NoSimdNt(int32_t* dstInterleaved,
                                                         const int32_t* ch1,
                                                         uint32_t frameCount) noexcept
 {
-    if (dstInterleaved == nullptr || frameCount == 0U) {
-        return;
+#if defined(_M_X64) || defined(_M_IX86)
+    if (InterleavePcmS32NoSimdNtNoFence(dstInterleaved, ch0, ch1, frameCount)) {
+        _mm_sfence();
     }
-    if (ch0 == nullptr && ch1 == nullptr) {
-        FillSilenceContiguousNoSimdNt(dstInterleaved, frameCount, 0U);
-        return;
-    }
-
-    const size_t total = static_cast<size_t>(frameCount);
-#if defined(_M_X64)
-    // Require 8-byte alignment for 64-bit MOVNTI; fall back safely to pure-integer temporal GPR.
-    if ((reinterpret_cast<uintptr_t>(dstInterleaved) & 7U) != 0U) {
-        NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
-        return;
-    }
-    auto* dst64 = reinterpret_cast<__int64*>(dstInterleaved);
-    if (ch0 != nullptr && ch1 != nullptr) {
-        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
-        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            const __int64 packed = static_cast<__int64>(
-                static_cast<uint64_t>(l[i]) |
-                (static_cast<uint64_t>(r[i]) << 32));
-            _mm_stream_si64(dst64 + i, packed);
-        }
-    } else if (ch0 != nullptr) {
-        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(l[i])));
-        }
-    } else {
-        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(r[i]) << 32));
-        }
-    }
-    _mm_sfence();
-#elif defined(_M_IX86)
-    // Require 4-byte alignment for 32-bit MOVNTI x2; fall back safely to pure-integer temporal GPR.
-    if ((reinterpret_cast<uintptr_t>(dstInterleaved) & 3U) != 0U) {
-        NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
-        return;
-    }
-    auto* dst32 = reinterpret_cast<int*>(dstInterleaved);
-    if (ch0 != nullptr && ch1 != nullptr) {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
-            _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
-        }
-    } else if (ch0 != nullptr) {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
-            _mm_stream_si32(dst32 + i * 2U + 1U, 0);
-        }
-    } else {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si32(dst32 + i * 2U,      0);
-            _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
-        }
-    }
-    _mm_sfence();
 #else
     NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
 #endif
 }
 
-void WriteInterleavedToRing(StereoInterleaveFn fn,
-                            int32_t* ringBase,
-                            uint32_t ringCapacityFrames,
-                            uint64_t writeFrameIndex,
-                            const int32_t* ch0,
-                            const int32_t* ch1,
-                            uint32_t frameCount) noexcept
+__declspec(noinline) void WriteInterleavedToRing(StereoInterleaveFn fn,
+                                                 int32_t* ringBase,
+                                                 uint32_t ringCapacityFrames,
+                                                 uint64_t writeFrameIndex,
+                                                 const int32_t* ch0,
+                                                 const int32_t* ch1,
+                                                 uint32_t frameCount) noexcept
 {
     if (fn == nullptr ||
         ringBase == nullptr ||
@@ -713,60 +760,103 @@ void WriteInterleavedToRing(StereoInterleaveFn fn,
     const uint32_t mask      = ringCapacityFrames - 1U;
     const uint32_t startIdx  = static_cast<uint32_t>(writeFrameIndex & static_cast<uint64_t>(mask));
     const uint32_t firstPart = ringCapacityFrames - startIdx;
+    int32_t* const seg1Dst   = ringBase + static_cast<size_t>(startIdx) * 2U;
 
     if (firstPart >= frameCount) {
-        fn(ringBase + static_cast<size_t>(startIdx) * 2U, ch0, ch1, frameCount);
-    } else {
-        fn(ringBase + static_cast<size_t>(startIdx) * 2U, ch0, ch1, firstPart);
-        const uint32_t secondPart = frameCount - firstPart;
-        const int32_t* ch0Rest    = (ch0 != nullptr) ? (ch0 + firstPart) : nullptr;
-        const int32_t* ch1Rest    = (ch1 != nullptr) ? (ch1 + firstPart) : nullptr;
-        fn(ringBase, ch0Rest, ch1Rest, secondPart);
+        fn(seg1Dst, ch0, ch1, frameCount);
+        return;
     }
+
+    const uint32_t secondPart = frameCount - firstPart;
+    const int32_t* ch0Rest    = (ch0 != nullptr) ? (ch0 + firstPart) : nullptr;
+    const int32_t* ch1Rest    = (ch1 != nullptr) ? (ch1 + firstPart) : nullptr;
+
+#if defined(_M_X64) || defined(_M_IX86)
+    using NtNoFenceFn = bool (*)(int32_t*, const int32_t*, const int32_t*, uint32_t) noexcept;
+    NtNoFenceFn ntFn = nullptr;
+    if (fn == &NuddcInterleavePcmS32Sse2Nt) {
+        ntFn = &InterleavePcmS32Sse2NtNoFence;
+    } else if (fn == &NuddcInterleavePcmS32NoSimdNt) {
+        ntFn = &InterleavePcmS32NoSimdNtNoFence;
+    }
+    if (ntFn != nullptr) {
+        const bool issued1 = ntFn(seg1Dst, ch0, ch1, firstPart);
+        const bool issued2 = ntFn(ringBase, ch0Rest, ch1Rest, secondPart);
+        if (issued1 || issued2) {
+            _mm_sfence();
+        }
+        return;
+    }
+#endif
+
+    fn(seg1Dst, ch0, ch1, firstPart);
+    fn(ringBase, ch0Rest, ch1Rest, secondPart);
 }
 
-void WriteSilenceToRingForMode(int32_t* ringBase,
-                               uint32_t ringCapacityFrames,
-                               uint64_t writeFrameIndex,
-                               uint32_t frameCount,
-                               uint32_t silenceWord,
-                               uint32_t simdMode) noexcept
+__declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,
+                                                    uint32_t ringCapacityFrames,
+                                                    uint64_t writeFrameIndex,
+                                                    uint32_t frameCount,
+                                                    uint32_t silenceWord,
+                                                    uint32_t simdMode) noexcept
 {
     if (ringBase == nullptr || !IsPowerOfTwo(ringCapacityFrames) || frameCount == 0U) {
         return;
     }
 
+    const uint32_t mask = ringCapacityFrames - 1U;
+    int32_t* seg1Dst    = ringBase;
+    uint32_t seg1Frames = ringCapacityFrames;
+    uint32_t seg2Frames = 0U;
+    if (frameCount < ringCapacityFrames) {
+        const uint32_t startIdx  = static_cast<uint32_t>(writeFrameIndex & static_cast<uint64_t>(mask));
+        const uint32_t firstPart = ringCapacityFrames - startIdx;
+        seg1Dst = ringBase + static_cast<size_t>(startIdx) * 2U;
+        if (firstPart >= frameCount) {
+            seg1Frames = frameCount;
+        } else {
+            seg1Frames = firstPart;
+            seg2Frames = frameCount - firstPart;
+        }
+    }
+
+    const SimdLevel maxLevel = GetMaxSupportedSimdLevel();
+
+#if defined(_M_X64) || defined(_M_IX86)
+    using NtFillNoFenceFn = bool (*)(int32_t*, uint32_t, uint32_t) noexcept;
+    NtFillNoFenceFn ntFillFn = nullptr;
+    if (maxLevel != SimdLevel::Scalar) {
+        if (simdMode == NUDDC_SIMD_NOSIMD_NT) {
+            ntFillFn = &FillSilenceContiguousNoSimdNtNoFence;
+        } else if (simdMode == NUDDC_SIMD_SSE2_NT) {
+            ntFillFn = &FillSilenceContiguousSse2NtNoFence;
+        }
+    }
+    if (ntFillFn != nullptr) {
+        bool issuedNt = ntFillFn(seg1Dst, seg1Frames, silenceWord);
+        if (seg2Frames > 0U) {
+            const bool issued2 = ntFillFn(ringBase, seg2Frames, silenceWord);
+            issuedNt = (issuedNt || issued2);
+        }
+        if (issuedNt) {
+            _mm_sfence();
+        }
+        return;
+    }
+#endif
+
     // Default fill uses SSE2 temporal stores (SSE2 is baseline on Win10 x86/x64);
     // explicit 0-SIMD / 0-SIMD-NT modes and pre-SSE2 Scalar fallback dispatch to pure-integer helpers.
     using FillFn = void (*)(int32_t*, uint32_t, uint32_t) noexcept;
-    const SimdLevel maxLevel = GetMaxSupportedSimdLevel();
-    FillFn fillFn = (maxLevel == SimdLevel::Scalar)
+    const FillFn fillFn = (maxLevel == SimdLevel::Scalar ||
+                           simdMode == NUDDC_SIMD_NOSIMD ||
+                           simdMode == NUDDC_SIMD_NOSIMD_NT)
         ? &FillSilenceContiguousNoSimd
         : &FillSilenceContiguous;
-    if (simdMode == NUDDC_SIMD_NOSIMD) {
-        fillFn = &FillSilenceContiguousNoSimd;
-    } else if (simdMode == NUDDC_SIMD_NOSIMD_NT) {
-        fillFn = (maxLevel != SimdLevel::Scalar)
-            ? &FillSilenceContiguousNoSimdNt
-            : &FillSilenceContiguousNoSimd;
-    } else if (simdMode == NUDDC_SIMD_SSE2_NT && maxLevel != SimdLevel::Scalar) {
-        fillFn = &FillSilenceContiguousNt;
-    }
 
-    if (frameCount >= ringCapacityFrames) {
-        fillFn(ringBase, ringCapacityFrames, silenceWord);
-        return;
-    }
-
-    const uint32_t mask      = ringCapacityFrames - 1U;
-    const uint32_t startIdx  = static_cast<uint32_t>(writeFrameIndex & static_cast<uint64_t>(mask));
-    const uint32_t firstPart = ringCapacityFrames - startIdx;
-
-    if (firstPart >= frameCount) {
-        fillFn(ringBase + static_cast<size_t>(startIdx) * 2U, frameCount, silenceWord);
-    } else {
-        fillFn(ringBase + static_cast<size_t>(startIdx) * 2U, firstPart, silenceWord);
-        fillFn(ringBase, frameCount - firstPart, silenceWord);
+    fillFn(seg1Dst, seg1Frames, silenceWord);
+    if (seg2Frames > 0U) {
+        fillFn(ringBase, seg2Frames, silenceWord);
     }
 }
 

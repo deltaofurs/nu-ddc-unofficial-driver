@@ -103,26 +103,58 @@ using FnSetProcessInformation = BOOL(WINAPI*)(
     LPVOID ProcessInformation,
     DWORD ProcessInformationSize);
 
+// Lock-free atomic Kernel32 dynamic proc cache (0 MSVC magic-static _Init_thread_*
+// guards and 0 SleepConditionVariableSRW / WakeAllConditionVariable imports).
+constexpr uintptr_t kKernel32ProcNotFound = static_cast<uintptr_t>(1U);
+
+std::atomic<uintptr_t> g_kernel32Module{0U};
+std::atomic<uintptr_t> g_pfnGetProcessInformation{0U};
+std::atomic<uintptr_t> g_pfnSetProcessInformation{0U};
+std::atomic<uintptr_t> g_pfnPrefetchVirtualMemory{0U};
+std::atomic<uintptr_t> g_pfnGetProcessWorkingSetSizeEx{0U};
+std::atomic<uintptr_t> g_pfnSetProcessWorkingSetSizeEx{0U};
+std::atomic<uintptr_t> g_pfnSetThreadInformation{0U};
+std::atomic<uintptr_t> g_pfnSetThreadSelectedCpuSets{0U};
+std::atomic<uintptr_t> g_pfnGetSystemCpuSetInformation{0U};
+std::atomic<uint64_t>  g_cachedQpcFreqHz{0ULL};
+
+__declspec(noinline) FARPROC ResolveKernel32Proc(std::atomic<uintptr_t>& cache,
+                                                 const char* procName) noexcept
+{
+    uintptr_t raw = cache.load(std::memory_order_acquire);
+    if (raw == 0U) {
+        uintptr_t modRaw = g_kernel32Module.load(std::memory_order_acquire);
+        if (modRaw == 0U) {
+            const HMODULE hMod = GetModuleHandleW(L"kernel32.dll");
+            modRaw = (hMod != nullptr)
+                ? reinterpret_cast<uintptr_t>(hMod)
+                : kKernel32ProcNotFound;
+            g_kernel32Module.store(modRaw, std::memory_order_release);
+        }
+        FARPROC fn = nullptr;
+        if (modRaw != kKernel32ProcNotFound) {
+            fn = GetProcAddress(reinterpret_cast<HMODULE>(modRaw), procName);
+        }
+        raw = (fn != nullptr)
+            ? reinterpret_cast<uintptr_t>(fn)
+            : kKernel32ProcNotFound;
+        cache.store(raw, std::memory_order_release);
+    }
+    return (raw == kKernel32ProcNotFound)
+        ? nullptr
+        : reinterpret_cast<FARPROC>(raw);
+}
+
 FnGetProcessInformation ResolveGetProcessInformation() noexcept
 {
-    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    static const FnGetProcessInformation pFn =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnGetProcessInformation>(
-                  GetProcAddress(hKernel32, "GetProcessInformation"))
-            : nullptr;
-    return pFn;
+    return reinterpret_cast<FnGetProcessInformation>(
+        ResolveKernel32Proc(g_pfnGetProcessInformation, "GetProcessInformation"));
 }
 
 FnSetProcessInformation ResolveSetProcessInformation() noexcept
 {
-    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    static const FnSetProcessInformation pFn =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnSetProcessInformation>(
-                  GetProcAddress(hKernel32, "SetProcessInformation"))
-            : nullptr;
-    return pFn;
+    return reinterpret_cast<FnSetProcessInformation>(
+        ResolveKernel32Proc(g_pfnSetProcessInformation, "SetProcessInformation"));
 }
 
 // Local binary-identical definition of Windows 8+ WIN32_MEMORY_RANGE_ENTRY and
@@ -166,35 +198,20 @@ using FnSetProcessWorkingSetSizeEx = BOOL(WINAPI*)(
 
 FnPrefetchVirtualMemory ResolvePrefetchVirtualMemory() noexcept
 {
-    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    static const FnPrefetchVirtualMemory pFn =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnPrefetchVirtualMemory>(
-                  GetProcAddress(hKernel32, "PrefetchVirtualMemory"))
-            : nullptr;
-    return pFn;
+    return reinterpret_cast<FnPrefetchVirtualMemory>(
+        ResolveKernel32Proc(g_pfnPrefetchVirtualMemory, "PrefetchVirtualMemory"));
 }
 
 FnGetProcessWorkingSetSizeEx ResolveGetProcessWorkingSetSizeEx() noexcept
 {
-    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    static const FnGetProcessWorkingSetSizeEx pFn =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnGetProcessWorkingSetSizeEx>(
-                  GetProcAddress(hKernel32, "GetProcessWorkingSetSizeEx"))
-            : nullptr;
-    return pFn;
+    return reinterpret_cast<FnGetProcessWorkingSetSizeEx>(
+        ResolveKernel32Proc(g_pfnGetProcessWorkingSetSizeEx, "GetProcessWorkingSetSizeEx"));
 }
 
 FnSetProcessWorkingSetSizeEx ResolveSetProcessWorkingSetSizeEx() noexcept
 {
-    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    static const FnSetProcessWorkingSetSizeEx pFn =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnSetProcessWorkingSetSizeEx>(
-                  GetProcAddress(hKernel32, "SetProcessWorkingSetSizeEx"))
-            : nullptr;
-    return pFn;
+    return reinterpret_cast<FnSetProcessWorkingSetSizeEx>(
+        ResolveKernel32Proc(g_pfnSetProcessWorkingSetSizeEx, "SetProcessWorkingSetSizeEx"));
 }
 
 // Pure-integer zero-fill (0-SIMD safe: uses rep stosq/stosd + byte tail, never UCRT AVX memset).
@@ -295,12 +312,8 @@ PlaybackProcessQosManager g_playbackProcessQos;
 
 void DisableThreadPowerThrottling(HANDLE thread) noexcept
 {
-    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    static const FnSetThreadInformation pSetThreadInfo =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnSetThreadInformation>(
-                  GetProcAddress(hKernel32, "SetThreadInformation"))
-            : nullptr;
+    const auto pSetThreadInfo = reinterpret_cast<FnSetThreadInformation>(
+        ResolveKernel32Proc(g_pfnSetThreadInformation, "SetThreadInformation"));
     if (pSetThreadInfo == nullptr) {
         return;
     }
@@ -326,12 +339,8 @@ void DisableThreadPowerThrottling(HANDLE thread) noexcept
 
 bool TryClearCpuSets(HANDLE thread) noexcept
 {
-    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    static const FnSetThreadSelectedCpuSets pSetThreadCpuSets =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnSetThreadSelectedCpuSets>(
-                  GetProcAddress(hKernel32, "SetThreadSelectedCpuSets"))
-            : nullptr;
+    const auto pSetThreadCpuSets = reinterpret_cast<FnSetThreadSelectedCpuSets>(
+        ResolveKernel32Proc(g_pfnSetThreadSelectedCpuSets, "SetThreadSelectedCpuSets"));
     if (pSetThreadCpuSets == nullptr) {
         return false;
     }
@@ -353,17 +362,10 @@ uint32_t QueryLogicalProcessorCountGroup0() noexcept
 
 bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogicalCpu) noexcept
 {
-    static const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    static const FnGetSystemCpuSetInformation pGetCpuSets =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnGetSystemCpuSetInformation>(
-                  GetProcAddress(hKernel32, "GetSystemCpuSetInformation"))
-            : nullptr;
-    static const FnSetThreadSelectedCpuSets pSetThreadCpuSets =
-        (hKernel32 != nullptr)
-            ? reinterpret_cast<FnSetThreadSelectedCpuSets>(
-                  GetProcAddress(hKernel32, "SetThreadSelectedCpuSets"))
-            : nullptr;
+    const auto pGetCpuSets = reinterpret_cast<FnGetSystemCpuSetInformation>(
+        ResolveKernel32Proc(g_pfnGetSystemCpuSetInformation, "GetSystemCpuSetInformation"));
+    const auto pSetThreadCpuSets = reinterpret_cast<FnSetThreadSelectedCpuSets>(
+        ResolveKernel32Proc(g_pfnSetThreadSelectedCpuSets, "SetThreadSelectedCpuSets"));
 
     if (pGetCpuSets == nullptr || pSetThreadCpuSets == nullptr) {
         return false;
@@ -507,14 +509,15 @@ void LaunchStandaloneAsyncAsioMessage(decltype(ASIOCallbacks::asioMessage) asioM
 
 uint64_t GetCachedQpcFrequencyHz() noexcept
 {
-    static const uint64_t kFreq = []() noexcept -> uint64_t {
+    uint64_t freq = g_cachedQpcFreqHz.load(std::memory_order_acquire);
+    if (freq == 0ULL) {
         LARGE_INTEGER li{};
-        if (QueryPerformanceFrequency(&li) != FALSE && li.QuadPart > 0) {
-            return static_cast<uint64_t>(li.QuadPart);
-        }
-        return 10000000ULL;
-    }();
-    return kFreq;
+        freq = (QueryPerformanceFrequency(&li) != FALSE && li.QuadPart > 0)
+            ? static_cast<uint64_t>(li.QuadPart)
+            : 10000000ULL;
+        g_cachedQpcFreqHz.store(freq, std::memory_order_release);
+    }
+    return freq;
 }
 
 uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexcept
@@ -534,6 +537,56 @@ uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexc
     }
     const uint64_t secNs = secs * kNsPerSec;
     return (fracNs > UINT64_MAX - secNs) ? UINT64_MAX : (secNs + fracNs);
+}
+
+__declspec(noinline) uint32_t ResolveEffectiveAsioTargetCpu(uint32_t requestedCpu) noexcept
+{
+    DWORD_PTR procMask = 0;
+    DWORD_PTR sysMask  = 0;
+    const bool hasProcMask =
+        (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != FALSE) &&
+        (procMask != 0);
+    constexpr uint32_t kMaxMaskBits = static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U);
+    return ResolveAutoFollowTargetCpu(requestedCpu,
+                                      NUDDC_DEFAULT_ASIO_CPU,
+                                      hasProcMask,
+                                      static_cast<uint64_t>(procMask),
+                                      kMaxMaskBits);
+}
+
+bool IsProcessHardWsMinEnabled() noexcept
+{
+    const FnGetProcessWorkingSetSizeEx pGetWsEx = ResolveGetProcessWorkingSetSizeEx();
+    if (pGetWsEx == nullptr) {
+        return false;
+    }
+    SIZE_T minWs = 0;
+    SIZE_T maxWs = 0;
+    DWORD  flags = 0U;
+    if (pGetWsEx(GetCurrentProcess(), &minWs, &maxWs, &flags) == FALSE) {
+        return false;
+    }
+    return (flags & kNuddcQuotaHardWsMinEnable) != 0U;
+}
+
+bool VerifyCurrentThreadHardPinnedToCpu(uint32_t targetCpu) noexcept
+{
+    constexpr uint32_t kMaxMaskBits = static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U);
+    if (targetCpu < 2U || targetCpu >= kMaxMaskBits) {
+        return false;
+    }
+    const DWORD_PTR targetMask = (static_cast<DWORD_PTR>(1) << targetCpu);
+    const HANDLE    hCur       = GetCurrentThread();
+    const DWORD_PTR prevMask   = SetThreadAffinityMask(hCur, targetMask);
+    if (prevMask == 0) {
+        return false;
+    }
+    if (prevMask != targetMask) {
+        // Restore prior affinity mask if the thread was not strictly pinned to targetCpu.
+        (void)SetThreadAffinityMask(hCur, prevMask);
+        return false;
+    }
+    return GetCurrentProcessorNumber() == targetCpu;
 }
 
 bool ApplyThreadCpuAffinity(HANDLE thread,
@@ -670,6 +723,9 @@ bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
     m_pendingBufferIndex  = 0;
     m_inBufferSwitch      = false;
     m_blockCommitted      = true;
+    m_hAvrt               = nullptr;
+    m_usingNoMmcss.store(false, std::memory_order_release);
+    m_prePinnedCpu        = NUDDC_CPU_UNCHANGED;
     m_lastReportedSamplePos.store(0ULL, std::memory_order_relaxed);
 
     uint64_t qpcFreq = config.shmHeader->Meta.QpcFrequencyHz;
@@ -697,21 +753,15 @@ bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
         return false;
     }
 
-    // Pre-pin the suspended worker thread BEFORE ResumeThread() whenever an explicit
-    // target CPU is configured (respecting Public Edition's generic auto default when
-    // initTargetCpu == NUDDC_CPU_UNCHANGED), eliminating initial off-core startup migration
-    // and pre-touching the 32 KB stack directly on the target core.
-    m_prePinnedOnStart = false;
-    {
-        const uint32_t initReqCpu    = ShmLoadAcquire32(&config.shmHeader->Consumer.RequestedAsioCpu);
-        const uint32_t initTargetCpu = (initReqCpu == NUDDC_CPU_UNCHANGED)
-            ? NUDDC_DEFAULT_ASIO_CPU
-            : initReqCpu;
-        if (initTargetCpu != NUDDC_CPU_UNCHANGED) {
-            uint32_t prePinnedCpu = 0U;
-            if (ApplyThreadCpuAffinity(hThread, initTargetCpu, prePinnedCpu)) {
-                m_prePinnedOnStart = true;
-            }
+    // Site 1/3: Pre-pin suspended worker thread when either an explicit target CPU or
+    // single-core host auto-follow resolves to a specific logical core (0 syscalls on
+    // public default auto + multi-core hosts).
+    const uint32_t initReqCpu    = ShmLoadAcquire32(&config.shmHeader->Consumer.RequestedAsioCpu);
+    const uint32_t initTargetCpu = ResolveEffectiveAsioTargetCpu(initReqCpu);
+    if (initTargetCpu != NUDDC_CPU_UNCHANGED) {
+        uint32_t preAppliedCpu = 0U;
+        if (ApplyThreadCpuAffinity(hThread, initTargetCpu, preAppliedCpu)) {
+            m_prePinnedCpu = preAppliedCpu;
         }
     }
 
@@ -814,6 +864,31 @@ bool MmcssAudioThread::HasThreadHandle() const noexcept
 bool MmcssAudioThread::HasActiveWorkerId() const noexcept
 {
     return (m_workerThreadId.load(std::memory_order_acquire) != 0U);
+}
+
+bool MmcssAudioThread::IsUsingNoMmcss() const noexcept
+{
+    return m_usingNoMmcss.load(std::memory_order_acquire);
+}
+
+__declspec(noinline) void MmcssAudioThread::FallbackEnrollMmcssCold() noexcept
+{
+    if (!m_usingNoMmcss.load(std::memory_order_acquire)) {
+        return;
+    }
+    m_usingNoMmcss.store(false, std::memory_order_release);
+    if (m_hAvrt == nullptr) {
+        DWORD taskIndex = 0;
+        HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+        if (hAvrt != nullptr) {
+            AvSetMmThreadPriority(hAvrt, AVRT_PRIORITY_CRITICAL);
+            m_hAvrt = hAvrt;
+        } else {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+        (void)SetThreadPriorityBoost(GetCurrentThread(), TRUE);
+        DisableThreadPowerThrottling(GetCurrentThread());
+    }
 }
 
 void MmcssAudioThread::ResetPositionTracking() noexcept
@@ -1014,12 +1089,24 @@ void MmcssAudioThread::ApplyRequestedAffinity(uint32_t requestedCpu,
                                               uint32_t& currentAppliedCpu) noexcept
 {
     lastRequestedCpu = requestedCpu;
-    const uint32_t targetCpu = (requestedCpu == NUDDC_CPU_UNCHANGED)
-        ? NUDDC_DEFAULT_ASIO_CPU
-        : requestedCpu;
+    // Site 3/3: Resolve effective CPU with single-core auto-follow support.
+    const uint32_t targetCpu = ResolveEffectiveAsioTargetCpu(requestedCpu);
 
     uint32_t appliedCpu = currentAppliedCpu;
-    const bool pinned = ApplyThreadCpuAffinity(GetCurrentThread(), targetCpu, appliedCpu);
+    bool pinned = ApplyThreadCpuAffinity(GetCurrentThread(), targetCpu, appliedCpu);
+    if (m_usingNoMmcss.load(std::memory_order_acquire)) {
+        if (targetCpu == NUDDC_CPU_UNCHANGED ||
+            targetCpu < 2U ||
+            !pinned ||
+            !VerifyCurrentThreadHardPinnedToCpu(targetCpu)) {
+            FallbackEnrollMmcssCold();
+            if (targetCpu != NUDDC_CPU_UNCHANGED) {
+                pinned = ApplyThreadCpuAffinity(GetCurrentThread(), targetCpu, appliedCpu);
+            } else {
+                appliedCpu = GetCurrentProcessorNumber();
+            }
+        }
+    }
     if (!pinned && appliedCpu == 0xFFFFFFFFU) {
         appliedCpu = GetCurrentProcessorNumber();
     }
@@ -1038,21 +1125,31 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold() noexcept
     //    field so a concurrent startup SET_TUNING_LIVE cannot slip past SyncLiveTuningCold().
     st.lastTuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
 
-    // 2. Apply initial target CPU affinity (public default: auto / OS scheduler).
-    //    When auto (NUDDC_CPU_UNCHANGED) and not pre-pinned in Start(), leave OS/host
-    //    affinity and CPU Sets untouched (zero syscalls). If Start() pre-pinned and a
-    //    concurrent live update switched back to auto before entry, unpin cleanly.
+    // 2. Apply initial target CPU affinity (public default: auto / OS scheduler; single-core
+    //    host auto-follows that isolated core). When unpinned (NUDDC_CPU_UNCHANGED), leave OS/host
+    //    affinity and CPU Sets untouched (zero syscalls). If B-1 NO-MMCSS is active, verify
+    //    isolation still holds after any startup race or fall back immediately to standard MMCSS.
     st.lastRequestedCpu = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
-    const uint32_t initialTargetCpu = (st.lastRequestedCpu == NUDDC_CPU_UNCHANGED)
-        ? NUDDC_DEFAULT_ASIO_CPU
-        : st.lastRequestedCpu;
+    const uint32_t initialTargetCpu = ResolveEffectiveAsioTargetCpu(st.lastRequestedCpu);
     st.currentAppliedCpu = GetCurrentProcessorNumber();
 
-    if (initialTargetCpu != NUDDC_CPU_UNCHANGED || m_prePinnedOnStart) {
-        if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, st.currentAppliedCpu)) {
+    if (initialTargetCpu != NUDDC_CPU_UNCHANGED) {
+        if (m_usingNoMmcss.load(std::memory_order_acquire)) {
+            if (initialTargetCpu < 2U || !VerifyCurrentThreadHardPinnedToCpu(initialTargetCpu)) {
+                FallbackEnrollMmcssCold();
+                if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, st.currentAppliedCpu)) {
+                    st.currentAppliedCpu = GetCurrentProcessorNumber();
+                }
+            } else {
+                st.currentAppliedCpu = initialTargetCpu;
+            }
+        } else if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, st.currentAppliedCpu)) {
             // Fallback if target CPU exceeds logical CPU count or is blocked by process mask.
             st.currentAppliedCpu = GetCurrentProcessorNumber();
         }
+    } else if (m_usingNoMmcss.load(std::memory_order_acquire)) {
+        FallbackEnrollMmcssCold();
+        st.currentAppliedCpu = GetCurrentProcessorNumber();
     }
     ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, st.currentAppliedCpu);
 
@@ -1151,15 +1248,28 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
     if (genAdvanced) {
         st.tuningGenCheckPrefBuf = true;
     }
-    if (curUrbMs == st.lastActiveUrbMs &&
-        curQueueCount == st.lastActiveQueueCount &&
-        requestedCpu == st.lastRequestedCpu &&
-        packedAsioMode == st.lastPackedAsioMode) {
-        return;
-    }
 
     if (requestedCpu != st.lastRequestedCpu) {
         ApplyRequestedAffinity(requestedCpu, st.lastRequestedCpu, st.currentAppliedCpu);
+    } else if (m_usingNoMmcss.load(std::memory_order_acquire)) {
+        // Detect external affinity widening / process-mask change while in B-1 NO-MMCSS mode
+        // and immediately restore standard MMCSS "Pro Audio" protection.
+        const uint32_t expectedTargetCpu = ResolveEffectiveAsioTargetCpu(requestedCpu);
+        if (expectedTargetCpu == NUDDC_CPU_UNCHANGED ||
+            expectedTargetCpu < 2U ||
+            expectedTargetCpu != st.currentAppliedCpu ||
+            !VerifyCurrentThreadHardPinnedToCpu(st.currentAppliedCpu)) {
+            FallbackEnrollMmcssCold();
+            const uint32_t actualCpu = GetCurrentProcessorNumber();
+            st.currentAppliedCpu = actualCpu;
+            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, actualCpu);
+        }
+    }
+
+    if (curUrbMs == st.lastActiveUrbMs &&
+        curQueueCount == st.lastActiveQueueCount &&
+        packedAsioMode == st.lastPackedAsioMode) {
+        return;
     }
 
     uint32_t curBatchMult = st.lastBatchMult;
@@ -1257,14 +1367,54 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
 
     self->m_workerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
-    // 1. Elevate to MMCSS "Pro Audio" + AVRT_PRIORITY_CRITICAL (never calling timeBeginPeriod),
-    //    and disable Windows dynamic priority boosting for strictly deterministic scheduling.
-    DWORD taskIndex = 0;
-    HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
-    if (hAvrt != nullptr) {
-        AvSetMmThreadPriority(hAvrt, AVRT_PRIORITY_CRITICAL);
-    } else {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    // Site 2/3: Resolve effective target CPU (single-core auto-follow or explicit pin)
+    // and ensure hard pin is active before evaluating B-1 dedicated-core NO-MMCSS guards.
+    const uint32_t initReqCpu    = ShmLoadAcquire32(&self->m_cfg.shmHeader->Consumer.RequestedAsioCpu);
+    const uint32_t initTargetCpu = ResolveEffectiveAsioTargetCpu(initReqCpu);
+    if (initTargetCpu != NUDDC_CPU_UNCHANGED && self->m_prePinnedCpu != initTargetCpu) {
+        uint32_t preApplied = 0U;
+        (void)ApplyThreadCpuAffinity(GetCurrentThread(), initTargetCpu, preApplied);
+    }
+
+    // 1. Dedicated-core NO-MMCSS opt-in (strict 5-guard gate, default OFF) vs standard
+    //    MMCSS "Pro Audio" + AVRT_PRIORITY_CRITICAL (never calling timeBeginPeriod),
+    //    with Windows dynamic priority boosting disabled for deterministic scheduling.
+    bool useNoMmcss = false;
+    if (self->m_cfg.noMmcssDedicatedCoreOptIn) {
+        const bool     hardPinnedVerified = VerifyCurrentThreadHardPinnedToCpu(initTargetCpu);
+        const uint32_t cpuCountGroup0     = QueryLogicalProcessorCountGroup0();
+        const DWORD    priorityClass      = GetPriorityClass(GetCurrentProcess());
+        const bool     hardWsMinEnabled   = IsProcessHardWsMinEnabled();
+        if (ShouldUseDedicatedCoreNoMmcss(self->m_cfg.noMmcssDedicatedCoreOptIn,
+                                          hardPinnedVerified,
+                                          cpuCountGroup0,
+                                          priorityClass,
+                                          self->m_cfg.memoryPinned,
+                                          hardWsMinEnabled)) {
+            if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != FALSE) {
+                useNoMmcss = true;
+            }
+        }
+    }
+
+    self->m_hAvrt = nullptr;
+    self->m_usingNoMmcss.store(useNoMmcss, std::memory_order_release);
+
+    if (!useNoMmcss) {
+        DWORD taskIndex = 0;
+        HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+        if (hAvrt != nullptr) {
+            AvSetMmThreadPriority(hAvrt, AVRT_PRIORITY_CRITICAL);
+            self->m_hAvrt = hAvrt;
+        } else {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+        // Re-apply explicit or auto-followed CPU pin after MMCSS enrollment because
+        // Windows 10 AvSetMmThreadPriority can reset pre-pin affinity.
+        if (initTargetCpu != NUDDC_CPU_UNCHANGED) {
+            uint32_t postMmcssCpu = 0U;
+            (void)ApplyThreadCpuAffinity(GetCurrentThread(), initTargetCpu, postMmcssCpu);
+        }
     }
     (void)SetThreadPriorityBoost(GetCurrentThread(), TRUE);
     DisableThreadPowerThrottling(GetCurrentThread());
@@ -1280,9 +1430,11 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
 
     self->m_inBufferSwitch = false;
     self->m_blockCommitted = true;
-    if (hAvrt != nullptr) {
-        AvRevertMmThreadCharacteristics(hAvrt);
+    if (self->m_hAvrt != nullptr) {
+        AvRevertMmThreadCharacteristics(self->m_hAvrt);
+        self->m_hAvrt = nullptr;
     }
+    self->m_usingNoMmcss.store(false, std::memory_order_release);
     processQosGuard.ReleaseNow();
 
     const bool wasRunning = self->m_running.exchange(false, std::memory_order_acq_rel);

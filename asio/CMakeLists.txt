@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cmake_policy(SET CMP0091 NEW)
     project(nuddc_asio_standalone
-        VERSION 1.2.2.0
+        VERSION 1.2.3.0
         DESCRIPTION "NU-DDC Unofficial Minimal Low-Latency Audio COM DLL"
         LANGUAGES CXX
     )
@@ -41,12 +41,20 @@ else()
     message(FATAL_ERROR "Unsupported pointer size: ${CMAKE_SIZEOF_VOID_P}")
 endif()
 
-set(NUDDC_ASIO_BASELINE_SOURCES
+set(NUDDC_ASIO_COLD_COM_SOURCES
     dllmain.cpp
     class_factory.cpp
     nuddc_asio.cpp
+)
+
+set(NUDDC_ASIO_HOT_BASELINE_SOURCES
     interleave_simd.cpp
     mmcss_thread.cpp
+)
+
+set(NUDDC_ASIO_BASELINE_SOURCES
+    ${NUDDC_ASIO_COLD_COM_SOURCES}
+    ${NUDDC_ASIO_HOT_BASELINE_SOURCES}
 )
 
 add_library(nuddc_asio SHARED
@@ -90,6 +98,11 @@ if(MSVC)
     # Remove default /EHsc in this directory scope (ASIO DLL uses zero C++ exceptions
     # and zero STL containers; avoids emitting __CxxFrameHandler4 / VCRUNTIME140_1.dll).
     string(REGEX REPLACE "/EH[a-zA-Z0-9_-]*" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    # Strip default /O2 /O1 from per-config CXX flags in this directory scope so per-TU
+    # /O1 (cold COM TUs) vs /O2 (hot RT/SIMD TUs) never triggers MSVC D9025 warnings.
+    foreach(_nuddc_cfg RELEASE RELWITHDEBINFO MINSIZEREL)
+        string(REGEX REPLACE "(^| )/O[12dx]( |$)" " " CMAKE_CXX_FLAGS_${_nuddc_cfg} "${CMAKE_CXX_FLAGS_${_nuddc_cfg}}")
+    endforeach()
 
     # All non-AVX2 translation units use MSVC default SSE2 baseline (both x64 and x86)
     # so the DLL loads safely on non-AVX2 hosts and dispatches via runtime CPUID.
@@ -106,21 +119,28 @@ if(MSVC)
             /EHs-c-
             /GR-
             /d1trimfile:${CMAKE_CURRENT_SOURCE_DIR}/..
-            $<$<NOT:$<CONFIG:Debug>>:/O2;/Oi;/Gy;/Gw;/GF>
+            $<$<NOT:$<CONFIG:Debug>>:/Oi;/Gy;/Gw;/GF>
             $<$<CONFIG:Release>:/Zi>
     )
 
-    # Selective Whole Program Optimization (/GL) for baseline SSE2 TUs in Release ONLY.
-    set_source_files_properties(${NUDDC_ASIO_BASELINE_SOURCES}
+    # Cold COM / lifecycle TUs: /O1 size optimization (+ /GL in Release); outputReady()
+    # overrides locally with #pragma optimize("t", on).
+    set_source_files_properties(${NUDDC_ASIO_COLD_COM_SOURCES}
         PROPERTIES
-            COMPILE_OPTIONS "$<$<CONFIG:Release>:/GL>"
+            COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:/O1>;$<$<CONFIG:Release>:/GL>"
     )
 
-    # Enable AVX2 code generation ONLY for the dedicated AVX2 interleave kernel TU
+    # Hot real-time worker & SSE2/0-SIMD interleave TUs: strict /O2 speed (+ /GL in Release).
+    set_source_files_properties(${NUDDC_ASIO_HOT_BASELINE_SOURCES}
+        PROPERTIES
+            COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:/O2>;$<$<CONFIG:Release>:/GL>"
+    )
+
+    # Enable AVX2 + /O2 code generation ONLY for the dedicated AVX2 interleave kernel TU
     # (strictly WITHOUT /GL so LTCG links it as isolated native COFF).
     set_source_files_properties(interleave_avx2.cpp
         PROPERTIES
-            COMPILE_OPTIONS "/arch:AVX2"
+            COMPILE_OPTIONS "/arch:AVX2;$<$<NOT:$<CONFIG:Debug>>:/O2>"
     )
 
     target_link_options(nuddc_asio
@@ -148,9 +168,10 @@ else()
 endif()
 
 # Note: winmm is intentionally NOT linked (timeBeginPeriod is never used).
+# setupapi is intentionally NOT linked (cfgmgr32.dll is loaded dynamically via
+# LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32) during device enumeration only).
 target_link_libraries(nuddc_asio
     PRIVATE
-        setupapi
         avrt
         advapi32
         uuid

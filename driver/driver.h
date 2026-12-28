@@ -92,10 +92,10 @@ typedef struct NUDDC_ALIGN64 _NUDDC_ZC_LINE {
 } NUDDC_ZC_LINE;
 C_ASSERT(sizeof(NUDDC_ZC_LINE) == 64);
 
-/* Single Isoch OUT URB slot (192B = 3 cache lines; all hot mutable fields packed in CL0 0..39) */
+/* Single Isoch OUT URB slot (192B = 3 cache lines; CL0 holds all hot mutable + key RO fields; CL1/CL2 100% RO) */
 typedef struct NUDDC_ALIGN64 _NUDDC_OUT_URB_SLOT {
-    /* --- Hot per-URB mutable fields (CL0: 0..39; CL1 & CL2 are 100% RO in steady state) --- */
-    uint64_t              ZeroCopyStartFrame;  /*  0.. 7: Monotonic start frame in flight */
+    /* --- CL0 (0..63): Hot per-URB mutable fields (0..31) + key hot-read RO pointers (32..63) --- */
+    ULONG_PTR             SubmitSp;            /*  0.. 7: Stack ptr at WdfRequestSend (0-call guard) */
     uint32_t              SubmittedFrames;     /*  8..11 */
     uint32_t              SubmittedPackets;    /* 12..15 */
     uint32_t              UrbMsInFlight;       /* 16..19 */
@@ -108,53 +108,57 @@ typedef struct NUDDC_ALIGN64 _NUDDC_OUT_URB_SLOT {
     uint8_t               UsedPostroll;        /* 29: 1 if graceful click-free stop post-roll URB */
     uint8_t               SyncRecursionDepth;  /* 30: Sync completion nesting depth (0 in async DPC) */
     uint8_t               UsedExplicitFrame;   /* 31: 1 if submitted with Explicit StartFrame */
-    ULONG_PTR             SubmitSp;            /* 32..39: Stack ptr at WdfRequestSend (0-call guard) */
-    /* --- Read-only after pool allocation (40..175; CL1 64..127 & CL2 128..191 are 100% RO) --- */
-    PNUDDC_DEVICE_CONTEXT DevCtx;              /* 40..47 */
-    WDFREQUEST            Request;             /* 48..55 */
-    WDFMEMORY             UrbMem[NUDDC_URB_SIZE_VARIANTS]; /* 56..95: 8,16,32,64,128-pkt URBs */
-    PURB                  UrbPtr[NUDDC_URB_SIZE_VARIANTS]; /* 96..135: Cached URB pointers */
-    PVOID                 DmaBuf;              /* 136..143: Rate-adaptive fallback copy buffer */
-    PMDL                  DmaMdl;              /* 144..151: MDL for fallback DmaBuf */
-    PMDL                  PartialMdl;          /* 152..159: Primary Zero-Copy partial MDL */
-    PMDL                  PartialMdl2;         /* 160..167: Secondary wraparound chained partial MDL */
-    uint32_t              SlotIndex;           /* 168..171 */
-    uint8_t               DmaBufIsContiguous;  /* 172: 1 if DmaBuf allocated contiguously */
-    uint8_t               DmaBufIsBelow4GB;    /* 173: 1 if DmaBuf physically < 4 GB */
-    uint16_t              Reserved1;           /* 174..175 */
-    uint8_t               CacheLinePad[16];    /* 176..191: Pad to 192B (3 cache lines) */
-} NUDDC_OUT_URB_SLOT, *PNUDDC_OUT_URB_SLOT;
-C_ASSERT(sizeof(NUDDC_OUT_URB_SLOT) == 192);
-C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, SubmitSp) == 32);
-
-/* Single Feedback IN URB slot (128B = 2 cache lines; mutable hot fields in 0..31) */
-typedef struct NUDDC_ALIGN64 _NUDDC_FB_URB_SLOT {
-    /* --- Hot per-URB mutable fields (0..31) --- */
-    ULONG_PTR             SubmitSp;            /*  0.. 7: Stack ptr at WdfRequestSend (0-call guard) */
-    uint32_t              StartFrameInFlight;  /*  8..11: Active Explicit StartFrame when in flight */
-    uint16_t              FbMsInFlight;        /* 12..13: 16 for sparse, 4/8/16 for contiguous */
-    uint16_t              SubmittedPackets;    /* 14..15: 1 for sparse, 4/8/16 for contiguous */
-    uint16_t              DmaBufBytes;         /* 16..17: <= 1024 B */
-    uint16_t              PacketStrideBytes;   /* 18..19: <= 64 B */
-    uint8_t               InUse;               /* 20 */
-    uint8_t               UsedExplicitFrame;   /* 21: 1 if submitted with Explicit StartFrame */
-    uint8_t               UsedSparse1Pkt;      /* 22: 1 if submitted via SparseUrbPtr (1 pkt) */
-    uint8_t               PoolIdxInFlight;     /* 23: Direct index into UrbMem[]/UrbPtr[] */
-    uint8_t               SyncRecursionDepth;  /* 24: Sync completion nesting depth (0 in async DPC) */
-    uint8_t               SlotIndex;           /* 25: 0..NUDDC_FB_URB_SLOTS-1 */
-    uint16_t              ReservedHot;         /* 26..27 */
-    uint32_t              Reserved0;           /* 28..31 */
-    /* --- Read-only after pool allocation (32..127) --- */
     PNUDDC_DEVICE_CONTEXT DevCtx;              /* 32..39 */
     WDFREQUEST            Request;             /* 40..47 */
-    WDFMEMORY             UrbMem[NUDDC_FB_SIZE_VARIANTS]; /* 48..71: 4, 8, 16 packet URBs */
-    PURB                  UrbPtr[NUDDC_FB_SIZE_VARIANTS]; /* 72..95: Cached URB pointers */
-    WDFMEMORY             SparseUrbMem;        /* 96..103: 1-packet Sparse FB Isoch URB memory */
-    PURB                  SparseUrbPtr;        /* 104..111: Cached 1-packet Sparse FB URB pointer */
-    PVOID                 DmaBuf;              /* 112..119: 64B-aligned slice inside FbDmaPage */
-    PMDL                  DmaMdl;              /* 120..127 */
+    PMDL                  PartialMdl;          /* 48..55: Primary Zero-Copy partial MDL */
+    uint32_t              SlotIndex;           /* 56..59 */
+    uint8_t               DmaBufIsContiguous;  /* 60: 1 if DmaBuf allocated contiguously */
+    uint8_t               DmaBufIsBelow4GB;    /* 61: 1 if DmaBuf physically < 4 GB */
+    uint16_t              Reserved1;           /* 62..63 */
+    /* --- CL1 & CL2 (64..191): Read-only after pool allocation (0 steady-state writes) --- */
+    WDFMEMORY             UrbMem[NUDDC_URB_SIZE_VARIANTS]; /* 64..103: 8,16,32,64,128-pkt URBs */
+    PURB                  UrbPtr[NUDDC_URB_SIZE_VARIANTS]; /* 104..143: Cached URB pointers */
+    PMDL                  PartialMdl2;         /* 144..151: Secondary wraparound chained partial MDL */
+    PVOID                 DmaBuf;              /* 152..159: Rate-adaptive fallback copy buffer */
+    PMDL                  DmaMdl;              /* 160..167: MDL for fallback DmaBuf */
+    uint8_t               CacheLinePad[24];    /* 168..191: Pad to 192B (3 cache lines) */
+} NUDDC_OUT_URB_SLOT, *PNUDDC_OUT_URB_SLOT;
+C_ASSERT(sizeof(NUDDC_OUT_URB_SLOT) == 192);
+C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, SubmitSp) == 0);
+C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, UsedExplicitFrame) < 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, UrbMem) == 64);
+
+/* Single Feedback IN URB slot (128B = 2 cache lines; CL0 is 100% self-contained for Sparse 1-pkt FB) */
+typedef struct NUDDC_ALIGN64 _NUDDC_FB_URB_SLOT {
+    /* --- CL0 (0..63): All Sparse 1-pkt FB hot mutable + hot RO fields (0 CL1 reads/writes in Sparse) --- */
+    ULONG_PTR             SubmitSp;            /*  0.. 7: Stack ptr at WdfRequestSend (0-call guard) */
+    uint32_t              StartFrameInFlight;  /*  8..11: Active Explicit StartFrame when in flight */
+    uint8_t               FbMsInFlight;        /* 12: 16 for sparse, 4/8/16 for contiguous (<=255) */
+    uint8_t               SubmittedPackets;    /* 13: 1 for sparse, 4/8/16 for contiguous (<=255) */
+    uint8_t               InUse;               /* 14 */
+    uint8_t               UsedExplicitFrame;   /* 15: 1 if submitted with Explicit StartFrame */
+    uint8_t               UsedSparse1Pkt;      /* 16: 1 if submitted via SparseUrbPtr (1 pkt) */
+    uint8_t               PoolIdxInFlight;     /* 17: Direct index into UrbMem[]/UrbPtr[] */
+    uint8_t               SyncRecursionDepth;  /* 18: Sync completion nesting depth (0 in async DPC) */
+    uint8_t               SlotIndex;           /* 19: 0..NUDDC_FB_URB_SLOTS-1 */
+    uint16_t              DmaBufBytes;         /* 20..21: <= 1024 B */
+    uint16_t              PacketStrideBytes;   /* 22..23: <= 64 B */
+    PNUDDC_DEVICE_CONTEXT DevCtx;              /* 24..31 */
+    WDFREQUEST            Request;             /* 32..39 */
+    WDFMEMORY             SparseUrbMem;        /* 40..47: 1-packet Sparse FB Isoch URB memory */
+    PURB                  SparseUrbPtr;        /* 48..55: Cached 1-packet Sparse FB URB pointer */
+    PVOID                 DmaBuf;              /* 56..63: 64B-aligned slice inside FbDmaPage */
+    /* --- CL1 (64..127): Contiguous FB only & init-only MDL (0 steady reads/writes in Sparse 1-pkt) --- */
+    WDFMEMORY             UrbMem[NUDDC_FB_SIZE_VARIANTS]; /* 64..87: 4, 8, 16 packet URBs */
+    PURB                  UrbPtr[NUDDC_FB_SIZE_VARIANTS]; /* 88..111: Cached URB pointers */
+    PMDL                  DmaMdl;              /* 112..119 */
+    uint8_t               CacheLinePad[8];     /* 120..127: Pad to 128B (2 cache lines) */
 } NUDDC_FB_URB_SLOT, *PNUDDC_FB_URB_SLOT;
 C_ASSERT(sizeof(NUDDC_FB_URB_SLOT) == 128);
+C_ASSERT(FIELD_OFFSET(NUDDC_FB_URB_SLOT, SubmitSp) == 0);
+C_ASSERT(FIELD_OFFSET(NUDDC_FB_URB_SLOT, DmaBuf) == 56);
+C_ASSERT(FIELD_OFFSET(NUDDC_FB_URB_SLOT, UrbMem) == 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_FB_URB_SLOT, DmaMdl) == 112);
 
 /* Shared memory & ASIO stream owner state (Section-backed + Dual-MDL: Pin vs Ring-only DMA) */
 typedef struct _NUDDC_SHM_STATE {
@@ -387,6 +391,16 @@ C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, ZcLine)    % 64) == 0);
 C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, OutSlots)  % 64) == 0);
 C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, FbSlots)   % 64) == 0);
 C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine)    % 64) == 0);
+/* K2-P1 P-Core C6 dirty cache-line alignment inside Hot (Engine starts at +0x6C0, Pacing at +0x718) */
+C_ASSERT(FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) == 0x6C0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) + FIELD_OFFSET(NUDDC_STREAM_ENGINE, Pacing)) == 0x718);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) + FIELD_OFFSET(NUDDC_STREAM_ENGINE, Pacing) + FIELD_OFFSET(NUDDC_PACING_STATE, SeedVerifyThresh16_48)) == 0x740);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) + FIELD_OFFSET(NUDDC_STREAM_ENGINE, Pacing) + FIELD_OFFSET(NUDDC_PACING_STATE, FastMon_16_48)) == 0x780);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) + FIELD_OFFSET(NUDDC_STREAM_ENGINE, Pacing) + FIELD_OFFSET(NUDDC_PACING_STATE, FeedbackValidCount)) == 0x7C0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) + FIELD_OFFSET(NUDDC_STREAM_ENGINE, Pacing) + FIELD_OFFSET(NUDDC_PACING_STATE, Rate32_32)) == 0x7E8);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) + FIELD_OFFSET(NUDDC_STREAM_ENGINE, Pacing) + FIELD_OFFSET(NUDDC_PACING_STATE, PhaseAcc32_32)) == 0x7F0);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) + FIELD_OFFSET(NUDDC_STREAM_ENGINE, SubmittedFrameIndex)) == 0x7F8);
+C_ASSERT((FIELD_OFFSET(NUDDC_HOT_RUNTIME, Engine) + FIELD_OFFSET(NUDDC_STREAM_ENGINE, SafeReadFrameIndex)) == 0x800);
 C_ASSERT((sizeof(NUDDC_HOT_RUNTIME) % 64) == 0);
 C_ASSERT(sizeof(NUDDC_HOT_RUNTIME) <= 2496);
 
@@ -464,6 +478,13 @@ C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48) >=
          FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, ActiveStreamOwner) + 64);
 C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48) >=
          FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, Ks) + sizeof(NUDDC_KS_STATE) + 64);
+/* Guarantee exact contiguous span [CachedRate16_48 .. CachedFamilyValid] for NuddcInvalidatePpmCacheLocked */
+C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedFamilyBase16_48) ==
+         FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48) + sizeof(((PNUDDC_DEVICE_CONTEXT)0)->CachedRate16_48));
+C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRateValid) ==
+         FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedFamilyBase16_48) + sizeof(((PNUDDC_DEVICE_CONTEXT)0)->CachedFamilyBase16_48));
+C_ASSERT(FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedFamilyValid) ==
+         FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRateValid) + sizeof(((PNUDDC_DEVICE_CONTEXT)0)->CachedRateValid));
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NUDDC_DEVICE_CONTEXT, NuddcGetDeviceContext)
 

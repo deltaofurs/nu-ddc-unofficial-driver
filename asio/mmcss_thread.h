@@ -48,12 +48,6 @@ inline void ShmStoreRelease32(volatile uint32_t* ptr, uint32_t val) noexcept
     *ptr = val;
 }
 
-inline uint32_t ShmInterlockedOr32(volatile uint32_t* ptr, uint32_t mask) noexcept
-{
-    return static_cast<uint32_t>(
-        _InterlockedOr(reinterpret_cast<volatile long*>(ptr), static_cast<long>(mask)));
-}
-
 // Full StoreLoad barrier executed against a thread-local stack word instead of
 // shared memory (avoids cross-core MESI RFO lock traffic on SHM Page 0 and emits
 // zero SSE2 mfence instructions on both x64 and 32-bit x86).
@@ -541,6 +535,86 @@ inline CpuAffinityDecision ResolveThreadCpuAffinityDecision(
     return d;
 }
 
+// Pure helper for single-core host auto-follow:
+// When the host process is strictly hard-pinned to a single logical CPU in Group 0
+// (popcount(procMask) == 1 and bit index < min(maskBits, 64)), follow that exact CPU
+// so users with any isolated core number do not need to tune --asio-cpu manually.
+// Otherwise preserve requestedCpu (or defaultCpu when UNCHANGED).
+inline uint32_t ResolveAutoFollowTargetCpu(uint32_t requestedCpu,
+                                           uint32_t defaultCpu,
+                                           bool hasProcMask,
+                                           uint64_t procMask,
+                                           uint32_t maskBits) noexcept
+{
+    const uint32_t cappedMaskBits = (maskBits > 64U) ? 64U : maskBits;
+    if (hasProcMask &&
+        procMask != 0ULL &&
+        ((procMask & (procMask - 1ULL)) == 0ULL)) {
+        const uint32_t singleCpu = LowestAllowedCpuInMask(procMask);
+        if (singleCpu < cappedMaskBits) {
+            return singleCpu;
+        }
+    }
+    return (requestedCpu == NUDDC_CPU_UNCHANGED) ? defaultCpu : requestedCpu;
+}
+
+// Strict equality check for HIGH / REALTIME process priority class.
+// NEVER use '>=' comparison: BELOW_NORMAL (0x4000) and ABOVE_NORMAL (0x8000)
+// have numerically larger Win32 constants than HIGH_PRIORITY_CLASS (0x80).
+constexpr bool IsHighOrRealtimePriorityClass(DWORD priorityClass) noexcept
+{
+    return (priorityClass == HIGH_PRIORITY_CLASS) ||
+           (priorityClass == REALTIME_PRIORITY_CLASS);
+}
+
+// Pure 5-guard gate for opt-in dedicated-core NO-MMCSS mode:
+// Returns true ONLY when ALL 5 safety preconditions hold simultaneously.
+constexpr bool ShouldUseDedicatedCoreNoMmcss(bool optIn,
+                                             bool hardPinnedVerified,
+                                             uint32_t cpuCountGroup0,
+                                             DWORD priorityClass,
+                                             bool memoryPinned,
+                                             bool hardWsMinEnabled) noexcept
+{
+    return optIn &&
+           hardPinnedVerified &&
+           (cpuCountGroup0 >= 4U) &&
+           IsHighOrRealtimePriorityClass(priorityClass) &&
+           memoryPinned &&
+           hardWsMinEnabled;
+}
+
+// Reads HKCU\<subKey>\NoMmcssDedicatedCore strictly as REG_DWORD == 1.
+// Returns false on absence, 0, != 1, or non-DWORD types (REG_SZ / REG_QWORD).
+inline bool QueryNoMmcssDedicatedCoreOptInFromSubKey(const wchar_t* subKey) noexcept
+{
+    if (subKey == nullptr || subKey[0] == L'\0') {
+        return false;
+    }
+    DWORD regVal = 0U;
+    DWORD cbData = sizeof(regVal);
+    const LSTATUS status = RegGetValueW(HKEY_CURRENT_USER,
+                                        subKey,
+                                        L"NoMmcssDedicatedCore",
+                                        RRF_RT_REG_DWORD,
+                                        nullptr,
+                                        &regVal,
+                                        &cbData);
+    return (status == ERROR_SUCCESS) && (regVal == 1U);
+}
+
+// Resolves effective target logical CPU for the ASIO worker thread using the live
+// process affinity mask (single-core auto-follow, else requestedCpu or NUDDC_DEFAULT_ASIO_CPU).
+uint32_t ResolveEffectiveAsioTargetCpu(uint32_t requestedCpu) noexcept;
+
+// Returns true iff the current process has QUOTA_LIMITS_HARDWS_MIN_ENABLE active.
+bool IsProcessHardWsMinEnabled() noexcept;
+
+// Returns true iff targetCpu >= 2 && targetCpu < sizeof(DWORD_PTR)*8, the current thread's
+// hard affinity mask is strictly (1 << targetCpu), and it is currently executing on targetCpu.
+// Restores any non-matching prior thread affinity mask before returning false.
+bool VerifyCurrentThreadHardPinnedToCpu(uint32_t targetCpu) noexcept;
+
 // Applies hard SetThreadAffinityMask (process-mask-checked) paired with
 // SetThreadSelectedCpuSets + SetThreadIdealProcessor. If procMask is known and
 // targetLogicalCpu is explicitly excluded by procMask, refuses the silent-lie CPU Sets
@@ -771,6 +845,10 @@ struct MmcssThreadConfig {
     // (after m_hThread / m_workerThreadId / m_running are live) and rolled back to false
     // on ResumeThread failure, eliminating startup races with first bufferSwitch().
     std::atomic<bool>* externalRunningFlag    = nullptr;
+
+    // Dedicated-core NO-MMCSS opt-in (default OFF; active ONLY when all 5 safety guards pass).
+    bool               noMmcssDedicatedCoreOptIn = false;
+    bool               memoryPinned              = false;
 };
 
 #pragma warning(push)
@@ -791,6 +869,7 @@ public:
     bool IsOnWorkerThread() const noexcept;
     bool HasThreadHandle() const noexcept;
     bool HasActiveWorkerId() const noexcept;
+    bool IsUsingNoMmcss() const noexcept;
 
     // Called from IASIO::outputReady(). When invoked on the audio callback thread during
     // bufferSwitch/bufferSwitchTimeInfo, immediately commits the active output block via
@@ -843,6 +922,7 @@ private:
     __declspec(noinline) void InitRunLoopCold() noexcept;
     __declspec(noinline) void SyncLiveTuningCold(uint32_t tuningGen) noexcept;
     __declspec(noinline) void DispatchPostRefillNotificationsCold() noexcept;
+    __declspec(noinline) void FallbackEnrollMmcssCold() noexcept;
     __declspec(noinline) bool RunLoop() noexcept;
     void CommitBufferBlock(int32_t doubleBufferIndex) noexcept;
     void ApplyRequestedAffinity(uint32_t requestedCpu,
@@ -853,7 +933,6 @@ private:
     HANDLE                      m_hThread = nullptr;
     std::atomic<bool>           m_running{false};
     std::atomic<DWORD>          m_workerThreadId{0};
-    bool                        m_prePinnedOnStart = false;
 
     // Active bufferSwitch commit coordination (accessed exclusively on worker thread
     // after GetCurrentThreadId() == m_workerThreadId guard; plain bool avoids LOCK XCHG).
@@ -873,6 +952,9 @@ private:
     // isolated from both the hot commit line and UI-shared m_lastReportedSamplePos line).
     alignas(64) RunLoopLiveState m_liveTuning{};
     ASIOTime                     m_asioTime{};
+    HANDLE                       m_hAvrt         = nullptr;
+    std::atomic<bool>            m_usingNoMmcss{false};
+    uint32_t                     m_prePinnedCpu  = NUDDC_CPU_UNCHANGED;
 
     // Monotonic sample position tracking (shared with getSamplePosition; isolated on its
     // own 64B cache line so host UI queries never false-share with audio worker state).

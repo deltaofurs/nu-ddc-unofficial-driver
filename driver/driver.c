@@ -39,7 +39,9 @@ NuddcInvalidatePpmCacheLocked(
     KeAcquireSpinLock(&DevCtx->Hot->LockLine.SpinLock, &oldIrql);
     RtlZeroMemory(
         &DevCtx->CachedRate16_48[0],
-        sizeof(NUDDC_DEVICE_CONTEXT) - FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48)
+        (FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedFamilyValid) +
+         sizeof(DevCtx->CachedFamilyValid)) -
+        FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48)
     );
     DevCtx->Hot->Engine.PpmCacheHit             = 0U;
     DevCtx->Hot->Engine.FbSparseFallbackLatched = 0U;

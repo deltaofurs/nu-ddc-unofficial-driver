@@ -47,64 +47,81 @@ extern "C" {
 #define NUDDC_FB_LOCK_ESCAPE_PPM           25U   /* |FastMon - Rate| > 25 ppm instant unlock */
 #define NUDDC_FB_LOCK_SNAP_PPM             60U   /* |FastMon - Rate| > 60 ppm Stage1 = FastMon snap */
 #define NUDDC_FB_SEED_VERIFY_PPM           45U   /* PpmCache seed verification tolerance */
-#define NUDDC_FB_CAPTURE_GLITCH_PPM        100U  /* Sample #0 startup glitch discard threshold */
+#define NUDDC_FB_CAPTURE_GLITCH_PPM        100U  /* 3-point Med3-Hampel startup capture glitch threshold */
 #define NUDDC_FB_CONTIG_MAX_EMPTY_WINDOWS  4U    /* 4 consecutive empty 16 ms windows (64 ms) => clock loss */
 
+/*
+ * 224-byte RO/Hot-RW cache-line separated pacing state (zero implicit padding).
+ * Resides at Hot + 0x718 inside NUDDC_STREAM_ENGINE:
+ *   -   0..103 (Hot 0x718..0x77F): RO & startup-only fields (0 steady-state writes)
+ *   - 104..167 (Hot 0x780..0x7BF): Error counters & FB-only hot mutable state
+ *   - 168..223 (Hot 0x7C0..0x7F7): Q16.48 filter core + Rate32_32 (@208) + PhaseAcc32_32 (@216),
+ *                                  sharing CL 0x7C0 with Engine.SubmittedFrameIndex (Hot + 0x7F8)
+ */
 typedef struct _NUDDC_PACING_STATE {
-    uint32_t SampleRateHz;
-    uint32_t MaxFramesPerMicroframe;    /* Hardware ceiling (real HW: 97) */
-    uint32_t Nominal16_16;              /* Nominal samples/uFrame in 16.16 */
-    uint32_t FbMinValid16_16;           /* Nominal - 0.5% */
-    uint32_t FbMaxValid16_16;           /* Nominal + 0.5% */
-    uint32_t FbSpikeThreshold16_16;     /* Nominal16_16 >> 14 (~61 ppm Hampel gate) */
-    uint32_t FbRecaptureThreshold16_16; /* Nominal16_16 >> 12 (~244 ppm Auto-Recapture) */
-    uint64_t Rate32_32;                 /* Current smoothed samples/uFrame in 32.32 */
-    uint64_t PhaseAcc32_32;             /* Fractional phase accumulator (lower 32 bits retained) */
-    /* Q16.48 pure 64-bit integer critically damped 2nd-order cascade & Type-2 Alpha-Beta state */
-    int64_t  Stage1_16_48;
-    int64_t  Rate16_48;
-    int64_t  RateDot16_48;              /* Velocity per FB update step in Q16.48 */
-    int64_t  MaxRateDot16_48;           /* Precomputed 0.5 ppm/s velocity cap per FB tick */
-    /* Dual-Stage Adaptive Crystal Lock & precomputed Q16.48 threshold state */
-    int64_t  FastMon_16_48;             /* Lightweight 1st-order FastMon (k_mon = 4) */
-    int64_t  SeedRate16_48;             /* Cached seed value under 2-sample verification */
-    int64_t  LockEnterThresh16_48;      /* 12 ppm in Q16.48 */
-    int64_t  LockEscapeThresh16_48;     /* 25 ppm in Q16.48 */
-    int64_t  LockSnapThresh16_48;       /* 60 ppm in Q16.48 */
-    int64_t  SeedVerifyThresh16_48;     /* 45 ppm in Q16.48 */
-    int64_t  CaptureGlitchThresh16_48;  /* 100 ppm in Q16.48 */
-    uint64_t CaptureSum16_16;           /* Equal-weight arithmetic mean accumulator */
-    /* 3-point history for zero-bias Hampel spike gate */
-    uint32_t FbHist16_16[3];
-    uint8_t  FbHistCount;               /* 0..3 valid samples in history */
-    uint8_t  FbHistPos;                 /* Next circular write index (0..2) */
-    uint8_t  ConsecutiveLargeDevCount;  /* Consecutive same-sign >244 ppm deviations */
-    uint8_t  FirstFeedbackApplied;      /* 1 once initial feedback preload has occurred */
-    uint32_t CaptureRemaining;          /* Remaining capture-phase feedback updates */
-    uint32_t CaptureFramesConfig;       /* Saved capture count for Auto-Recapture */
-    uint16_t CrystalStableCount;        /* Consecutive valid updates with |FastMon-Rate| <= 12ppm */
-    uint8_t  CrystalLocked;             /* 1 while Dual-Stage Crystal Lock (k_lock) is active */
-    uint8_t  EffectiveActiveShiftK;     /* Last applied IIR shift K (k_track or k_lock) */
-    uint8_t  CaptureCount;              /* Count of samples accumulated in CaptureSum16_16 */
-    uint8_t  CaptureGlitchGuarded;      /* 1 once sample #0 glitch check ran for this capture */
-    uint8_t  SeedVerifyPending;         /* 1 while verifying PpmCache seed on first 2 updates */
-    uint8_t  SeedVerifyRemaining;       /* Remaining verification samples (2..0) */
-    uint8_t  SeedDeviateCount;          /* Count of verification samples deviating >45ppm */
-    int8_t   SeedDeviateSign;           /* Sign (+1/-1) of first seed deviation */
-    uint8_t  SeedRejected;              /* 1 when stale PpmCache seed was rejected (clear cache) */
-    int8_t   LargeDevSign;              /* Sign (+1/-1) of active >244ppm deviation streak */
-    uint8_t  HasLastFeedback;           /* 1 once at least one valid feedback received in interval */
-    uint8_t  Reserved0[3];
-    /* Feedback telemetry */
-    uint64_t FeedbackValidCount;
-    uint32_t FeedbackInvalidCount;
-    uint32_t FeedbackOutlierCount;
-    uint32_t FeedbackSpikeRejectedCount;
-    uint32_t FbMin16_16;
-    uint32_t FbMax16_16;
-    uint32_t FbLast16_16;
-    uint32_t FbJitterMaxDelta16_16;
+    /* --- 0..103 (Hot 0x718..0x77F): Steady-state RO & startup-only (0 steady writes) --- */
+    uint32_t MaxFramesPerMicroframe;    /*   0..  3: Hardware ceiling (real HW: 97) */
+    uint32_t SampleRateHz;              /*   4..  7 */
+    int64_t  MaxRateDot16_48;           /*   8.. 15: Precomputed 0.5 ppm/s velocity cap per FB tick */
+    int64_t  LockEnterThresh16_48;      /*  16.. 23: 12 ppm in Q16.48 */
+    int64_t  LockEscapeThresh16_48;     /*  24.. 31: 25 ppm in Q16.48 */
+    int64_t  LockSnapThresh16_48;       /*  32.. 39: 60 ppm in Q16.48 (end of Hot CL 0x700) */
+    int64_t  SeedVerifyThresh16_48;     /*  40.. 47: 45 ppm in Q16.48 (start of Hot CL 0x740) */
+    int64_t  CaptureGlitchThresh16_48;  /*  48.. 55: 100 ppm in Q16.48 */
+    int64_t  SeedRate16_48;             /*  56.. 63: Cached seed value under 2-sample verification */
+    uint64_t CaptureSum16_16;           /*  64.. 71: Startup capture arithmetic mean accumulator */
+    uint32_t Nominal16_16;              /*  72.. 75: Nominal samples/uFrame in 16.16 */
+    uint32_t FbMinValid16_16;           /*  76.. 79: Nominal - 0.5% */
+    uint32_t FbMaxValid16_16;           /*  80.. 83: Nominal + 0.5% */
+    uint32_t FbSpikeThreshold16_16;     /*  84.. 87: Nominal16_16 >> 14 (~61 ppm Hampel gate) */
+    uint32_t FbRecaptureThreshold16_16; /*  88.. 91: Nominal16_16 >> 12 (~244 ppm Auto-Recapture) */
+    uint32_t CaptureFramesConfig;       /*  92.. 95: Saved capture count for Auto-Recapture */
+    uint32_t CaptureRemaining;          /*  96.. 99: Remaining capture-phase feedback updates */
+    uint8_t  SeedVerifyPending;         /* 100: 1 while verifying PpmCache seed on first 2 updates */
+    uint8_t  SeedRejected;              /* 101: 1 when stale PpmCache seed was rejected (clear cache) */
+    uint8_t  FirstFeedbackApplied;      /* 102: 1 once initial feedback preload has occurred */
+    uint8_t  CaptureCount;              /* 103: Count of samples accumulated (end of Hot CL 0x740) */
+
+    /* --- 104..167 (Hot 0x780..0x7BF): Error counters & FB-only hot mutable state --- */
+    int64_t  FastMon_16_48;             /* 104..111: Lightweight 1st-order FastMon (k_mon = 4) */
+    uint32_t FbHist16_16[3];            /* 112..123: 3-point history for Hampel & Med3-Hampel */
+    uint32_t FeedbackInvalidCount;      /* 124..127 */
+    uint32_t FeedbackOutlierCount;      /* 128..131 */
+    uint32_t FeedbackSpikeRejectedCount;/* 132..135 */
+    uint32_t FbMin16_16;                /* 136..139 */
+    uint32_t FbMax16_16;                /* 140..143 */
+    uint32_t FbLast16_16;               /* 144..147 */
+    uint32_t FbJitterMaxDelta16_16;     /* 148..151 */
+    uint16_t CrystalStableCount;        /* 152..153: Consecutive <=12ppm updates */
+    uint8_t  CrystalLocked;             /* 154: 1 while Dual-Stage Crystal Lock (k_lock) active */
+    uint8_t  EffectiveActiveShiftK;     /* 155: Last applied IIR shift K (k_track or k_lock) */
+    uint8_t  FbHistCount;               /* 156: 0..3 valid samples in history */
+    uint8_t  FbHistPos;                 /* 157: Next circular write index (0..2) */
+    uint8_t  ConsecutiveLargeDevCount;  /* 158: Consecutive same-sign >244 ppm deviations */
+    int8_t   LargeDevSign;              /* 159: Sign (+1/-1) of active >244ppm deviation streak */
+    uint8_t  HasLastFeedback;           /* 160: 1 once at least one valid feedback received */
+    uint8_t  CaptureGlitchGuarded;      /* 161: 0=await #1, 1=await #2 Med3-Hampel, 2=anchor locked */
+    uint8_t  SeedVerifyRemaining;       /* 162: Remaining verification samples (2..0) */
+    uint8_t  SeedDeviateCount;          /* 163: Verification samples deviating >45ppm */
+    int8_t   SeedDeviateSign;           /* 164: Sign (+1/-1) of first seed deviation */
+    uint8_t  Reserved0[3];              /* 165..167: Explicit alignment pad (end of Hot CL 0x780) */
+
+    /* --- 168..223 (Hot 0x7C0..0x7F7): Q16.48 filter core + OUT pacing frontier --- */
+    uint64_t FeedbackValidCount;        /* 168..175 (start of Hot CL 0x7C0) */
+    int64_t  RateDot16_48;              /* 176..183: Velocity per FB update step in Q16.48 */
+    int64_t  Stage1_16_48;              /* 184..191: Critically damped cascade Stage 1 */
+    int64_t  Rate16_48;                 /* 192..199: Critically damped cascade Stage 2 */
+    uint64_t ReservedTailPad;           /* 200..207: Explicit 8B pad (initialized to 0ULL) */
+    uint64_t Rate32_32;                 /* 208..215: Current smoothed samples/uFrame in 32.32 */
+    uint64_t PhaseAcc32_32;             /* 216..223: Fractional phase accumulator (lower 32 bits) */
 } NUDDC_PACING_STATE, *PNUDDC_PACING_STATE;
+
+NUDDC_STATIC_ASSERT(sizeof(NUDDC_PACING_STATE) == 224, "NUDDC_PACING_STATE must be 224B");
+NUDDC_STATIC_ASSERT(NUDDC_OFFSET_OF(NUDDC_PACING_STATE, SeedVerifyThresh16_48) == 40, "Pacing CL 0x740 boundary");
+NUDDC_STATIC_ASSERT(NUDDC_OFFSET_OF(NUDDC_PACING_STATE, FastMon_16_48) == 104, "Pacing CL 0x780 boundary");
+NUDDC_STATIC_ASSERT(NUDDC_OFFSET_OF(NUDDC_PACING_STATE, FeedbackValidCount) == 168, "Pacing CL 0x7C0 boundary");
+NUDDC_STATIC_ASSERT(NUDDC_OFFSET_OF(NUDDC_PACING_STATE, Rate32_32) == 208, "Pacing Rate32_32 @208");
+NUDDC_STATIC_ASSERT(NUDDC_OFFSET_OF(NUDDC_PACING_STATE, PhaseAcc32_32) == 216, "Pacing PhaseAcc32_32 @216");
 
 /* Rate-dependent Dual-Stage Crystal Lock ceiling (never 9, per XU208 half-FIFO budget) */
 NUDDC_FORCEINLINE uint32_t NuddcPacingMaxLockShiftK(uint32_t sampleRateHz)
@@ -511,67 +528,149 @@ static __inline void NuddcTuningApplyClamp(NUDDC_TUNING_PARAMS* p, uint32_t samp
 }
 
 /*
- * Exact worst-case WaveRT event-notification beat-lateness for power-of-2 urbMs:
- *   lateness = urbMs - gcd(periodMs, urbMs)
- * For Push / single-notification modes (notificationCount < 2), lateness is 0.
- * Zero division: for power-of-2 urbMs, gcd(periodMs, urbMs) == min(urbMs, lowestSetBit(periodMs)).
+ * Rounded integer WaveRT period in milliseconds (64-bit overflow-safe):
+ *   periodMsRound = ((uint64_t)periodFrames * 1000ULL + (sampleRateHz / 2U)) / sampleRateHz
+ * Prevents fractional 44.1x periods (e.g. 44.1 kHz 8 ms = 352 frames -> 7.98 ms)
+ * from flooring down a full millisecond.
  */
-static __inline uint32_t NuddcCalcWasapiLatenessMs(
-    uint32_t periodMs,
-    uint32_t notificationCount,
-    uint32_t urbMs)
+static __inline uint32_t NuddcCalcWasapiPeriodMsRound(
+    uint32_t sampleRateHz,
+    uint32_t periodFrames)
 {
-    uint32_t lsb;
-    uint32_t g;
-
-    if (notificationCount < 2U || periodMs == 0U || urbMs <= 1U) {
+    if (sampleRateHz == 0U) {
         return 0U;
     }
-    lsb = periodMs & (~periodMs + 1U);
-    g   = (lsb < urbMs) ? lsb : urbMs;
-    return urbMs - g;
+    return (uint32_t)(
+        (((uint64_t)periodFrames * 1000ULL) + (uint64_t)(sampleRateHz / 2U)) /
+        (uint64_t)sampleRateHz
+    );
 }
 
 /*
- * Shared WaveRT maximum safe (inFlight + beatLateness) ceiling used identically by
- * NuddcTuningApplyClampForWasapiEx and NuddcCalcPoolGeometry:
- *   - periodMs >= 20 ms: reserves >= 20% (& >= 4 ms) render margin
- *   - periodMs <  20 ms: reserves >= 25% render margin (Shared 10 ms -> 7 ms, Exclusive 8 ms -> 6 ms)
- *   - Floored at NUDDC_MIN_QUEUE_COUNT (2 ms = 1 ms x Q2) for 3 ms RAW streams
+ * Unified exact integer frame-domain WaveRT safety predicate (strictly PAGE / PASSIVE_LEVEL):
+ *   - Event-driven (notificationCount >= 2):
+ *       ceil(sampleRateHz * U * (Q + 1) * 1000100ULL / 1000000000ULL) <= periodFrames + 1
+ *       (strict +100 ppm crystal margin; protects 44.1k 48ms 2116f and 192k 64ms +81.4ppm cliff
+ *        while unlocking foobar2000 100ms Event -> 16xQ2 and 44.1k 64ms 2822f -> 16xQ3).
+ *       For Shared (isPacketMode != 0) or short periods (periodMsRound <= 12 ms), also enforces
+ *       render-margin guard: U * Q <= max(2, periodMsRound * 3 / 4) (Shared 10ms = 2xQ3, RAW 3ms = 1xQ2).
+ *   - Push / single-notification (notificationCount < 2):
+ *       ceil(sampleRateHz * U * (Q + 1) * 1000500ULL / 1000000000ULL) <= periodFrames
+ *       (strict +500 ppm; 160ms cyclic buffer P=80ms yields 16xQ3 + Blk16).
  */
-static __inline uint32_t NuddcCalcWasapiMaxSafeInFlightMs(
-    uint32_t periodMs)
+static __inline int NuddcIsWasapiUrbQueueSafe(
+    uint32_t sampleRateHz,
+    uint32_t periodFrames,
+    uint32_t notificationCount,
+    uint32_t isPacketMode,
+    uint32_t urbMs,
+    uint32_t queueCount)
 {
-    uint32_t maxSafe;
+    uint64_t ppmScale;
+    uint64_t num;
+    uint64_t reqFrames;
+    uint64_t limitFrames;
 
-    if (periodMs >= 20U) {
-        maxSafe = periodMs - (periodMs / 5U);
+    if (sampleRateHz == 0U || periodFrames == 0U || urbMs == 0U || queueCount == 0U) {
+        return 0;
+    }
+
+    if (notificationCount >= 2U) {
+        uint32_t periodMsRound = NuddcCalcWasapiPeriodMsRound(sampleRateHz, periodFrames);
+        if (isPacketMode != 0U || periodMsRound <= 12U) {
+            uint32_t maxInFlightMs = (periodMsRound * 3U) / 4U;
+            if (maxInFlightMs < NUDDC_MIN_QUEUE_COUNT) {
+                maxInFlightMs = NUDDC_MIN_QUEUE_COUNT;
+            }
+            if ((urbMs * queueCount) > maxInFlightMs) {
+                return 0;
+            }
+        }
+        ppmScale    = 1000100ULL;
+        limitFrames = (uint64_t)periodFrames + 1ULL;
     } else {
-        maxSafe = (periodMs * 3U) / 4U;
+        ppmScale    = 1000500ULL;
+        limitFrames = (uint64_t)periodFrames;
     }
-    if (maxSafe < NUDDC_MIN_QUEUE_COUNT) {
-        maxSafe = NUDDC_MIN_QUEUE_COUNT;
-    }
-    return maxSafe;
+
+    num       = (uint64_t)sampleRateHz * (uint64_t)urbMs * (uint64_t)(queueCount + 1U) * ppmScale;
+    reqFrames = (num + 999999999ULL) / 1000000000ULL;
+    return (reqFrames <= limitFrames) ? 1 : 0;
 }
 
 /*
- * WaveRT-aware dynamic in-flight URB clamp with exact periodic beat-lateness guard:
- * prevents reading unwritten half-buffers or DMA-overwrite races on both exact-divisor
- * and non-multiple WaveRT periods (e.g. 17 ms, 25 ms, 33 ms, 50 ms):
- *   - Shared 10 ms (notif=2, isPacketMode=1): 2ms x 3 (lateness=0, margin=4ms), Preroll=0
- *   - RAW     3 ms (notif=2):                 1ms x 2 (lateness=0, margin=1ms), Preroll=0
- *   - Excl    8 ms (notif=2, isPacketMode=0): 2ms x 3 (lateness=0, margin=2ms), Preroll<=16ms
- *   - Excl   16 ms (notif=2, isPacketMode=0): 4ms x 3 (lateness=0, margin=4ms), Preroll<=32ms
- *   - Excl   24 ms (notif=2, isPacketMode=0): 8ms x 2 (lateness=0, margin=8ms), Preroll<=200ms
- *   - Excl   25 ms (notif=2, isPacketMode=0): 4ms x 3 (lateness=3, margin=10ms, avoids 8ms 2ms-margin)
- *   - Excl   33 ms (notif=2, isPacketMode=0): 8ms x 2 (lateness=7, margin=10ms, avoids Q3 2ms-margin)
- *   - Excl   48 ms (notif=2, isPacketMode=0): 16ms x 2 (lateness=0, margin=16ms, 62.5Hz)
+ * Unified WaveRT safe (UrbMs, QueueCount) solver shared identically by
+ * NuddcTuningApplyClampForWasapiEx and NuddcCalcPoolGeometry (dual query).
+ * Preserves larger power-of-2 URB granularity down to Q2 first, then clamps QueueCount.
+ */
+static __inline void NuddcCalcWasapiSafeUrbQueue(
+    uint32_t sampleRateHz,
+    uint32_t periodFrames,
+    uint32_t notificationCount,
+    uint32_t isPacketMode,
+    uint32_t reqUrbMs,
+    uint32_t reqQueueCount,
+    uint32_t* outUrbMs,
+    uint32_t* outQueueCount)
+{
+    uint32_t effUrb   = NuddcQuantizeUrbMs(reqUrbMs);
+    uint32_t effQueue = reqQueueCount;
+
+    if (effQueue < NUDDC_MIN_QUEUE_COUNT) {
+        effQueue = NUDDC_MIN_QUEUE_COUNT;
+    } else if (effQueue > NUDDC_MAX_QUEUE_COUNT) {
+        effQueue = NUDDC_MAX_QUEUE_COUNT;
+    }
+
+    if (sampleRateHz > 0U) {
+        while (effUrb > NUDDC_MIN_URB_MS &&
+               NuddcIsWasapiUrbQueueSafe(
+                   sampleRateHz,
+                   periodFrames,
+                   notificationCount,
+                   isPacketMode,
+                   effUrb,
+                   NUDDC_MIN_QUEUE_COUNT) == 0) {
+            effUrb >>= 1;
+        }
+        while (effQueue > NUDDC_MIN_QUEUE_COUNT &&
+               NuddcIsWasapiUrbQueueSafe(
+                   sampleRateHz,
+                   periodFrames,
+                   notificationCount,
+                   isPacketMode,
+                   effUrb,
+                   effQueue) == 0) {
+            effQueue--;
+        }
+    }
+
+    if (outUrbMs != NULL) {
+        *outUrbMs = effUrb;
+    }
+    if (outQueueCount != NULL) {
+        *outQueueCount = effQueue;
+    }
+}
+
+/*
+ * WaveRT-aware dynamic in-flight URB clamp using exact integer frame-domain bounds
+ * (NuddcIsWasapiUrbQueueSafe / NuddcCalcWasapiSafeUrbQueue) and continuous preroll cap:
+ *   - Shared 10 ms (notif=2, isPacketMode=1): 2ms x Q3, Preroll=0
+ *   - RAW     3 ms (notif=2):                 1ms x Q2, Preroll=0
+ *   - Excl    8 ms (notif=2, isPacketMode=0): 2ms x Q3, Preroll<=16ms (incl. 44.1k 352f)
+ *   - Excl   16 ms (notif=2, isPacketMode=0): 4ms x Q3, Preroll<=32ms
+ *   - Excl   48 ms 44.1k (2116f):             8ms x Q3 (16xQ2 safely rejected at +100 ppm)
+ *   - Excl   48 ms 48/96/192k:               16ms x Q2 (62.5 Hz)
+ *   - Excl   50 ms (foobar 100 ms buf):      16ms x Q2 (62.5 Hz + Blk16)
+ *   - Excl   64 ms 44.1k (2822f)/48k/96k:    16ms x Q3 (62.5 Hz + Blk16)
+ *   - Excl   64 ms 192k (12288f):            16ms x Q2 (+81.4 ppm cliff safely protected)
+ *   - Push  160 ms (P=80 ms, notif=0):       16ms x Q3 (+500 ppm + Blk16)
  *
  * isPacketMode:
  *   - 0U: Non-packet WaveRT stream (WASAPI Exclusive Event-Driven or Push)
  *   - 1U: Packet-based WaveRT stream (WASAPI Shared via SetWritePacket -> force Preroll=0)
- *   - 2U: Legacy auto-detect (conservative: treat notif>=2 && periodMs<20 as Shared)
+ *   - 2U: Legacy auto-detect (conservative: treat notif>=2 && periodMsRound<20 as Shared)
  */
 static __inline void NuddcTuningApplyClampForWasapiEx(
     NUDDC_TUNING_PARAMS* p,
@@ -581,13 +680,12 @@ static __inline void NuddcTuningApplyClampForWasapiEx(
     uint32_t isPacketMode)
 {
     uint32_t periodFrames;
-    uint32_t periodMs;
-    uint32_t maxSafeInFlightMs;
+    uint32_t periodMsRound;
+    uint32_t effPacketMode;
     uint32_t effUrb;
     uint32_t effQueue;
     uint32_t origEffUrb;
     uint32_t origEffQueue;
-    uint32_t lateness;
 
     if (p == NULL) {
         return;
@@ -606,27 +704,26 @@ static __inline void NuddcTuningApplyClampForWasapiEx(
         periodFrames = waveRtBufferFrames / 2U;
     }
 
-    periodMs          = (uint32_t)(((uint64_t)periodFrames * 1000ULL) / (uint64_t)sampleRateHz);
-    maxSafeInFlightMs = NuddcCalcWasapiMaxSafeInFlightMs(periodMs);
+    periodMsRound = NuddcCalcWasapiPeriodMsRound(sampleRateHz, periodFrames);
+    effPacketMode = (isPacketMode == 1U ||
+                     (isPacketMode >= 2U && notificationCount >= 2U && periodMsRound < 20U))
+                  ? 1U : 0U;
 
-    effUrb       = p->EffectiveUrbMs;
-    effQueue     = p->EffectiveQueueCount;
-    origEffUrb   = effUrb;
-    origEffQueue = effQueue;
+    origEffUrb   = p->EffectiveUrbMs;
+    origEffQueue = p->EffectiveQueueCount;
+    effUrb       = origEffUrb;
+    effQueue     = origEffQueue;
 
-    /* Preserve larger URB granularity where possible while accounting for exact beat lateness */
-    while (effUrb > NUDDC_MIN_URB_MS) {
-        lateness = NuddcCalcWasapiLatenessMs(periodMs, notificationCount, effUrb);
-        if ((effUrb * NUDDC_MIN_QUEUE_COUNT) + lateness <= maxSafeInFlightMs) {
-            break;
-        }
-        effUrb >>= 1;
-    }
-    lateness = NuddcCalcWasapiLatenessMs(periodMs, notificationCount, effUrb);
-    while (effQueue > NUDDC_MIN_QUEUE_COUNT &&
-           ((effUrb * effQueue) + lateness) > maxSafeInFlightMs) {
-        effQueue--;
-    }
+    NuddcCalcWasapiSafeUrbQueue(
+        sampleRateHz,
+        periodFrames,
+        notificationCount,
+        effPacketMode,
+        origEffUrb,
+        origEffQueue,
+        &effUrb,
+        &effQueue
+    );
 
     if (effUrb != origEffUrb || effQueue != origEffQueue) {
         p->EffectiveUrbMs      = effUrb;
@@ -646,22 +743,24 @@ static __inline void NuddcTuningApplyClampForWasapiEx(
     }
 
     /*
-     * Enforce WASAPI RateChangePrerollMs safety:
-     *   - WASAPI Shared Packet-based (isPacketMode==1) or short RAW (<8 ms) or legacy auto (<20 ms):
-     *     force 0 ms so audiodg.exe is never starved of packet notification events.
-     *   - WASAPI Exclusive Event-Driven 8..19 ms (isPacketMode==0): cap to 2 * periodMs
-     *     (8 ms -> up to 16 ms, 16 ms -> up to 32 ms) so DAC PLL locks click-free on rate change
-     *     without approaching client event timeouts.
-     *   - WASAPI Exclusive >= 20 ms or Push/single-notif: cap to <= 200 ms.
+     * Enforce continuous WASAPI RateChangePrerollMs safety using periodMsRound:
+     *   - WASAPI Shared Packet-based (isPacketMode==1), short RAW (<8 ms), or legacy auto (<20 ms):
+     *     force 0 ms so audiodg.exe / tight RAW hosts are never starved of notification events.
+     *   - WASAPI Exclusive Event-Driven >= 8 ms (isPacketMode==0): continuous cap
+     *     min(200, periodMsRound * 2) (fixes 44.1k 8ms 352f -> 0ms drop and 19->20ms jump).
+     *   - Push / single-notification (notificationCount < 2): cap to <= 200 ms.
      */
     {
         uint32_t maxWasapiPrerollMs;
-        if (isPacketMode == 1U ||
-            (notificationCount >= 2U && periodMs < 8U) ||
-            (isPacketMode >= 2U && notificationCount >= 2U && periodMs < 20U)) {
+        if (effPacketMode != 0U ||
+            (notificationCount >= 2U && periodMsRound < 8U)) {
             maxWasapiPrerollMs = 0U;
-        } else if (notificationCount >= 2U && periodMs < 20U) {
-            maxWasapiPrerollMs = periodMs * 2U;
+        } else if (notificationCount >= 2U) {
+            if (periodMsRound >= (NUDDC_MAX_WASAPI_EXCL_PREROLL_MS / 2U)) {
+                maxWasapiPrerollMs = NUDDC_MAX_WASAPI_EXCL_PREROLL_MS;
+            } else {
+                maxWasapiPrerollMs = periodMsRound * 2U;
+            }
         } else {
             maxWasapiPrerollMs = NUDDC_MAX_WASAPI_EXCL_PREROLL_MS;
         }
@@ -764,8 +863,7 @@ static __inline uint32_t NuddcCalcCompactAsioRingCap(
     uint32_t asioBufFrames,
     uint32_t batchMult)
 {
-    uint32_t effBatch       = (batchMult >= 1U && batchMult <= 8U) ? batchMult : 1U;
-    uint32_t liveBatch      = (effBatch < 8U) ? 8U : effBatch;
+    const uint32_t liveBatch = 8U;
     uint32_t maxUrbMs       = (rateHz >= 705600U) ? 1U : (rateHz >= 352800U) ? 4U : 16U;
     uint32_t maxQ           = (rateHz >= 352800U) ? 4U : 6U;
     uint32_t maxFramesPerMs = (rateHz + 999U) / 1000U;
@@ -777,6 +875,8 @@ static __inline uint32_t NuddcCalcCompactAsioRingCap(
     uint32_t twoTarget      = 2U * maxTargetFill;
     uint32_t minNeeded      = (fourBuf > twoTarget) ? fourBuf : twoTarget;
     uint32_t cap            = 16384U;
+
+    (void)batchMult;
 
     while (cap < minNeeded && cap < NUDDC_RING_CAPACITY_FRAMES) {
         cap <<= 1;
@@ -996,6 +1096,7 @@ static __inline void NuddcPacingInit(
     s->Reserved0[0]             = 0U;
     s->Reserved0[1]             = 0U;
     s->Reserved0[2]             = 0U;
+    s->ReservedTailPad          = 0ULL;
 
     s->FeedbackValidCount         = 0ULL;
     s->FeedbackInvalidCount       = 0U;
@@ -1185,6 +1286,51 @@ NUDDC_FORCEINLINE int32_t NuddcScaleS32ByQ30(int32_t sample, uint32_t gainQ30)
     return (int32_t)(((int64_t)sample * (int64_t)gainQ30) >> 30);
 }
 
+/*
+ * 0-DIV exact fixed-point division helper: round((dSum * 2^32) / cnt) for cnt in [1..16].
+ * Uses 64-bit precomputed reciprocals round(2^64 / cnt) with 32x64 split multiply and
+ * power-of-2 index masking ((cnt - 1U) & 15U): 0 ULP error for |dSum| < 429,496,729
+ * (>850x worst-case 768 kHz +/-5000 ppm x 16), 0 overflow, 0 div/idiv, 0 XMM, 0 lfence.
+ */
+NUDDC_FORCEINLINE int64_t NuddcDivSmallToQ32(int64_t dSum, uint32_t cnt)
+{
+    static const uint64_t kRecip64[16] = {
+        0x0000000000000000ULL, /*  1 (handled directly below) */
+        0x8000000000000000ULL, /*  2: round(2^64 /  2) */
+        0x5555555555555555ULL, /*  3: round(2^64 /  3) */
+        0x4000000000000000ULL, /*  4: round(2^64 /  4) */
+        0x3333333333333333ULL, /*  5: round(2^64 /  5) */
+        0x2AAAAAAAAAAAAAABULL, /*  6: round(2^64 /  6) */
+        0x2492492492492492ULL, /*  7: round(2^64 /  7) */
+        0x2000000000000000ULL, /*  8: round(2^64 /  8) */
+        0x1C71C71C71C71C72ULL, /*  9: round(2^64 /  9) */
+        0x199999999999999AULL, /* 10: round(2^64 / 10) */
+        0x1745D1745D1745D1ULL, /* 11: round(2^64 / 11) */
+        0x1555555555555555ULL, /* 12: round(2^64 / 12) */
+        0x13B13B13B13B13B1ULL, /* 13: round(2^64 / 13) */
+        0x1249249249249249ULL, /* 14: round(2^64 / 14) */
+        0x1111111111111111ULL, /* 15: round(2^64 / 15) */
+        0x1000000000000000ULL  /* 16: round(2^64 / 16) */
+    };
+    uint64_t signMask;
+    uint64_t mag;
+    uint64_t recip;
+    uint64_t pHi;
+    uint64_t pLo;
+    uint64_t q;
+
+    if (cnt <= 1U) {
+        return (int64_t)((uint64_t)dSum << 32);
+    }
+    signMask = (uint64_t)(dSum >> 63);
+    mag      = ((uint64_t)dSum ^ signMask) - signMask;
+    recip    = kRecip64[(cnt - 1U) & 15U];
+    pHi      = mag * (recip >> 32);
+    pLo      = mag * (recip & 0xFFFFFFFFULL);
+    q        = pHi + ((pLo + 0x80000000ULL) >> 32);
+    return (int64_t)((q ^ signMask) - signMask);
+}
+
 static __inline void NuddcPacingResetIntervalStats(NUDDC_PACING_STATE* s)
 {
     if (s == NULL) {
@@ -1223,21 +1369,36 @@ NUDDC_NOINLINE_KM void NuddcPacingSnapAndRecapture(
     s->CrystalLocked            = 0U;
     s->CrystalStableCount       = 0U;
     s->EffectiveActiveShiftK    = (uint8_t)effectiveIirShiftK;
-    if (resetHist != 0U) {
+    if (resetHist != 0U || s->CaptureRemaining > 0U) {
         s->FbHist16_16[0] = fb16_16;
         s->FbHistCount    = 1U;
         s->FbHistPos      = 1U;
     }
 }
 
-/* Cold startup helper: equal-weight arithmetic mean Capture + sample #0 glitch guard */
+/*
+ * Cold startup helper: 0-DIV 3-point Med3-Hampel Inlier Mean Capture (+0 B struct growth).
+ *   - Sample #0: store s0 in FbHist16_16[0].
+ *   - Sample #1: within +/-100 ppm -> 0-DIV 2-pt mean; >100 ppm -> if final sample (cfg==2)
+ *     pick closer to nominal + sanitize history, else retain (s0, s1) for Sample #2 gate.
+ *   - Sample #2: Med3 outlier gate + 0-DIV arithmetic mean of all inliers (|si - med| <= 100 ppm):
+ *     3 inliers => 0.000% normal degradation; 2 inliers => 0.0000 ppm residue for #0/#1/#2 spike.
+ *   - Sample #3+: accept within +/-100 ppm of clean anchor via 0-DIV running mean, else reject.
+ *   - Mandatory history sanitize whenever any spike is rejected prevents Hampel window leakage.
+ */
 NUDDC_NOINLINE_KM void NuddcPacingCaptureStep(
     NUDDC_PACING_STATE* s,
     uint32_t fb16_16,
     int64_t fb16_48,
     uint32_t effectiveIirShiftK)
 {
+    uint8_t  sanitizeAll = 0U;
+    uint32_t sanitizeVal = fb16_16;
+
     if (s->FirstFeedbackApplied == 0U || s->CaptureCount == 0U) {
+        s->FbHist16_16[0]       = fb16_16;
+        s->FbHistCount          = 1U;
+        s->FbHistPos            = 1U;
         s->CaptureSum16_16      = (uint64_t)fb16_16;
         s->CaptureCount         = 1U;
         s->CaptureGlitchGuarded = 0U;
@@ -1245,41 +1406,148 @@ NUDDC_NOINLINE_KM void NuddcPacingCaptureStep(
         s->Rate16_48            = fb16_48;
         s->FastMon_16_48        = fb16_48;
         s->FirstFeedbackApplied = 1U;
-    } else {
-        if (s->CaptureCount == 1U && s->CaptureGlitchGuarded == 0U) {
-            int64_t prev0_16_48 = (int64_t)(s->CaptureSum16_16 << 32);
-            int64_t diff0       = fb16_48 - prev0_16_48;
-            int64_t absDiff0    = (diff0 >= 0) ? diff0 : -diff0;
+    } else if (s->CaptureGlitchGuarded == 0U) {
+        /* Sample #1 */
+        uint32_t s0       = s->FbHist16_16[0];
+        int64_t  s0_48    = (int64_t)(((uint64_t)s0) << 32);
+        int64_t  diff01   = fb16_48 - s0_48;
+        int64_t  absDiff  = (diff01 >= 0) ? diff01 : -diff01;
+
+        s->FbHist16_16[1] = fb16_16;
+        s->FbHistCount    = 2U;
+        s->FbHistPos      = 2U;
+
+        if (absDiff <= s->CaptureGlitchThresh16_48) {
+            int64_t dSum      = (int64_t)(uint64_t)fb16_16 - (int64_t)(uint64_t)s0;
+            int64_t mean16_48 = s0_48 + NuddcDivSmallToQ32(dSum, 2U);
+
+            s->CaptureSum16_16      = (uint64_t)s0 + (uint64_t)fb16_16;
+            s->CaptureCount         = 2U;
             s->CaptureGlitchGuarded = 1U;
-            if (absDiff0 > s->CaptureGlitchThresh16_48) {
-                /* Discard partial-SOF startup glitch sample #0 with zero residue */
-                s->CaptureSum16_16 = (uint64_t)fb16_16;
-                s->CaptureCount    = 1U;
-                s->FbHist16_16[0]  = fb16_16;
-                s->FbHistCount     = 1U;
-                s->FbHistPos       = 1U;
+            s->Stage1_16_48         = mean16_48;
+            s->Rate16_48            = mean16_48;
+            s->FastMon_16_48        = mean16_48;
+        } else {
+            uint32_t nom     = s->Nominal16_16;
+            uint32_t dist0   = (s0 >= nom) ? (s0 - nom) : (nom - s0);
+            uint32_t dist1   = (fb16_16 >= nom) ? (fb16_16 - nom) : (nom - fb16_16);
+            uint32_t clean16 = (dist1 <= dist0) ? fb16_16 : s0;
+            int64_t  clean48 = (int64_t)(((uint64_t)clean16) << 32);
+
+            s->Stage1_16_48  = clean48;
+            s->Rate16_48     = clean48;
+            s->FastMon_16_48 = clean48;
+
+            if (s->CaptureRemaining <= 1U) {
+                /* CaptureFramesConfig == 2 final sample: commit closer-to-nominal + sanitize */
+                s->CaptureSum16_16      = (uint64_t)clean16;
+                s->CaptureCount         = 1U;
+                s->CaptureGlitchGuarded = 2U;
+                sanitizeAll             = 1U;
+                sanitizeVal             = clean16;
             } else {
+                /* Retain (s0, s1) in FbHist16_16[0..1] for Sample #2 Med3-Hampel adjudication */
+                s->CaptureGlitchGuarded = 1U;
+            }
+        }
+    } else if (s->CaptureGlitchGuarded == 1U) {
+        /* Sample #2: 3-point Med3-Hampel Inlier Mean (scalar unrolled => 0 /GS) */
+        uint32_t s0        = s->FbHist16_16[0];
+        uint32_t s1        = s->FbHist16_16[1];
+        uint32_t s2        = fb16_16;
+        uint32_t med       = NuddcMedian3U32(s0, s1, s2);
+        int64_t  med48     = (int64_t)(((uint64_t)med) << 32);
+        int64_t  thr48     = s->CaptureGlitchThresh16_48;
+        uint64_t inlierSum = 0ULL;
+        int64_t  dSum      = 0LL;
+        uint32_t inlierCnt = 0U;
+        int64_t  mean16_48;
+        int64_t  d;
+        int64_t  ad;
+
+        d  = (int64_t)(((uint64_t)s0) << 32) - med48;
+        ad = (d >= 0) ? d : -d;
+        if (ad <= thr48) {
+            inlierSum += (uint64_t)s0;
+            dSum      += (int64_t)(uint64_t)s0 - (int64_t)(uint64_t)med;
+            inlierCnt++;
+        }
+
+        d  = (int64_t)(((uint64_t)s1) << 32) - med48;
+        ad = (d >= 0) ? d : -d;
+        if (ad <= thr48) {
+            inlierSum += (uint64_t)s1;
+            dSum      += (int64_t)(uint64_t)s1 - (int64_t)(uint64_t)med;
+            inlierCnt++;
+        }
+
+        d  = fb16_48 - med48;
+        ad = (d >= 0) ? d : -d;
+        if (ad <= thr48) {
+            inlierSum += (uint64_t)s2;
+            dSum      += (int64_t)(uint64_t)s2 - (int64_t)(uint64_t)med;
+            inlierCnt++;
+        }
+
+        if (inlierCnt == 0U) {
+            inlierSum = (uint64_t)med;
+            dSum      = 0LL;
+            inlierCnt = 1U;
+        }
+
+        mean16_48               = med48 + NuddcDivSmallToQ32(dSum, inlierCnt);
+        s->CaptureSum16_16      = inlierSum;
+        s->CaptureCount         = (uint8_t)inlierCnt;
+        s->CaptureGlitchGuarded = 2U;
+        s->Stage1_16_48         = mean16_48;
+        s->Rate16_48            = mean16_48;
+        s->FastMon_16_48        = mean16_48;
+
+        if (inlierCnt < 3U) {
+            sanitizeAll = 1U;
+            sanitizeVal = (uint32_t)((mean16_48 + 0x80000000LL) >> 32);
+        }
+    } else {
+        /* Sample #3+ (CaptureFramesConfig >= 4): validate against clean Rate16_48 anchor */
+        int64_t diff   = fb16_48 - s->Rate16_48;
+        int64_t absDif = (diff >= 0) ? diff : -diff;
+
+        if (absDif > s->CaptureGlitchThresh16_48) {
+            /* Reject spike and sanitize history so it cannot leak into steady Hampel gate */
+            sanitizeAll = 1U;
+            sanitizeVal = (uint32_t)((s->Rate16_48 + 0x80000000LL) >> 32);
+        } else {
+            uint32_t base = s->Nominal16_16;
+            int64_t  dSum;
+            int64_t  mean16_48;
+
+            if (s->CaptureCount < (uint8_t)NUDDC_MAX_CAPTURE_FRAMES) {
                 s->CaptureSum16_16 += (uint64_t)fb16_16;
                 s->CaptureCount++;
             }
-        } else {
-            s->CaptureSum16_16 += (uint64_t)fb16_16;
-            s->CaptureCount++;
-        }
-
-        {
-            uint64_t cnt      = (uint64_t)s->CaptureCount;
-            uint64_t q        = s->CaptureSum16_16 / cnt;
-            uint64_t r        = s->CaptureSum16_16 % cnt;
-            int64_t  mean16_48 = (int64_t)((q << 32) + (((r << 32) + (cnt / 2ULL)) / cnt));
-            s->Stage1_16_48   = mean16_48;
-            s->Rate16_48      = mean16_48;
-            s->FastMon_16_48  = mean16_48;
+            dSum      = (int64_t)s->CaptureSum16_16 -
+                        ((int64_t)(uint64_t)s->CaptureCount * (int64_t)(uint64_t)base);
+            mean16_48 = (int64_t)(((uint64_t)base) << 32) +
+                        NuddcDivSmallToQ32(dSum, (uint32_t)s->CaptureCount);
+            s->Stage1_16_48  = mean16_48;
+            s->Rate16_48     = mean16_48;
+            s->FastMon_16_48 = mean16_48;
         }
     }
+
+    if (sanitizeAll != 0U) {
+        s->FbHist16_16[0] = sanitizeVal;
+        s->FbHist16_16[1] = sanitizeVal;
+        s->FbHist16_16[2] = sanitizeVal;
+        s->FbHistCount    = 3U;
+        s->FbHistPos      = 0U;
+    }
+
     s->Rate32_32                = (uint64_t)((s->Rate16_48 + 0x8000LL) >> 16);
     s->RateDot16_48             = 0LL;
-    s->CaptureRemaining--;
+    if (s->CaptureRemaining > 0U) {
+        s->CaptureRemaining--;
+    }
     s->ConsecutiveLargeDevCount = 0U;
     s->LargeDevSign             = 0;
     s->CrystalLocked            = 0U;
@@ -1290,7 +1558,7 @@ NUDDC_NOINLINE_KM void NuddcPacingCaptureStep(
 /*
  * Two-stage Capture + Q16.48 Feedback filter (pure 64-bit integer, zero FPU).
  * - 2-sample PpmCache seed verification (>45 ppm same-sign rejects stale seed in 32 ms).
- * - Equal-weight arithmetic mean during Capture + sample #0 (>100 ppm) glitch discard.
+ * - 0-DIV 3-point Med3-Hampel Inlier Mean Capture (+/-100 ppm startup glitch immunity + history sanitize).
  * - Same-sign 3-consecutive (>244 ppm) Auto-Recapture (immune to alternating bipolar spikes).
  * - filterMode == NUDDC_FB_FILTER_ULTRAPURE_2:
  *     Zero-bias Hampel 3-point spike gate (passes raw fb16_16 on accept -> 0 DC bias),
@@ -1331,7 +1599,7 @@ static __inline int NuddcPacingUpdateFeedbackEx(
         effectiveIirShiftK = NUDDC_MAX_IIR_SHIFT_K;
     }
 
-    fb16_48 = ((int64_t)(uint64_t)fb16_16) << 32;
+    fb16_48 = (int64_t)(((uint64_t)fb16_16) << 32);
 
     /* Always push valid-range sample into 3-point history so Hampel gate & live switching stay warm */
     s->FbHist16_16[s->FbHistPos] = fb16_16;
@@ -1379,7 +1647,7 @@ static __inline int NuddcPacingUpdateFeedbackEx(
     if (seedRejectedNow != 0U) {
         /* Already snapped & re-entered Capture above; proceed to accepted telemetry */
     } else if (s->CaptureRemaining > 0U) {
-        /* 2. Equal-weight arithmetic mean Capture + sample #0 (>100 ppm) startup glitch guard */
+        /* 2. 0-DIV 3-point Med3-Hampel Inlier Mean Capture (+/-100 ppm startup glitch guard) */
         NuddcPacingCaptureStep(s, fb16_16, fb16_48, effectiveIirShiftK);
     } else if (filterMode == NUDDC_FB_FILTER_ULTRAPURE_2) {
         /* 3. Steady-state same-sign Auto-Recapture check (>244 ppm for 3 consecutive same-sign) */

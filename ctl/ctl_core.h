@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "nuddc_abi.h"
 
@@ -28,7 +29,7 @@ struct CleanupScopeGuard final {
     CleanupScopeGuard& operator=(const CleanupScopeGuard&) = delete;
 };
 
-/* Lightweight Win32 SetupDi + DeviceIoControl client for concurrent CLI control. */
+/* Lightweight Win32 CfgMgr32 + DeviceIoControl client for concurrent CLI control. */
 class NuddcClient {
 public:
     NuddcClient() = default;
@@ -121,7 +122,7 @@ enum class TuningPreset {
     UltraQuiet,
     Balanced,
     LowLatency,
-    V334Like
+    Compat
 };
 
 bool ParseTuningPreset(const std::string& text, TuningPreset& outPreset);
@@ -170,7 +171,7 @@ KernelIoctlProbeResult ClassifyKernelIoctlProbes(bool leaseProbeOk,
 
 enum class TelemetryModeDiagStatus {
     SilentOrLeased,
-    IntentionalV334Preset,
+    IntentionalCompatPreset,
     UnexpectedLatchedFull
 };
 
@@ -181,7 +182,28 @@ struct TelemetryModeDiagResult {
     std::string             message;
 };
 
-bool IsV334LikePresetTuning(const NUDDC_TUNING_PARAMS& tuning) noexcept;
+bool IsCompatPresetTuning(const NUDDC_TUNING_PARAMS& tuning) noexcept;
 TelemetryModeDiagResult ClassifyTelemetryModeDiag(const NUDDC_TUNING_PARAMS& tuning);
+
+/* [S-1] CfgMgr32 Multi-SZ / USB Device-ID list safety limits & pure parsers. */
+inline constexpr ULONG    kCmMaxListChars   = 1048576UL; /* 1M UTF-16 code units = 2 MiB */
+inline constexpr uint32_t kCmListMaxRetries = 4U;
+
+bool IsCmListSizeValid(ULONG listChars) noexcept;
+bool ParseMultiSzListW(const wchar_t* multiSz,
+                       size_t bufferChars,
+                       std::vector<std::wstring>& outEntries);
+bool SelectMultiSzEntryW(const wchar_t* multiSz,
+                         size_t bufferChars,
+                         uint32_t targetIndex,
+                         std::wstring& outEntry);
+bool IsNuDdcParentUsbDeviceIdW(const std::wstring& deviceId) noexcept;
+bool CollectNuDdcParentUsbDeviceIdsW(const wchar_t* multiSz,
+                                     size_t bufferChars,
+                                     std::vector<std::wstring>& outDeviceIds);
+std::string FormatMissingInterfaceDiagnosis(uint32_t deviceIndex,
+                                            bool foundPresentUsbDevice,
+                                            const std::string& serviceName);
+bool EnumeratePresentUsbDeviceIdsW(std::vector<wchar_t>& outMultiSz, ULONG& outChars);
 
 }  // namespace nuddc

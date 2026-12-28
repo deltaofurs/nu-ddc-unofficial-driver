@@ -24,7 +24,6 @@ CMiniportWaveRTStream::CMiniportWaveRTStream(
     , m_BusSetWritePacket(NULL)
     , m_pDeviceRemoved(NULL)
     , m_SampleRateHz(0UL)
-    , m_ContainerBitsPerSample(32UL)
     , m_FrameStrideBytes(NUDDC_FRAME_STRIDE_BYTES)
     , m_ValidBitsPerSample(32UL)
     , m_State(KSSTATE_STOP)
@@ -35,8 +34,6 @@ CMiniportWaveRTStream::CMiniportWaveRTStream(
     , m_NotifyEventCount(0UL)
     , m_KernelVa(NULL)
     , m_AllocBytes(0)
-    , m_ActualBytes(0UL)
-    , m_NotificationCount(0UL)
     , m_PortMdl(NULL)
     , m_DmaMdl(NULL)
     , m_IsContiguous(FALSE)
@@ -183,7 +180,6 @@ CMiniportWaveRTStream::Init(
     m_BusSetWritePacket      = fastBus.SetWritePacket;
     m_pDeviceRemoved         = fastBus.DeviceRemovedFlag;
     m_SampleRateHz           = SampleRateHz;
-    m_ContainerBitsPerSample = ContainerBitsPerSample;
     m_FrameStrideBytes       = (ContainerBitsPerSample / 8UL) * NUDDC_CHANNELS;
     m_ValidBitsPerSample     = ValidBitsPerSample;
     m_State                  = KSSTATE_STOP;
@@ -195,7 +191,7 @@ CMiniportWaveRTStream::Init(
     m_RegisteredWithAdapter = TRUE;
 
     NUDDC_KS_LOG_INFO("CMiniportWaveRTStream::Init OK (Rate=%u Container=%u ValidBits=%u Stride=%u Handle=%p)",
-        m_SampleRateHz, m_ContainerBitsPerSample, m_ValidBitsPerSample, m_FrameStrideBytes, m_StreamHandle);
+        m_SampleRateHz, ContainerBitsPerSample, m_ValidBitsPerSample, m_FrameStrideBytes, m_StreamHandle);
     return STATUS_SUCCESS;
 }
 
@@ -501,8 +497,6 @@ CMiniportWaveRTStream::AllocateBufferInternal(
 
     m_KernelVa          = kernelVa;
     m_AllocBytes        = allocBytes;
-    m_ActualBytes       = actualBytes;
-    m_NotificationCount = NotificationCount;
     m_PortMdl           = portMdl;
     m_DmaMdl            = dmaMdl;
     m_IsContiguous      = isContiguous;
@@ -582,8 +576,6 @@ CMiniportWaveRTStream::FreeBufferInternal()
     }
 
     m_AllocBytes        = 0;
-    m_ActualBytes       = 0UL;
-    m_NotificationCount = 0UL;
     m_IsContiguous      = FALSE;
 }
 
@@ -700,6 +692,9 @@ CMiniportWaveRTStream::GetClockRegister(
     return STATUS_NOT_SUPPORTED;
 }
 
+#ifndef DBG
+#pragma optimize("t", on)
+#endif
 __declspec(safebuffers)
 STDMETHODIMP_(NTSTATUS)
 CMiniportWaveRTStream::GetPosition(
@@ -743,6 +738,9 @@ CMiniportWaveRTStream::GetPosition(
     Position->WriteOffset = ksPos.WriteByteOffset;
     return STATUS_SUCCESS;
 }
+#ifndef DBG
+#pragma optimize("", on)
+#endif
 
 #pragma code_seg("PAGE")
 
@@ -777,7 +775,6 @@ CMiniportWaveRTStream::SetFormat(
         return STATUS_INVALID_DEVICE_STATE;
     }
     m_SampleRateHz           = rateHz;
-    m_ContainerBitsPerSample = containerBits;
     m_FrameStrideBytes       = newStride;
     m_ValidBitsPerSample     = validBits;
     m_Adapter->ReleaseStreamLock();
@@ -1041,6 +1038,9 @@ CMiniportWaveRTStream::UnregisterNotificationEvent(
     return m_Adapter->UnregisterNotifyEvent(m_StreamHandle, NotificationEvent);
 }
 
+#ifndef DBG
+#pragma optimize("t", on)
+#endif
 STDMETHODIMP_(NTSTATUS)
 CMiniportWaveRTStream::SetWritePacket(
     _In_ ULONG PacketNumber,
@@ -1152,3 +1152,6 @@ CMiniportWaveRTStream::GetPacketCount(
     *pPacketCount = static_cast<ULONG>(ksPos.CompletedPackets);
     return STATUS_SUCCESS;
 }
+#ifndef DBG
+#pragma optimize("", on)
+#endif

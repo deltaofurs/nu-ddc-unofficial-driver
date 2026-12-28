@@ -68,22 +68,6 @@ operator new(
     return ExAllocatePool2(PoolFlags, (Size > 0) ? Size : 1, Tag);
 }
 
-void* __cdecl
-operator new(
-    _In_ size_t    Size,
-    _In_ POOL_TYPE PoolType,
-    _In_ ULONG     Tag
-)
-{
-    POOL_FLAGS flags = POOL_FLAG_NON_PAGED;
-    if (PoolType == PagedPool ||
-        PoolType == PagedPoolSession ||
-        PoolType == PagedPoolCacheAligned) {
-        flags = POOL_FLAG_PAGED;
-    }
-    return ExAllocatePool2(flags, (Size > 0) ? Size : 1, Tag);
-}
-
 /*
  * Note: unsized `void __cdecl operator delete(void*)` is already defined in
  * WDK stdunk.lib(stdunk.obj) as `if (Ptr != NULL) ExFreePool(Ptr);`.
@@ -110,19 +94,6 @@ operator delete(
 ) noexcept
 {
     UNREFERENCED_PARAMETER(PoolFlags);
-    if (Ptr != NULL) {
-        ExFreePoolWithTag(Ptr, Tag);
-    }
-}
-
-void __cdecl
-operator delete(
-    _In_opt_ void*     Ptr,
-    _In_     POOL_TYPE PoolType,
-    _In_     ULONG     Tag
-) noexcept
-{
-    UNREFERENCED_PARAMETER(PoolType);
     if (Ptr != NULL) {
         ExFreePoolWithTag(Ptr, Tag);
     }

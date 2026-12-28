@@ -6,7 +6,10 @@
 #include "class_factory.h"
 
 #include <objbase.h>
-#include <setupapi.h>
+#pragma warning(push)
+#pragma warning(disable : 4201)
+#include <cfgmgr32.h>
+#pragma warning(pop)
 
 #include <algorithm>
 #include <cstdarg>
@@ -33,7 +36,7 @@ constexpr SIZE_T    kShmWsHeadroomBytes   = static_cast<SIZE_T>(256U) * 1024U;
 constexpr char      kWasapiBusyErrorMsg[] =
     "NU-DDC is in use by WASAPI (stop Spotify/Browser/WASAPI playback first)";
 
-bool DeviceIoControlRetryBusy(HANDLE hDevice,
+__declspec(noinline) bool DeviceIoControlRetryBusy(HANDLE hDevice,
                               DWORD ioControlCode,
                               void* inBuf,
                               DWORD inBufSize,
@@ -105,6 +108,13 @@ constexpr SupportedRateEntry kSupportedRatesV1[] = {
 
 constexpr wchar_t kUserConfigRegSubKey[]      = L"Software\\NuddcUnofficial";
 constexpr wchar_t kUserConfigPrefBufValue[]   = L"PreferredBufferFrames";
+
+bool QueryNoMmcssDedicatedCoreOptIn() noexcept
+{
+    // HKCU\Software\NuddcUnofficial is not WoW64-redirected, so 64-bit GUI,
+    // x64 nuddc_asio64.dll, and x86 nuddc_asio32.dll share this opt-in without UAC.
+    return QueryNoMmcssDedicatedCoreOptInFromSubKey(kUserConfigRegSubKey);
+}
 
 uint32_t ReadPreferredBufferRegRaw() noexcept
 {
@@ -310,6 +320,40 @@ public:
 
 private:
     CRITICAL_SECTION& m_cs;
+};
+
+class ScopedModuleHandle final {
+public:
+    explicit ScopedModuleHandle(HMODULE hMod) noexcept : m_hMod(hMod) {}
+    ~ScopedModuleHandle() noexcept
+    {
+        if (m_hMod != nullptr) {
+            FreeLibrary(m_hMod);
+        }
+    }
+    ScopedModuleHandle(const ScopedModuleHandle&) = delete;
+    ScopedModuleHandle& operator=(const ScopedModuleHandle&) = delete;
+
+    HMODULE Get() const noexcept { return m_hMod; }
+
+private:
+    HMODULE m_hMod = nullptr;
+};
+
+class ScopedProcessHeapAlloc final {
+public:
+    explicit ScopedProcessHeapAlloc(void* ptr) noexcept : m_ptr(ptr) {}
+    ~ScopedProcessHeapAlloc() noexcept
+    {
+        if (m_ptr != nullptr) {
+            HeapFree(GetProcessHeap(), 0, m_ptr);
+        }
+    }
+    ScopedProcessHeapAlloc(const ScopedProcessHeapAlloc&) = delete;
+    ScopedProcessHeapAlloc& operator=(const ScopedProcessHeapAlloc&) = delete;
+
+private:
+    void* m_ptr = nullptr;
 };
 
 struct ResetNotifierContext {
@@ -1000,83 +1044,115 @@ bool NuddcAsioDriver::EnumerateDevicePath() noexcept
 {
     m_devicePath[0] = L'\0';
 
-    static constexpr GUID kDevInterfaceGuid = NUDDC_DEVINTERFACE_GUID_INIT;
-    HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kDevInterfaceGuid,
-                                             nullptr,
-                                             nullptr,
-                                             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (hDevInfo == INVALID_HANDLE_VALUE) {
-        SetErrorMessage("SetupDiGetClassDevsW failed (err=%lu)", GetLastError());
+    // Dynamically load cfgmgr32.dll strictly from System32 and release on all exit paths,
+    // eliminating static SETUPAPI.dll linkage and its transitive DLL/thread overhead.
+    ScopedModuleHandle cfgMgr(
+        LoadLibraryExW(L"cfgmgr32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+    if (cfgMgr.Get() == nullptr) {
+        SetErrorMessage("LoadLibraryExW(cfgmgr32.dll) failed (err=%lu)", GetLastError());
         return false;
     }
 
-    SP_DEVICE_INTERFACE_DATA ifData{};
-    ifData.cbSize = sizeof(ifData);
-    if (SetupDiEnumDeviceInterfaces(hDevInfo,
-                                    nullptr,
-                                    &kDevInterfaceGuid,
-                                    0U,
-                                    &ifData) == FALSE) {
-        const DWORD err = GetLastError();
-        SetupDiDestroyDeviceInfoList(hDevInfo);
-        SetErrorMessage("NU-DDC KMDF device not found (err=%lu)", err);
+    using FnCmGetDeviceInterfaceListSizeW = CONFIGRET(WINAPI*)(
+        PULONG pulLen,
+        LPGUID InterfaceClassGuid,
+        DEVINSTID_W pDeviceID,
+        ULONG ulFlags);
+    using FnCmGetDeviceInterfaceListW = CONFIGRET(WINAPI*)(
+        LPGUID InterfaceClassGuid,
+        DEVINSTID_W pDeviceID,
+        PZZWSTR Buffer,
+        ULONG BufferLen,
+        ULONG ulFlags);
+
+    const auto pGetListSize = reinterpret_cast<FnCmGetDeviceInterfaceListSizeW>(
+        GetProcAddress(cfgMgr.Get(), "CM_Get_Device_Interface_List_SizeW"));
+    const auto pGetList = reinterpret_cast<FnCmGetDeviceInterfaceListW>(
+        GetProcAddress(cfgMgr.Get(), "CM_Get_Device_Interface_ListW"));
+    if (pGetListSize == nullptr || pGetList == nullptr) {
+        SetErrorMessage("cfgmgr32.dll missing CM_Get_Device_Interface_List*W exports");
         return false;
     }
 
-    DWORD requiredBytes = 0;
-    (void)SetupDiGetDeviceInterfaceDetailW(hDevInfo,
-                                           &ifData,
-                                           nullptr,
-                                           0U,
-                                           &requiredBytes,
-                                           nullptr);
-    const DWORD sizeErr = GetLastError();
-    if (sizeErr != ERROR_INSUFFICIENT_BUFFER ||
-        requiredBytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
-        SetupDiDestroyDeviceInfoList(hDevInfo);
-        SetErrorMessage("SetupDiGetDeviceInterfaceDetailW size query failed (err=%lu)", sizeErr);
-        return false;
-    }
+    GUID devInterfaceGuid = NUDDC_DEVINTERFACE_GUID_INIT;
+    wchar_t stackBuf[1024];
+    constexpr uint32_t kCmMaxBufferSmallRetries = 4U;
 
-    alignas(8) uint8_t stackBuf[1024];
-    uint8_t* detailMem = stackBuf;
-    bool heapAllocated = false;
-    if (requiredBytes > sizeof(stackBuf)) {
-        detailMem = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, requiredBytes));
-        if (detailMem == nullptr) {
-            SetupDiDestroyDeviceInfoList(hDevInfo);
-            SetErrorMessage("Out of memory enumerating NU-DDC device");
+    for (uint32_t attempt = 0U; attempt <= kCmMaxBufferSmallRetries; ++attempt) {
+        ULONG listChars = 0UL;
+        const CONFIGRET sizeCr = pGetListSize(&listChars,
+                                              &devInterfaceGuid,
+                                              nullptr,
+                                              CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (sizeCr != CR_SUCCESS) {
+            SetErrorMessage("CM_Get_Device_Interface_List_SizeW failed (cr=0x%08lX)",
+                            static_cast<unsigned long>(sizeCr));
             return false;
         }
-        heapAllocated = true;
-    }
-
-    auto* detail = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(detailMem);
-    detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-
-    bool ok = false;
-    if (SetupDiGetDeviceInterfaceDetailW(hDevInfo,
-                                         &ifData,
-                                         detail,
-                                         requiredBytes,
-                                         nullptr,
-                                         nullptr) == FALSE) {
-        SetErrorMessage("SetupDiGetDeviceInterfaceDetailW failed (err=%lu)", GetLastError());
-    } else {
-        const size_t pathLen = std::wcslen(detail->DevicePath);
-        if (pathLen > 0U && pathLen < _countof(m_devicePath)) {
-            std::memcpy(m_devicePath, detail->DevicePath, (pathLen + 1U) * sizeof(wchar_t));
-            ok = true;
-        } else {
-            SetErrorMessage("NU-DDC device path length invalid (%zu)", pathLen);
+        if (listChars <= 1UL) {
+            SetErrorMessage("NU-DDC KMDF device not found");
+            return false;
         }
+        if (listChars > kCmMaxListChars) {
+            SetErrorMessage("NU-DDC device interface list too large (%lu chars)",
+                            static_cast<unsigned long>(listChars));
+            return false;
+        }
+
+        wchar_t* listBuf = stackBuf;
+        wchar_t* heapBuf = nullptr;
+        if (listChars > static_cast<ULONG>(_countof(stackBuf))) {
+            heapBuf = static_cast<wchar_t*>(
+                HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(listChars) * sizeof(wchar_t)));
+            if (heapBuf == nullptr) {
+                SetErrorMessage("Out of memory enumerating NU-DDC device");
+                return false;
+            }
+            listBuf = heapBuf;
+        }
+        ScopedProcessHeapAlloc heapGuard(heapBuf);
+
+        // Pre-initialize front and tail sentinels before CM_Get_Device_Interface_ListW.
+        listBuf[0]               = L'\0';
+        listBuf[listChars - 1UL] = L'\0';
+
+        const CONFIGRET listCr = pGetList(&devInterfaceGuid,
+                                          nullptr,
+                                          listBuf,
+                                          listChars,
+                                          CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (listCr == CR_BUFFER_SMALL) {
+            continue;
+        }
+        if (listCr != CR_SUCCESS) {
+            SetErrorMessage("CM_Get_Device_Interface_ListW failed (cr=0x%08lX)",
+                            static_cast<unsigned long>(listCr));
+            return false;
+        }
+
+        // Explicit NUL termination guard against malformed/unterminated provider output.
+        if (listBuf[listChars - 1UL] != L'\0') {
+            listBuf[listChars - 1UL] = L'\0';
+            SetErrorMessage("NU-DDC device interface list missing NUL terminator");
+            return false;
+        }
+
+        if (SelectFirstDeviceInterfaceFromMultiSz(listBuf,
+                                                  static_cast<size_t>(listChars),
+                                                  m_devicePath,
+                                                  _countof(m_devicePath))) {
+            return true;
+        }
+        if (listBuf[0] == L'\0') {
+            SetErrorMessage("NU-DDC KMDF device not found");
+        } else {
+            SetErrorMessage("NU-DDC device interface path invalid");
+        }
+        return false;
     }
 
-    if (heapAllocated) {
-        HeapFree(GetProcessHeap(), 0, detailMem);
-    }
-    SetupDiDestroyDeviceInfoList(hDevInfo);
-    return ok;
+    SetErrorMessage("CM_Get_Device_Interface_ListW exhausted retries (CR_BUFFER_SMALL)");
+    return false;
 }
 
 bool NuddcAsioDriver::OpenDeviceHandle() noexcept
@@ -1192,6 +1268,20 @@ void NuddcAsioDriver::EnsureShmActiveRangeLocked(size_t desiredBytes) noexcept
         m_shmLockedBytes = newLockedBytes;
         ReleaseSRWLockExclusive(&m_shmLock);
     }
+}
+
+bool NuddcAsioDriver::IsShmActiveRangeFullyLocked() const noexcept
+{
+    if (m_shmBase == nullptr || m_shmTotalBytes == 0U || m_ringCapacityFrames == 0U) {
+        return false;
+    }
+    const size_t rawActiveBytes =
+        static_cast<size_t>(NUDDC_SHM_HEADER_BYTES) +
+        static_cast<size_t>(m_ringCapacityFrames) * static_cast<size_t>(NUDDC_FRAME_STRIDE_BYTES);
+    const size_t requiredBytes = (rawActiveBytes > m_shmTotalBytes)
+        ? m_shmTotalBytes
+        : rawActiveBytes;
+    return (requiredBytes >= NUDDC_SHM_HEADER_BYTES) && (m_shmLockedBytes >= requiredBytes);
 }
 
 void NuddcAsioDriver::CloseNotifyEvent() noexcept
@@ -1409,6 +1499,53 @@ bool NuddcAsioDriver::QueryStatsBestEffort(NUDDC_STATS_OUT& outStats) const noex
     return ok;
 }
 
+void NuddcAsioDriver::ApplyStatsTuningToCache(const NUDDC_STATS_OUT& stats,
+                                              uint32_t sampleRateHz,
+                                              uint32_t* outUrbMs,
+                                              uint32_t* outQueueCount) noexcept
+{
+    const uint32_t urbMs = ClampAsioUrbMsForRate(stats.CurrentTuning.UrbMs, sampleRateHz);
+    const uint32_t queue = ClampAsioQueueCountForRate(stats.CurrentTuning.UrbQueueCount, sampleRateHz);
+    const uint32_t batch = NUDDC_ASIO_BATCH_CODE_TO_MULT(
+        NUDDC_EXT_GET_BATCH_CODE(stats.CurrentTuning.ExtFlags));
+    m_cachedUrbMs.store(urbMs, std::memory_order_relaxed);
+    m_cachedQueueCount.store(queue, std::memory_order_relaxed);
+    m_cachedBatchMult.store(batch, std::memory_order_relaxed);
+    if (outUrbMs != nullptr) {
+        *outUrbMs = urbMs;
+    }
+    if (outQueueCount != nullptr) {
+        *outQueueCount = queue;
+    }
+}
+
+bool NuddcAsioDriver::SyncCachedTuningFromStats(uint32_t sampleRateHz,
+                                                bool clampCachedOnFailure,
+                                                uint32_t* outUrbMs,
+                                                uint32_t* outQueueCount) noexcept
+{
+    NUDDC_STATS_OUT stats{};
+    if (QueryStatsBestEffort(stats)) {
+        ApplyStatsTuningToCache(stats, sampleRateHz, outUrbMs, outQueueCount);
+        return true;
+    }
+    if (clampCachedOnFailure) {
+        const uint32_t urbMs = ClampAsioUrbMsForRate(
+            m_cachedUrbMs.load(std::memory_order_relaxed), sampleRateHz);
+        const uint32_t queue = ClampAsioQueueCountForRate(
+            m_cachedQueueCount.load(std::memory_order_relaxed), sampleRateHz);
+        m_cachedUrbMs.store(urbMs, std::memory_order_relaxed);
+        m_cachedQueueCount.store(queue, std::memory_order_relaxed);
+        if (outUrbMs != nullptr) {
+            *outUrbMs = urbMs;
+        }
+        if (outQueueCount != nullptr) {
+            *outQueueCount = queue;
+        }
+    }
+    return false;
+}
+
 bool NuddcAsioDriver::ApplyFormatToKernel(uint32_t sampleRateHz,
                                           uint32_t bufferFrames,
                                           DWORD* outLastError) noexcept
@@ -1510,25 +1647,7 @@ bool NuddcAsioDriver::ApplyFormatToKernel(uint32_t sampleRateHz,
         }
     }
     if (!syncedFromShm) {
-        NUDDC_STATS_OUT stats{};
-        if (QueryStatsBestEffort(stats)) {
-            m_cachedUrbMs.store(
-                ClampAsioUrbMsForRate(stats.CurrentTuning.UrbMs, sampleRateHz),
-                std::memory_order_relaxed);
-            m_cachedQueueCount.store(
-                ClampAsioQueueCountForRate(stats.CurrentTuning.UrbQueueCount, sampleRateHz),
-                std::memory_order_relaxed);
-            m_cachedBatchMult.store(
-                NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_EXT_GET_BATCH_CODE(stats.CurrentTuning.ExtFlags)),
-                std::memory_order_relaxed);
-        } else {
-            m_cachedUrbMs.store(
-                ClampAsioUrbMsForRate(m_cachedUrbMs.load(std::memory_order_relaxed), sampleRateHz),
-                std::memory_order_relaxed);
-            m_cachedQueueCount.store(
-                ClampAsioQueueCountForRate(m_cachedQueueCount.load(std::memory_order_relaxed), sampleRateHz),
-                std::memory_order_relaxed);
-        }
+        (void)SyncCachedTuningFromStats(sampleRateHz, true);
     }
 
     m_needsFormatReapply = false;
@@ -1686,15 +1805,7 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
             ResolveSupportedRateHz(static_cast<double>(stats.SampleRateHz)) != 0U) {
             initialRateHz = stats.SampleRateHz;
         }
-        m_cachedUrbMs.store(
-            ClampAsioUrbMsForRate(stats.CurrentTuning.UrbMs, initialRateHz),
-            std::memory_order_relaxed);
-        m_cachedQueueCount.store(
-            ClampAsioQueueCountForRate(stats.CurrentTuning.UrbQueueCount, initialRateHz),
-            std::memory_order_relaxed);
-        m_cachedBatchMult.store(
-            NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_EXT_GET_BATCH_CODE(stats.CurrentTuning.ExtFlags)),
-            std::memory_order_relaxed);
+        ApplyStatsTuningToCache(stats, initialRateHz);
     }
 
     m_sampleRateHz.store(initialRateHz, std::memory_order_release);
@@ -1808,13 +1919,7 @@ ASIOError NuddcAsioDriver::start()
             }
         }
         if (!syncedFromShm) {
-            NUDDC_STATS_OUT stats{};
-            if (QueryStatsBestEffort(stats)) {
-                effectiveUrbMs      = ClampAsioUrbMsForRate(stats.CurrentTuning.UrbMs, rateHz);
-                effectiveQueueCount = ClampAsioQueueCountForRate(stats.CurrentTuning.UrbQueueCount, rateHz);
-                m_cachedUrbMs.store(effectiveUrbMs, std::memory_order_relaxed);
-                m_cachedQueueCount.store(effectiveQueueCount, std::memory_order_relaxed);
-            }
+            (void)SyncCachedTuningFromStats(rateHz, false, &effectiveUrbMs, &effectiveQueueCount);
         }
     }
 
@@ -1963,34 +2068,43 @@ ASIOError NuddcAsioDriver::start()
 
     const bool hostSupportsLatencies = m_hostSupportsLatenciesChanged.load(std::memory_order_acquire);
     const bool hostSupportsReset     = m_hostSupportsResetRequest.load(std::memory_order_acquire);
+    const bool noMmcssOptIn          = QueryNoMmcssDedicatedCoreOptIn();
+    if (noMmcssOptIn) {
+        // Opt-in ONLY: ensure QUOTA_LIMITS_HARDWS_MIN_ENABLE is armed so B-1 Guard #5 passes
+        // on non-elevated Windows 10/11 processes whose VirtualLock fit within existing quota.
+        // Default (opt-in OFF) never mutates host WorkingSet policy (preserves M4 quota fallback).
+        (void)TryExpandProcessWorkingSet(0U);
+    }
 
     MmcssThreadConfig cfg{};
-    cfg.shmHeader              = m_shmHeader;
-    cfg.ringBase               = m_ringBase;
-    cfg.ringCapacityFrames     = m_ringCapacityFrames;
-    cfg.asioBufferFrames       = bufFrames;
-    cfg.sampleRateHz           = rateHz;
-    cfg.initialUrbMs           = postStartUrbMs;
-    cfg.initialQueueCount      = postStartQueueCount;
-    cfg.hNotifyEvent           = m_hNotifyEvent;
-    cfg.channelBuffers[0][0]   = m_channelBuffers[0][0];
-    cfg.channelBuffers[0][1]   = m_channelBuffers[0][1];
-    cfg.channelBuffers[1][0]   = m_channelBuffers[1][0];
-    cfg.channelBuffers[1][1]   = m_channelBuffers[1][1];
-    cfg.callbacks              = m_callbacks;
-    cfg.useTimeInfo            = m_useTimeInfo;
-    cfg.notifyLatenciesChanged = hostSupportsLatencies;
-    cfg.interleaveFn           = m_interleaveFn;
-    cfg.initialWriteFrameIndex = static_cast<uint64_t>(prerollFrames);
-    cfg.onUnexpectedKernelStop = &NuddcAsioDriver::OnUnexpectedKernelStopThunk;
-    cfg.unexpectedStopCtx      = this;
-    cfg.onLatenciesChanged     = hostSupportsLatencies ? &NuddcAsioDriver::OnLatenciesChangedThunk : nullptr;
-    cfg.latenciesChangedCtx    = this;
-    cfg.onCheckPrefBufChange   = hostSupportsReset ? &NuddcAsioDriver::OnPrefBufCheckThunk : nullptr;
-    cfg.prefBufCheckCtx        = this;
-    cfg.onWorkerExitFinal      = &NuddcAsioDriver::DeferredDestroyTrampoline;
-    cfg.workerExitCtx          = this;
-    cfg.externalRunningFlag    = &m_running;
+    cfg.shmHeader                 = m_shmHeader;
+    cfg.ringBase                  = m_ringBase;
+    cfg.ringCapacityFrames        = m_ringCapacityFrames;
+    cfg.asioBufferFrames          = bufFrames;
+    cfg.sampleRateHz              = rateHz;
+    cfg.initialUrbMs              = postStartUrbMs;
+    cfg.initialQueueCount         = postStartQueueCount;
+    cfg.hNotifyEvent              = m_hNotifyEvent;
+    cfg.channelBuffers[0][0]      = m_channelBuffers[0][0];
+    cfg.channelBuffers[0][1]      = m_channelBuffers[0][1];
+    cfg.channelBuffers[1][0]      = m_channelBuffers[1][0];
+    cfg.channelBuffers[1][1]      = m_channelBuffers[1][1];
+    cfg.callbacks                 = m_callbacks;
+    cfg.useTimeInfo               = m_useTimeInfo;
+    cfg.notifyLatenciesChanged    = hostSupportsLatencies;
+    cfg.interleaveFn              = m_interleaveFn;
+    cfg.initialWriteFrameIndex    = static_cast<uint64_t>(prerollFrames);
+    cfg.onUnexpectedKernelStop    = &NuddcAsioDriver::OnUnexpectedKernelStopThunk;
+    cfg.unexpectedStopCtx         = this;
+    cfg.onLatenciesChanged        = hostSupportsLatencies ? &NuddcAsioDriver::OnLatenciesChangedThunk : nullptr;
+    cfg.latenciesChangedCtx       = this;
+    cfg.onCheckPrefBufChange      = hostSupportsReset ? &NuddcAsioDriver::OnPrefBufCheckThunk : nullptr;
+    cfg.prefBufCheckCtx           = this;
+    cfg.onWorkerExitFinal         = &NuddcAsioDriver::DeferredDestroyTrampoline;
+    cfg.workerExitCtx             = this;
+    cfg.externalRunningFlag       = &m_running;
+    cfg.noMmcssDedicatedCoreOptIn = noMmcssOptIn;
+    cfg.memoryPinned              = m_doubleBuf.IsLocked() && IsShmActiveRangeFullyLocked();
 
     if (!m_workerThread.Start(cfg)) {
         m_running.store(false, std::memory_order_release);
@@ -2289,25 +2403,7 @@ ASIOError NuddcAsioDriver::setSampleRate(ASIOSampleRate sampleRate)
                 : ASE_NoClock;
         }
     } else {
-        NUDDC_STATS_OUT stats{};
-        if (QueryStatsBestEffort(stats)) {
-            m_cachedUrbMs.store(
-                ClampAsioUrbMsForRate(stats.CurrentTuning.UrbMs, newRateHz),
-                std::memory_order_relaxed);
-            m_cachedQueueCount.store(
-                ClampAsioQueueCountForRate(stats.CurrentTuning.UrbQueueCount, newRateHz),
-                std::memory_order_relaxed);
-            m_cachedBatchMult.store(
-                NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_EXT_GET_BATCH_CODE(stats.CurrentTuning.ExtFlags)),
-                std::memory_order_relaxed);
-        } else {
-            m_cachedUrbMs.store(
-                ClampAsioUrbMsForRate(m_cachedUrbMs.load(std::memory_order_relaxed), newRateHz),
-                std::memory_order_relaxed);
-            m_cachedQueueCount.store(
-                ClampAsioQueueCountForRate(m_cachedQueueCount.load(std::memory_order_relaxed), newRateHz),
-                std::memory_order_relaxed);
-        }
+        (void)SyncCachedTuningFromStats(newRateHz, true);
     }
 
     m_sampleRateHz.store(newRateHz, std::memory_order_release);
@@ -2868,6 +2964,9 @@ ASIOError NuddcAsioDriver::future(ASIOInt32 selector, void* opt)
 }
 
 // 21. outputReady
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("t", on)
+#endif
 ASIOError NuddcAsioDriver::outputReady()
 {
     if (m_running.load(std::memory_order_acquire) || m_workerThread.IsRunning()) {
@@ -2875,5 +2974,8 @@ ASIOError NuddcAsioDriver::outputReady()
     }
     return ASE_OK;
 }
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("", on)
+#endif
 
 } // namespace nuddc::asio

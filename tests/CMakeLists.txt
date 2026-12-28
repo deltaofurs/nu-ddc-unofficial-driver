@@ -78,7 +78,7 @@ if(EXISTS "${NUDDC_ASIO_SDK_DIR}/common/asio.h")
                 COMPILE_OPTIONS "/arch:AVX2"
         )
     endif()
-    target_link_libraries(test_asio_core PRIVATE avrt)
+    target_link_libraries(test_asio_core PRIVATE avrt advapi32)
     add_test(NAME nuddc_asio_core COMMAND test_asio_core)
 endif()
 
@@ -108,5 +108,5 @@ if(MSVC)
         /utf-8
     )
 endif()
-target_link_libraries(test_ctl_core PRIVATE setupapi advapi32)
+target_link_libraries(test_ctl_core PRIVATE cfgmgr32 advapi32)
 add_test(NAME nuddc_ctl_core COMMAND test_ctl_core)

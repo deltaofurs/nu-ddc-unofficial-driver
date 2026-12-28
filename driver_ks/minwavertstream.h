@@ -160,7 +160,6 @@ private:
     const volatile LONG*          m_pDeviceRemoved;
 
     ULONG             m_SampleRateHz;
-    ULONG             m_ContainerBitsPerSample;
     ULONG             m_FrameStrideBytes;
     ULONG             m_ValidBitsPerSample;
     KSSTATE           m_State;
@@ -177,8 +176,6 @@ private:
     /* Dual-MDL WaveRT cyclic buffer state */
     PVOID             m_KernelVa;
     SIZE_T            m_AllocBytes;
-    ULONG             m_ActualBytes;
-    ULONG             m_NotificationCount;
     PMDL              m_PortMdl;
     PMDL              m_DmaMdl;
     BOOLEAN           m_IsContiguous;

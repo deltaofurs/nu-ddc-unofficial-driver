@@ -53,11 +53,9 @@
 
 /* Non-inline kernel C++ pool allocators (defined in adapter.cpp using ExAllocatePool2) */
 void* __cdecl operator new(_In_ size_t Size, _In_ POOL_FLAGS PoolFlags, _In_ ULONG Tag);
-void* __cdecl operator new(_In_ size_t Size, _In_ POOL_TYPE PoolType, _In_ ULONG Tag);
 void __cdecl operator delete(_In_opt_ void* Ptr) noexcept;
 void __cdecl operator delete(_In_opt_ void* Ptr, _In_ size_t Size) noexcept;
 void __cdecl operator delete(_In_opt_ void* Ptr, _In_ POOL_FLAGS PoolFlags, _In_ ULONG Tag) noexcept;
-void __cdecl operator delete(_In_opt_ void* Ptr, _In_ POOL_TYPE PoolType, _In_ ULONG Tag) noexcept;
 
 /* Wave filter pin and node indices */
 enum NUDDC_WAVE_PIN_ID {

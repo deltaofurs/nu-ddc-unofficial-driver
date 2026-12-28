@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cwchar>
 
 #include "nuddc_abi.h"
 #include "interleave_simd.h"
@@ -26,6 +27,53 @@
 #pragma warning(pop)
 
 namespace nuddc::asio {
+
+// Strict upper bound (1,048,576 UTF-16 code units = 2 MiB) on cfgmgr32 Multi-SZ
+// device interface lists to prevent unbounded HeapAlloc from malformed PnP state.
+inline constexpr ULONG kCmMaxListChars = 1048576UL;
+
+// Pure Multi-SZ device interface selector (bounded strictly by multiSzChars <= kCmMaxListChars).
+// Selects the first NUL-terminated non-empty entry that fits in outPath[0..outPathCap-1].
+// Rejects null pointers, empty lists, malformed unterminated buffers, oversized lists, and
+// entries that do not fit in outPathCap.
+inline bool SelectFirstDeviceInterfaceFromMultiSz(const wchar_t* multiSz,
+                                                  size_t multiSzChars,
+                                                  wchar_t* outPath,
+                                                  size_t outPathCap) noexcept
+{
+    if (outPath != nullptr && outPathCap > 0U) {
+        outPath[0] = L'\0';
+    }
+    if (multiSz == nullptr ||
+        multiSzChars == 0U ||
+        multiSzChars > static_cast<size_t>(kCmMaxListChars) ||
+        outPath == nullptr ||
+        outPathCap < 2U) {
+        return false;
+    }
+
+    size_t pos = 0U;
+    while (pos < multiSzChars) {
+        if (multiSz[pos] == L'\0') {
+            return false;
+        }
+        size_t end = pos;
+        while (end < multiSzChars && multiSz[end] != L'\0') {
+            ++end;
+        }
+        if (end >= multiSzChars) {
+            return false;
+        }
+        const size_t entryLen = end - pos;
+        if (entryLen > 0U && entryLen < outPathCap) {
+            std::wmemcpy(outPath, multiSz + pos, entryLen);
+            outPath[entryLen] = L'\0';
+            return true;
+        }
+        pos = end + 1U;
+    }
+    return false;
+}
 
 // Dedicated private OS page allocator (zero CRT / zero MSVCP140) so NuddcAsioDriver
 // is strictly 4096B page-aligned (satisfying alignas(64) on both x64 and x86) AND
@@ -133,9 +181,18 @@ private:
     bool      QueryCaps() noexcept;
     bool      QueryStatsBestEffortLocked(NUDDC_STATS_OUT& outStats) const noexcept;
     bool      QueryStatsBestEffort(NUDDC_STATS_OUT& outStats) const noexcept;
+    void      ApplyStatsTuningToCache(const NUDDC_STATS_OUT& stats,
+                                      uint32_t sampleRateHz,
+                                      uint32_t* outUrbMs = nullptr,
+                                      uint32_t* outQueueCount = nullptr) noexcept;
+    bool      SyncCachedTuningFromStats(uint32_t sampleRateHz,
+                                        bool clampCachedOnFailure,
+                                        uint32_t* outUrbMs = nullptr,
+                                        uint32_t* outQueueCount = nullptr) noexcept;
     bool      ApplyFormatToKernel(uint32_t sampleRateHz,
                                   uint32_t bufferFrames,
                                   DWORD* outLastError = nullptr) noexcept;
+    bool      IsShmActiveRangeFullyLocked() const noexcept;
     uint32_t  ResolveSupportedRateHz(ASIOSampleRate rate) const noexcept;
     void      ResolveEffectiveAsioUrbAndQueue(uint32_t sampleRateHz,
                                               uint32_t& outUrbMs,

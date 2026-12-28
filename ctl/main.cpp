@@ -6,7 +6,6 @@
 
 #include <cctype>
 #include <cerrno>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +17,7 @@ namespace {
 
 using namespace nuddc;
 
-constexpr char    kCtlVersionStr[]   = "1.2.2.0";
+constexpr char    kCtlVersionStr[]   = "1.2.3.0";
 constexpr wchar_t kRegSubKey[]       = L"Software\\NuddcUnofficial";
 constexpr wchar_t kRegPrefBufValue[] = L"PreferredBufferFrames";
 constexpr wchar_t kAsioClsidRegKey[] = L"SOFTWARE\\Classes\\CLSID\\" NUDDC_ASIO_CLSID_STR L"\\InprocServer32";
@@ -184,7 +183,7 @@ void PrintUsage() {
         "        --simd sse2|avx2|sse2-nt|no-simd|no-simd-nt Live ASIO interleave SIMD mode\n"
         "        --batch 1|2|4|8               ASIO batch refill hysteresis (1x/2x/4x/8x; playback-only, DAW not recommended)\n"
         "        --telem 0|1                   0=Silent telemetry (default), 1=Full\n"
-        "  preset <ultra-quiet|balanced|low-latency|compat|v334-like> [--save-buffer] [--keep-telemetry]\n"
+        "  preset <ultra-quiet|balanced|low-latency|compat> [--save-buffer] [--keep-telemetry]\n"
         "      Apply a complete tuning profile in one glitchless live update.\n"
         "      Pass --save-buffer to also persist recommended ASIO buffer to HKCU.\n"
         "      Pass --keep-telemetry to preserve current kernel TelemetryMode (0/1).\n"
@@ -193,7 +192,7 @@ void PrintUsage() {
         "      (multiples of 8; shared across x64/x86 ASIO DLLs without UAC).\n"
         "  diag\n"
         "      Comprehensive health check (PnP version, IOCTL 0x807/0x808, COM/*.old.*, idle\n"
-        "      xHCI/IRQ/SS audit, topology, FU guard, <4GB DMA, Sparse FB, CrystalLock, DPC).\n",
+        "      xHCI/IRQ/SS audit, topology, FU guard, <4GB DMA, Sparse FB, CrystalLock, CPU, DPC).\n",
         kCtlVersionStr,
         static_cast<unsigned>(NUDDC_MAX_PREROLL_MS),
         static_cast<unsigned>(NUDDC_MAX_IIR_SHIFT_K));
@@ -928,6 +927,9 @@ bool ReadRegSzLocal(HKEY root,
     if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
         return false;
     }
+    const size_t nChars = static_cast<size_t>(cbRead / sizeof(wchar_t));
+    buf[(nChars < buf.size()) ? nChars : (buf.size() - 1U)] = L'\0';
+    buf.back() = L'\0';
     outVal = buf.data();
     if (type == REG_EXPAND_SZ && !outVal.empty()) {
         const DWORD needed = ExpandEnvironmentStringsW(outVal.c_str(), nullptr, 0U);
@@ -1023,51 +1025,43 @@ std::wstring ResolveAsioInstallDir() {
 bool FindPresentNuDdcInstance(uint32_t deviceIndex, std::wstring& outInstId, DEVINST& outDevInst) {
     outInstId.clear();
     outDevInst = 0;
-    ULONG listChars = 0;
-    if (CM_Get_Device_ID_List_SizeW(
-            &listChars,
-            L"USB",
-            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS ||
-        listChars < 2UL) {
+
+    std::vector<wchar_t> multiSz;
+    ULONG listChars = 0UL;
+    if (!EnumeratePresentUsbDeviceIdsW(multiSz, listChars) || multiSz.empty() || listChars <= 1UL) {
         return false;
     }
-    std::vector<wchar_t> multiSz(listChars + 2U, L'\0');
-    if (CM_Get_Device_ID_ListW(
-            L"USB",
-            multiSz.data(),
-            listChars,
-            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS) {
+
+    std::vector<std::wstring> nuIds;
+    if (!CollectNuDdcParentUsbDeviceIdsW(multiSz.data(), static_cast<size_t>(listChars), nuIds)) {
         return false;
     }
+
     std::wstring firstFallbackId;
     DEVINST firstFallbackInst = 0;
     uint32_t matchedCustomIndex = 0U;
-    const wchar_t* cur = multiSz.data();
-    while (*cur != L'\0') {
-        const std::wstring id(cur);
-        if (ContainsAsciiI(id, L"VID_20B1&PID_3066") && !ContainsAsciiI(id, L"&MI_")) {
-            DEVINST di = 0;
-            if (CM_Locate_DevNodeW(&di, const_cast<DEVINSTID_W>(id.c_str()), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
-                wchar_t svcBuf[128]{};
-                ULONG svcBytes = static_cast<ULONG>(sizeof(svcBuf) - sizeof(wchar_t));
-                const bool isCustom =
-                    (CM_Get_DevNode_Registry_PropertyW(di, CM_DRP_SERVICE, nullptr, svcBuf, &svcBytes, 0) == CR_SUCCESS) &&
-                    ContainsAsciiI(std::wstring(svcBuf), L"nuddc_drv");
-                if (isCustom) {
-                    if (matchedCustomIndex == deviceIndex) {
-                        outInstId = id;
-                        outDevInst = di;
-                        return true;
-                    }
-                    ++matchedCustomIndex;
+    for (const std::wstring& id : nuIds) {
+        DEVINST di = 0;
+        if (CM_Locate_DevNodeW(&di, const_cast<DEVINSTID_W>(id.c_str()), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+            wchar_t svcBuf[128]{};
+            ULONG svcBytes = static_cast<ULONG>(sizeof(svcBuf) - sizeof(wchar_t));
+            const bool hasSvc =
+                (CM_Get_DevNode_Registry_PropertyW(di, CM_DRP_SERVICE, nullptr, svcBuf, &svcBytes, 0) == CR_SUCCESS);
+            svcBuf[(sizeof(svcBuf) / sizeof(svcBuf[0])) - 1U] = L'\0';
+            const bool isCustom = hasSvc && ContainsAsciiI(std::wstring(svcBuf), L"nuddc_drv");
+            if (isCustom) {
+                if (matchedCustomIndex == deviceIndex) {
+                    outInstId = id;
+                    outDevInst = di;
+                    return true;
                 }
-                if (firstFallbackInst == 0) {
-                    firstFallbackId = id;
-                    firstFallbackInst = di;
-                }
+                ++matchedCustomIndex;
+            }
+            if (firstFallbackInst == 0) {
+                firstFallbackId = id;
+                firstFallbackInst = di;
             }
         }
-        cur += id.size() + 1U;
     }
     if (firstFallbackInst != 0) {
         outInstId = firstFallbackId;
@@ -1191,8 +1185,15 @@ int CmdDiag(uint32_t deviceIndex) {
             wchar_t drvKeyBuf[256]{};
             ULONG drvKeyBytes = static_cast<ULONG>(sizeof(drvKeyBuf) - sizeof(wchar_t));
             if (CM_Get_DevNode_Registry_PropertyW(
-                    nuDevInst, CM_DRP_DRIVER, nullptr, drvKeyBuf, &drvKeyBytes, 0) == CR_SUCCESS &&
-                drvKeyBuf[0] != L'\0') {
+                    nuDevInst, CM_DRP_DRIVER, nullptr, drvKeyBuf, &drvKeyBytes, 0) == CR_SUCCESS) {
+                const size_t drvKeyChars = static_cast<size_t>(drvKeyBytes / sizeof(wchar_t));
+                const size_t drvKeyMax   = (sizeof(drvKeyBuf) / sizeof(drvKeyBuf[0])) - 1U;
+                drvKeyBuf[(drvKeyChars < drvKeyMax) ? drvKeyChars : drvKeyMax] = L'\0';
+                drvKeyBuf[drvKeyMax] = L'\0';
+            } else {
+                drvKeyBuf[0] = L'\0';
+            }
+            if (drvKeyBuf[0] != L'\0') {
                 std::wstring classKey = L"SYSTEM\\CurrentControlSet\\Control\\Class\\";
                 classKey += drvKeyBuf;
                 std::wstring drvVer;
@@ -1551,7 +1552,8 @@ int CmdDiag(uint32_t deviceIndex) {
             (stats.FeedbackSpikeRejectedCount > 10U) &&
             (fbSpikeDenom > 0ULL) &&
             (static_cast<uint64_t>(stats.FeedbackSpikeRejectedCount) * 20ULL > fbSpikeDenom);
-        if ((hasRate && std::fabs(ppm) > 500.0) || stats.FeedbackInvalidCount > 0U ||
+        const double absPpm = (ppm < 0.0) ? -ppm : ppm;
+        if ((hasRate && absPpm > 500.0) || stats.FeedbackInvalidCount > 0U ||
             stats.FeedbackOutlierCount > 0U || excessiveSpikes) {
             warn(lineBuf);
         } else {

@@ -7,6 +7,7 @@
  */
 
 #include "nuddc_abi.h"
+#include "../driver/pacing_core.h"
 #include "test_framework.h"
 
 #include <cstddef>
@@ -388,6 +389,20 @@ NUDDC_TEST(IoctlCodesAndGuidConsistency) {
     NUDDC_EXPECT_EQ(g.Data4[5], static_cast<uint8_t>(0x66));
     NUDDC_EXPECT_EQ(g.Data4[6], static_cast<uint8_t>(0x00));
     NUDDC_EXPECT_EQ(g.Data4[7], static_cast<uint8_t>(0x01));
+}
+
+NUDDC_TEST(V123_K2P1PacingStateLayoutInvariants) {
+    /* Verify 224B RO/Hot-RW cache-line layout of NUDDC_PACING_STATE (kernel Hot + 0x718) */
+    NUDDC_EXPECT_EQ(sizeof(NUDDC_PACING_STATE), static_cast<size_t>(224));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, MaxFramesPerMicroframe), static_cast<size_t>(0));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, SampleRateHz), static_cast<size_t>(4));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, SeedVerifyThresh16_48), static_cast<size_t>(40));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, CaptureCount), static_cast<size_t>(103));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, FastMon_16_48), static_cast<size_t>(104));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, FeedbackValidCount), static_cast<size_t>(168));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, ReservedTailPad), static_cast<size_t>(200));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, Rate32_32), static_cast<size_t>(208));
+    NUDDC_EXPECT_EQ(offsetof(NUDDC_PACING_STATE, PhaseAcc32_32), static_cast<size_t>(216));
 }
 
 NUDDC_TEST_MAIN("test_abi_layout")
