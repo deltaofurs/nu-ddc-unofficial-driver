@@ -58,10 +58,24 @@ public:
     static bool IsDeviceDisconnectError(DWORD err) noexcept;
 
 private:
+    bool DeviceIoControlChecked(DWORD ioctlCode,
+                                const char* ioctlName,
+                                const void* inBuf,
+                                DWORD inSize,
+                                void* outBuf,
+                                DWORD outSize,
+                                std::string& outError) const;
+
     HANDLE handle_ = INVALID_HANDLE_VALUE;
     std::string devicePath_;
     mutable DWORD lastWin32Error_ = ERROR_SUCCESS;
 };
+
+/* Shared string & numeric parsing helpers (used by ctl_core, main.cpp, and tests). */
+std::string WideToUtf8(const wchar_t* wide);
+std::string WideToUtf8(const std::wstring& wide);
+bool        ContainsAsciiCaseInsensitive(const wchar_t* haystack, const wchar_t* needle) noexcept;
+bool        ParseUint32Strict(const char* text, uint32_t& outVal) noexcept;
 
 /* Human-readable enum / fixed-point formatting helpers. */
 const char* StreamStateToString(uint32_t state);
@@ -98,6 +112,7 @@ std::string ExtFlagsToString(uint16_t extFlags);
 std::string SupportedRatesToString(uint32_t mask);
 double Fixed16_16ToDouble(uint32_t val);
 double Fixed32_32ToDouble(uint64_t val);
+double PpmFromNominal(double samplesPerUframe, uint32_t sampleRateHz) noexcept;
 /* Formats "(<ppm> ppm)" when sampleRateHz > 0 and samplesPerUframe > 0, else "(N/A)". */
 std::string FormatPpmTag(double samplesPerUframe, uint32_t sampleRateHz);
 
@@ -185,9 +200,27 @@ struct TelemetryModeDiagResult {
 bool IsCompatPresetTuning(const NUDDC_TUNING_PARAMS& tuning) noexcept;
 TelemetryModeDiagResult ClassifyTelemetryModeDiag(const NUDDC_TUNING_PARAMS& tuning);
 
-/* [S-1] CfgMgr32 Multi-SZ / USB Device-ID list safety limits & pure parsers. */
+/* [S-1 / RT6-1] QueryDosDeviceW zero-DLL discovery & CfgMgr32 Multi-SZ safety helpers. */
 inline constexpr ULONG    kCmMaxListChars   = 1048576UL; /* 1M UTF-16 code units = 2 MiB */
 inline constexpr uint32_t kCmListMaxRetries = 4U;
+inline constexpr wchar_t  kNuddcDosDeviceGuidSuffix[] = L"#{6e3d7a41-9b12-4f8c-a310-20b130660001}";
+inline constexpr wchar_t  kNuddcPriorityVidPid[]      = L"VID_20B1&PID_3066";
+
+inline constexpr bool IsNuddcAccessConflictError(DWORD err) noexcept {
+    return (err == ERROR_SHARING_VIOLATION) ||
+           (err == ERROR_BUSY) ||
+           (err == ERROR_ACCESS_DENIED);
+}
+
+bool InsertSortedUniqueU64(uint64_t* arr, size_t& count, size_t cap, uint64_t val) noexcept;
+bool ContainsAsciiCaseInsensitiveLen(const wchar_t* haystack,
+                                     size_t haystackLen,
+                                     const wchar_t* needle) noexcept;
+bool SelectNuddcDosDeviceFromQueryBufferW(const wchar_t* dosBuf,
+                                          size_t writtenChars,
+                                          size_t bufCap,
+                                          uint32_t targetIndex,
+                                          std::wstring& outPath);
 
 bool IsCmListSizeValid(ULONG listChars) noexcept;
 bool ParseMultiSzListW(const wchar_t* multiSz,

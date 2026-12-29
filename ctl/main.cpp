@@ -4,11 +4,8 @@
 
 #include "ctl_core.h"
 
-#include <cctype>
-#include <cerrno>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -17,7 +14,7 @@ namespace {
 
 using namespace nuddc;
 
-constexpr char    kCtlVersionStr[]   = "1.2.3.0";
+constexpr char    kCtlVersionStr[]   = "1.2.4.0";
 constexpr wchar_t kRegSubKey[]       = L"Software\\NuddcUnofficial";
 constexpr wchar_t kRegPrefBufValue[] = L"PreferredBufferFrames";
 constexpr wchar_t kAsioClsidRegKey[] = L"SOFTWARE\\Classes\\CLSID\\" NUDDC_ASIO_CLSID_STR L"\\InprocServer32";
@@ -42,23 +39,10 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
     return FALSE;
 }
 
-bool ParseU32(const char* s, uint32_t& out) {
-    if (s == nullptr || s[0] == '\0' || !std::isdigit(static_cast<unsigned char>(s[0]))) {
-        return false;
-    }
-    errno = 0;
-    char* end = nullptr;
-    unsigned long long v = std::strtoull(s, &end, 10);
-    if (errno == ERANGE || end == s || *end != '\0' || v > 0xFFFFFFFFULL) {
-        return false;
-    }
-    out = static_cast<uint32_t>(v);
-    return true;
-}
-
 bool ReadPreferredBufferFrames(bool& outExists, uint32_t& outFrames, std::string& outError) {
     outExists = false;
     outFrames = 0U;
+    outError.clear();
 
     HKEY hKey = nullptr;
     const LONG openRes = RegOpenKeyExW(
@@ -192,38 +176,63 @@ void PrintUsage() {
         "      (multiples of 8; shared across x64/x86 ASIO DLLs without UAC).\n"
         "  diag\n"
         "      Comprehensive health check (PnP version, IOCTL 0x807/0x808, COM/*.old.*, idle\n"
-        "      xHCI/IRQ/SS audit, topology, FU guard, <4GB DMA, Sparse FB, CrystalLock, CPU, DPC).\n",
+        "      xHCI/IRQ/SS audit, topology, FU guard, <4GB DMA, Sparse FB, CrystalLock, CPU, DPC).\n"
+        "  snapshot\n"
+        "      Combined caps + stats + diag output in a single process / single device handle.\n",
         kCtlVersionStr,
         static_cast<unsigned>(NUDDC_MAX_PREROLL_MS),
         static_cast<unsigned>(NUDDC_MAX_IIR_SHIFT_K));
 }
 
-double PpmFromNominal(double samplesPerUframe, uint32_t sampleRateHz) {
-    if (sampleRateHz == 0 || samplesPerUframe <= 0.0) {
-        return 0.0;
+void PrintClampedNote(uint32_t clampedFlags) {
+    if (clampedFlags == 0U) {
+        return;
     }
-    const double nominal = static_cast<double>(sampleRateHz) / 8000.0;
-    return ((samplesPerUframe - nominal) / nominal) * 1.0e6;
+    const uint32_t featureOnlyMask = NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY;
+    const char* reason = ((clampedFlags & NUDDC_CLAMP_WAVERT_BUFFER) != 0U)
+        ? "WaveRT buffer period / safety limit"
+        : (((clampedFlags & ~featureOnlyMask) == 0U)
+            ? "feature compatibility auto-adjustment"
+            : "XMOS FIFO / format safety limit");
+    std::printf("[NOTE] Driver clamped parameter(s): %s (%s).\n",
+                ClampedFlagsToString(clampedFlags).c_str(),
+                reason);
 }
 
-void PrintTuningSummary(const NUDDC_TUNING_PARAMS& t,
-                        uint32_t sampleRateHz = 0U,
-                        const NUDDC_ASIO_INFO_OUT* liveAsio = nullptr) {
-    std::string batchSummary;
+std::string FormatBatchSummaryForDisplay(const NUDDC_TUNING_PARAMS& t,
+                                         uint32_t sampleRateHz = 0U,
+                                         const NUDDC_ASIO_INFO_OUT* liveAsio = nullptr,
+                                         const bool* preReadHasPrefBuf = nullptr,
+                                         uint32_t preReadPrefBufFrames = 0U) {
+    /* [C5] Skip HKCU registry read (and delay-loaded advapi32.dll) when Batch == 1x or idle (rate == 0). */
+    const uint32_t reqMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_EXT_GET_BATCH_CODE(t.ExtFlags));
+    if (reqMult <= 1U || sampleRateHz == 0U) {
+        return FormatAsioBatchSummary(t, sampleRateHz, false, 0U);
+    }
     if (liveAsio != nullptr &&
         (liveAsio->Flags & NUDDC_ASIO_INFO_FLAG_SHM_MAPPED) != 0U &&
         liveAsio->AsioBufferFrames > 0U &&
         liveAsio->RingCapacityFrames > 0U) {
         const uint32_t rateForBatch = (sampleRateHz > 0U) ? sampleRateHz : liveAsio->SampleRateHz;
-        batchSummary = FormatAsioBatchSummaryLive(
+        return FormatAsioBatchSummaryLive(
             t, rateForBatch, liveAsio->AsioBufferFrames, liveAsio->RingCapacityFrames);
+    }
+    bool hasPrefBuf = false;
+    uint32_t prefBufFrames = 0U;
+    if (preReadHasPrefBuf != nullptr) {
+        hasPrefBuf = *preReadHasPrefBuf;
+        prefBufFrames = preReadPrefBufFrames;
     } else {
-        bool hasPrefBuf = false;
-        uint32_t prefBufFrames = 0U;
         std::string regErr;
         (void)ReadPreferredBufferFrames(hasPrefBuf, prefBufFrames, regErr);
-        batchSummary = FormatAsioBatchSummary(t, sampleRateHz, hasPrefBuf, prefBufFrames);
     }
+    return FormatAsioBatchSummary(t, sampleRateHz, hasPrefBuf, prefBufFrames);
+}
+
+void PrintTuningSummary(const NUDDC_TUNING_PARAMS& t,
+                        uint32_t sampleRateHz = 0U,
+                        const NUDDC_ASIO_INFO_OUT* liveAsio = nullptr) {
+    const std::string batchSummary = FormatBatchSummaryForDisplay(t, sampleRateHz, liveAsio);
 
     std::printf(
         "Tuning (Gen #%u):\n"
@@ -283,20 +292,7 @@ void PrintTuningSummary(const NUDDC_TUNING_PARAMS& t,
         ClampedFlagsToString(t.ClampedFlags).c_str());
 }
 
-int CmdCaps(uint32_t deviceIndex) {
-    NuddcClient client;
-    std::string err;
-    if (!client.Open(deviceIndex, false, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
-        return 1;
-    }
-
-    NUDDC_CAPS_OUT caps{};
-    if (!client.GetCaps(caps, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
-        return 1;
-    }
-
+void PrintCapsReport(const char* devicePath, const NUDDC_CAPS_OUT& caps) {
     const uint32_t abiMajor = (caps.AbiVersion >> 16) & 0xFFFFU;
     const uint32_t abiMinor = caps.AbiVersion & 0xFFFFU;
     const bool hybridEnabled = (caps.FeaturesFlags & NUDDC_FEAT_WASAPI_CHILD_ENABLED) != 0U;
@@ -327,7 +323,7 @@ int CmdCaps(uint32_t deviceIndex) {
         "Feature Flags     : 0x%x%s%s%s%s%s\n"
         "\n"
         "Alternate Settings (%u):\n",
-        client.DevicePath().c_str(),
+        devicePath,
         hybridEnabled
             ? (ksConnected
                    ? "Hybrid (ASIO + WASAPI | KS Child: CONNECTED)"
@@ -379,6 +375,23 @@ int CmdCaps(uint32_t deviceIndex) {
             static_cast<unsigned>(a.LockDelayValue),
             static_cast<unsigned>(a.LockDelayUnits));
     }
+}
+
+int CmdCaps(uint32_t deviceIndex) {
+    NuddcClient client;
+    std::string err;
+    if (!client.Open(deviceIndex, false, err)) {
+        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        return 1;
+    }
+
+    NUDDC_CAPS_OUT caps{};
+    if (!client.GetCaps(caps, err)) {
+        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        return 1;
+    }
+
+    PrintCapsReport(client.DevicePath().c_str(), caps);
     return 0;
 }
 
@@ -688,11 +701,6 @@ int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
         return 1;
     }
 
-    if (!modified) {
-        PrintTuningSummary(stats.CurrentTuning, stats.SampleRateHz);
-        return 0;
-    }
-
     NUDDC_TUNING_PARAMS eff{};
     if (!client.SetTuningLive(req, eff, err)) {
         std::fprintf(stderr, "[ERR] %s\n", err.c_str());
@@ -710,17 +718,7 @@ int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
         std::printf("[NOTE] --asio-cpu / --simd / --batch are ASIO-only settings; "
                     "stored for next ASIO stream (active WASAPI playback unaffected).\n");
     }
-    if (eff.ClampedFlags != 0U) {
-        const uint32_t featureOnlyMask = NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY;
-        const char* reason = ((eff.ClampedFlags & NUDDC_CLAMP_WAVERT_BUFFER) != 0U)
-            ? "WaveRT buffer period / safety limit"
-            : (((eff.ClampedFlags & ~featureOnlyMask) == 0U)
-                ? "feature compatibility auto-adjustment"
-                : "XMOS FIFO / format safety limit");
-        std::printf("[NOTE] Driver clamped parameter(s): %s (%s).\n",
-                    ClampedFlagsToString(eff.ClampedFlags).c_str(),
-                    reason);
-    }
+    PrintClampedNote(eff.ClampedFlags);
     return 0;
 }
 
@@ -766,17 +764,7 @@ int CmdPreset(uint32_t deviceIndex, int argc, char* argv[]) {
                 stats.SampleRateHz,
                 StreamOwnerToString(stats.StreamOwner));
     PrintTuningSummary(eff, stats.SampleRateHz, hasAsioInfo ? &asioInfo : nullptr);
-    if (eff.ClampedFlags != 0U) {
-        const uint32_t featureOnlyMask = NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY;
-        const char* reason = ((eff.ClampedFlags & NUDDC_CLAMP_WAVERT_BUFFER) != 0U)
-            ? "WaveRT buffer period / safety limit"
-            : (((eff.ClampedFlags & ~featureOnlyMask) == 0U)
-                ? "feature compatibility auto-adjustment"
-                : "XMOS FIFO / format safety limit");
-        std::printf("[NOTE] Driver clamped parameter(s): %s (%s).\n",
-                    ClampedFlagsToString(eff.ClampedFlags).c_str(),
-                    reason);
-    }
+    PrintClampedNote(eff.ClampedFlags);
 
     const uint32_t recBuf = PresetRecommendedBufferFrames(preset);
     std::printf("Recommended ASIO Buffer : %s\n", PresetRecommendedBufferLabel(preset));
@@ -863,44 +851,62 @@ int CmdBuffer(int argc, char* argv[]) {
     return 0;
 }
 
-std::string WideToUtf8Local(const wchar_t* ws) {
-    if (ws == nullptr || ws[0] == L'\0') {
-        return std::string();
-    }
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-    if (needed <= 1) {
-        return std::string();
-    }
-    std::string out(static_cast<size_t>(needed - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), needed, nullptr, nullptr);
-    return out;
-}
-
-bool ContainsAsciiI(const std::wstring& haystack, const wchar_t* needle) {
-    if (needle == nullptr || needle[0] == L'\0') {
-        return true;
-    }
-    const size_t nLen = std::wcslen(needle);
-    if (haystack.size() < nLen) {
+bool ReadRegSzFromKey(HKEY hKey,
+                      const wchar_t* valueName,
+                      std::wstring& outVal) {
+    outVal.clear();
+    if (hKey == nullptr) {
         return false;
     }
-    for (size_t i = 0; i + nLen <= haystack.size(); ++i) {
-        bool match = true;
-        for (size_t j = 0; j < nLen; ++j) {
-            wchar_t a = haystack[i + j];
-            wchar_t b = needle[j];
-            if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
-            if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
-            if (a != b) {
-                match = false;
-                break;
-            }
+
+    wchar_t stackBuf[512];
+    DWORD type = 0;
+    DWORD cb = static_cast<DWORD>((sizeof(stackBuf) / sizeof(stackBuf[0]) - 1U) * sizeof(wchar_t));
+    LONG rc = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(stackBuf), &cb);
+    if (rc == ERROR_SUCCESS) {
+        if ((type != REG_SZ && type != REG_EXPAND_SZ) || cb < sizeof(wchar_t)) {
+            return false;
         }
-        if (match) {
-            return true;
+        const size_t nChars = static_cast<size_t>(cb / sizeof(wchar_t));
+        const size_t maxIdx = (sizeof(stackBuf) / sizeof(stackBuf[0])) - 1U;
+        stackBuf[(nChars < maxIdx) ? nChars : maxIdx] = L'\0';
+        outVal = stackBuf;
+    } else if (rc == ERROR_MORE_DATA && (type == REG_SZ || type == REG_EXPAND_SZ) && cb >= sizeof(wchar_t)) {
+        std::vector<wchar_t> buf((cb / sizeof(wchar_t)) + 2U, L'\0');
+        DWORD cbRead = static_cast<DWORD>((buf.size() - 1U) * sizeof(wchar_t));
+        rc = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cbRead);
+        if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+            return false;
+        }
+        const size_t nChars = static_cast<size_t>(cbRead / sizeof(wchar_t));
+        buf[(nChars < buf.size()) ? nChars : (buf.size() - 1U)] = L'\0';
+        buf.back() = L'\0';
+        outVal = buf.data();
+    } else {
+        return false;
+    }
+
+    if (type == REG_EXPAND_SZ && !outVal.empty()) {
+        wchar_t expStack[512];
+        const DWORD expCap = static_cast<DWORD>(sizeof(expStack) / sizeof(expStack[0]));
+        const DWORD needed = ExpandEnvironmentStringsW(outVal.c_str(), expStack, expCap);
+        if (needed == 0U || needed > 32768U) {
+            outVal.clear();
+            return false;
+        }
+        if (needed <= expCap) {
+            outVal.assign(expStack);
+        } else {
+            std::vector<wchar_t> expanded(static_cast<size_t>(needed) + 1U, L'\0');
+            const DWORD written = ExpandEnvironmentStringsW(outVal.c_str(), expanded.data(), needed);
+            if (written == 0U || written > needed) {
+                outVal.clear();
+                return false;
+            }
+            outVal = expanded.data();
         }
     }
-    return false;
+    return true;
 }
 
 bool ReadRegSzLocal(HKEY root,
@@ -913,56 +919,20 @@ bool ReadRegSzLocal(HKEY root,
     if (RegOpenKeyExW(root, subKey, 0, KEY_QUERY_VALUE | extraFlags, &hKey) != ERROR_SUCCESS) {
         return false;
     }
-    DWORD type = 0;
-    DWORD cb = 0;
-    LONG rc = RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &cb);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || cb < sizeof(wchar_t)) {
-        RegCloseKey(hKey);
-        return false;
-    }
-    std::vector<wchar_t> buf((cb / sizeof(wchar_t)) + 2U, L'\0');
-    DWORD cbRead = static_cast<DWORD>((buf.size() - 1U) * sizeof(wchar_t));
-    rc = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cbRead);
+    const bool ok = ReadRegSzFromKey(hKey, valueName, outVal);
     RegCloseKey(hKey);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
-        return false;
-    }
-    const size_t nChars = static_cast<size_t>(cbRead / sizeof(wchar_t));
-    buf[(nChars < buf.size()) ? nChars : (buf.size() - 1U)] = L'\0';
-    buf.back() = L'\0';
-    outVal = buf.data();
-    if (type == REG_EXPAND_SZ && !outVal.empty()) {
-        const DWORD needed = ExpandEnvironmentStringsW(outVal.c_str(), nullptr, 0U);
-        if (needed == 0U || needed > 32768U) {
-            outVal.clear();
-            return false;
-        }
-        std::vector<wchar_t> expanded(static_cast<size_t>(needed) + 1U, L'\0');
-        const DWORD written = ExpandEnvironmentStringsW(outVal.c_str(), expanded.data(), needed);
-        if (written == 0U || written > needed) {
-            outVal.clear();
-            return false;
-        }
-        outVal = expanded.data();
-    }
-    return true;
+    return ok;
 }
 
-bool ReadRegDwordLocal(HKEY root,
-                       const wchar_t* subKey,
-                       const wchar_t* valueName,
-                       REGSAM extraFlags,
-                       DWORD& outVal) {
+bool ReadRegDwordFromKey(HKEY hKey, const wchar_t* valueName, DWORD& outVal) {
     outVal = 0U;
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(root, subKey, 0, KEY_QUERY_VALUE | extraFlags, &hKey) != ERROR_SUCCESS) {
+    if (hKey == nullptr) {
         return false;
     }
     DWORD type = 0;
     DWORD data = 0;
     DWORD cb = sizeof(data);
     const LONG rc = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&data), &cb);
-    RegCloseKey(hKey);
     if (rc != ERROR_SUCCESS || type != REG_DWORD || cb != sizeof(DWORD)) {
         return false;
     }
@@ -970,25 +940,21 @@ bool ReadRegDwordLocal(HKEY root,
     return true;
 }
 
-bool ReadRegBinaryLocal(HKEY root,
-                        const wchar_t* subKey,
-                        const wchar_t* valueName,
-                        std::vector<uint8_t>& outBuf) {
+bool ReadRegBinaryFromKey(HKEY hKey,
+                          const wchar_t* valueName,
+                          std::vector<uint8_t>& outBuf) {
     outBuf.clear();
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(root, subKey, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+    if (hKey == nullptr) {
         return false;
     }
     DWORD type = 0;
     DWORD cb = 0;
     LONG rc = RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &cb);
     if (rc != ERROR_SUCCESS || type != REG_BINARY || cb == 0U || cb > 64U) {
-        RegCloseKey(hKey);
         return false;
     }
     outBuf.assign(cb, 0U);
     rc = RegQueryValueExW(hKey, valueName, nullptr, &type, outBuf.data(), &cb);
-    RegCloseKey(hKey);
     if (rc != ERROR_SUCCESS || type != REG_BINARY || cb == 0U) {
         outBuf.clear();
         return false;
@@ -1048,7 +1014,7 @@ bool FindPresentNuDdcInstance(uint32_t deviceIndex, std::wstring& outInstId, DEV
             const bool hasSvc =
                 (CM_Get_DevNode_Registry_PropertyW(di, CM_DRP_SERVICE, nullptr, svcBuf, &svcBytes, 0) == CR_SUCCESS);
             svcBuf[(sizeof(svcBuf) / sizeof(svcBuf[0])) - 1U] = L'\0';
-            const bool isCustom = hasSvc && ContainsAsciiI(std::wstring(svcBuf), L"nuddc_drv");
+            const bool isCustom = hasSvc && ContainsAsciiCaseInsensitive(svcBuf, L"nuddc_drv");
             if (isCustom) {
                 if (matchedCustomIndex == deviceIndex) {
                     outInstId = id;
@@ -1071,34 +1037,16 @@ bool FindPresentNuDdcInstance(uint32_t deviceIndex, std::wstring& outInstId, DEV
     return false;
 }
 
-int CmdDiag(uint32_t deviceIndex) {
-    NuddcClient client;
-    std::string err;
-    if (!client.Open(deviceIndex, false, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
-        return 1;
-    }
-
-    NUDDC_CAPS_OUT caps{};
-    NUDDC_STATS_OUT stats{};
-    if (!client.GetCaps(caps, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
-        return 1;
-    }
-    if (!client.GetStats(false, stats, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
-        return 1;
-    }
-
-    /* Zero-mutation probes for kernel IOCTLs (0x807 TelemetryLease & 0x808 GetAsioInfo) */
-    std::string leaseProbeErr;
-    const bool leaseProbeOk = client.SetTelemetryLease(false, leaseProbeErr);
-    const DWORD leaseProbeWinErr = client.LastWin32Error();
-    NUDDC_ASIO_INFO_OUT asioInfo{};
-    std::string asioInfoErr;
-    const bool hasAsioInfo = client.GetAsioInfo(asioInfo, asioInfoErr);
-    const DWORD asioInfoWinErr = client.LastWin32Error();
-
+int PrintDiagReport(uint32_t deviceIndex,
+                    const NUDDC_CAPS_OUT& caps,
+                    const NUDDC_STATS_OUT& stats,
+                    bool leaseProbeOk,
+                    DWORD leaseProbeWinErr,
+                    const std::string& leaseProbeErr,
+                    bool hasAsioInfo,
+                    const NUDDC_ASIO_INFO_OUT& asioInfo,
+                    DWORD asioInfoWinErr,
+                    const std::string& asioInfoErr) {
     uint32_t warnCount = 0;
     uint32_t errCount = 0;
 
@@ -1132,13 +1080,13 @@ int CmdDiag(uint32_t deviceIndex) {
         std::wstring startOpts;
         if (ReadRegSzLocal(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control",
                            L"SystemStartOptions", 0, startOpts) &&
-            ContainsAsciiI(startOpts, L"TESTSIGNING")) {
+            ContainsAsciiCaseInsensitive(startOpts.c_str(), L"TESTSIGNING")) {
             ok("Windows TESTSIGNING boot option: ACTIVE.");
         } else {
             warn("Windows TESTSIGNING boot option not detected in SystemStartOptions.");
         }
 
-        /* x64 and x86 ASIO COM InprocServer32 + leftover locked *.old.* check */
+        /* x64 and x86 ASIO COM InprocServer32 (single HKEY open per view) + leftover *.old.* check */
         const REGSAM comViews[2] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
         const char*  comLabels[2] = { "x64", "x86" };
         bool comAllOk = true;
@@ -1146,13 +1094,20 @@ int CmdDiag(uint32_t deviceIndex) {
         for (int vi = 0; vi < 2; ++vi) {
             std::wstring dllPath;
             std::wstring threadModel;
-            const bool hasDll = ReadRegSzLocal(HKEY_LOCAL_MACHINE, kAsioClsidRegKey, nullptr, comViews[vi], dllPath);
-            const bool hasTm  = ReadRegSzLocal(HKEY_LOCAL_MACHINE, kAsioClsidRegKey, L"ThreadingModel", comViews[vi], threadModel);
+            bool hasDll = false;
+            bool hasTm  = false;
+            HKEY hComKey = nullptr;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kAsioClsidRegKey, 0,
+                              KEY_QUERY_VALUE | comViews[vi], &hComKey) == ERROR_SUCCESS) {
+                hasDll = ReadRegSzFromKey(hComKey, nullptr, dllPath);
+                hasTm  = ReadRegSzFromKey(hComKey, L"ThreadingModel", threadModel);
+                RegCloseKey(hComKey);
+            }
             const DWORD attrs = (hasDll && !dllPath.empty())
                 ? GetFileAttributesW(dllPath.c_str())
                 : INVALID_FILE_ATTRIBUTES;
             const bool exists = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0U);
-            const bool tmOk   = hasTm && ContainsAsciiI(threadModel, L"Both");
+            const bool tmOk   = hasTm && ContainsAsciiCaseInsensitive(threadModel.c_str(), L"Both");
             if (!comSummary.empty()) { comSummary += " | "; }
             comSummary += comLabels[vi];
             comSummary += (exists && tmOk) ? "=OK" : (exists ? "=TM_MISMATCH" : "=MISSING");
@@ -1167,7 +1122,7 @@ int CmdDiag(uint32_t deviceIndex) {
         HANDLE hFind = FindFirstFileW(oldPattern.c_str(), &fd);
         if (hFind != INVALID_HANDLE_VALUE) {
             uint32_t oldCount = 0U;
-            std::string firstOld = WideToUtf8Local(fd.cFileName);
+            std::string firstOld = WideToUtf8(fd.cFileName);
             do { ++oldCount; } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
             std::snprintf(lineBuf, sizeof(lineBuf),
@@ -1198,27 +1153,40 @@ int CmdDiag(uint32_t deviceIndex) {
                 classKey += drvKeyBuf;
                 std::wstring drvVer;
                 std::wstring infPath;
-                (void)ReadRegSzLocal(HKEY_LOCAL_MACHINE, classKey.c_str(), L"DriverVersion", 0, drvVer);
-                (void)ReadRegSzLocal(HKEY_LOCAL_MACHINE, classKey.c_str(), L"InfPath", 0, infPath);
+                HKEY hClassKey = nullptr;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, classKey.c_str(), 0,
+                                  KEY_QUERY_VALUE, &hClassKey) == ERROR_SUCCESS) {
+                    (void)ReadRegSzFromKey(hClassKey, L"DriverVersion", drvVer);
+                    (void)ReadRegSzFromKey(hClassKey, L"InfPath", infPath);
+                    RegCloseKey(hClassKey);
+                }
+                const std::string drvVerUtf8 = WideToUtf8(drvVer);
+                const std::string infPathUtf8 = WideToUtf8(infPath);
                 std::snprintf(lineBuf, sizeof(lineBuf),
                               "Live PnP Driver: v%s (%s).",
-                              drvVer.empty() ? "unknown" : WideToUtf8Local(drvVer.c_str()).c_str(),
-                              infPath.empty() ? "unknown" : WideToUtf8Local(infPath.c_str()).c_str());
-                if (!drvVer.empty() && WideToUtf8Local(drvVer.c_str()) == kCtlVersionStr) {
+                              drvVerUtf8.empty() ? "unknown" : drvVerUtf8.c_str(),
+                              infPathUtf8.empty() ? "unknown" : infPathUtf8.c_str());
+                if (drvVerUtf8 == kCtlVersionStr) {
                     ok(lineBuf);
                 } else {
                     warn(lineBuf);
                 }
             }
 
-            /* Check NU-DDC Device Parameters selective suspend / D3 idle flags == 0 */
+            /* Check NU-DDC Device Parameters selective suspend / D3 idle flags == 0 (single HKEY open) */
             std::wstring devParamKey = L"SYSTEM\\CurrentControlSet\\Enum\\";
             devParamKey += nuInstId;
             devParamKey += L"\\Device Parameters";
             DWORD epm = 0, ss = 0, d3Idle = 0;
-            const bool hasEpm    = ReadRegDwordLocal(HKEY_LOCAL_MACHINE, devParamKey.c_str(), L"EnhancedPowerManagementEnabled", 0, epm);
-            const bool hasSs     = ReadRegDwordLocal(HKEY_LOCAL_MACHINE, devParamKey.c_str(), L"SelectiveSuspendEnabled", 0, ss);
-            const bool hasD3Idle = ReadRegDwordLocal(HKEY_LOCAL_MACHINE, devParamKey.c_str(), L"AllowIdleIrpInD3", 0, d3Idle);
+            bool hasEpm = false, hasSs = false, hasD3Idle = false;
+            HKEY hDevParamKey = nullptr;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, devParamKey.c_str(), 0,
+                              KEY_QUERY_VALUE, &hDevParamKey) == ERROR_SUCCESS) {
+                hasEpm    = ReadRegDwordFromKey(hDevParamKey, L"EnhancedPowerManagementEnabled", epm);
+                hasSs     = ReadRegDwordFromKey(hDevParamKey, L"SelectiveSuspendEnabled", ss);
+                hasD3Idle = ReadRegDwordFromKey(hDevParamKey, L"AllowIdleIrpInD3", d3Idle);
+                RegCloseKey(hDevParamKey);
+            }
             if ((hasEpm && epm != 0U) || (hasSs && ss != 0U) || (hasD3Idle && d3Idle != 0U)) {
                 std::snprintf(lineBuf, sizeof(lineBuf),
                               "USB power-saving flags enabled on NU-DDC (EPM=%lu, SS=%lu, D3Idle=%lu).",
@@ -1277,12 +1245,17 @@ int CmdDiag(uint32_t deviceIndex) {
                 affKey += pciId;
                 affKey += L"\\Device Parameters\\Interrupt Management\\Affinity Policy";
                 DWORD devPolicy = 0U;
-                const bool hasDevPolicy = ReadRegDwordLocal(
-                    HKEY_LOCAL_MACHINE, affKey.c_str(), L"DevicePolicy", 0, devPolicy);
+                bool hasDevPolicy = false;
                 std::vector<uint8_t> affMaskBytes;
+                bool hasAffMask = false;
+                HKEY hAffKey = nullptr;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, affKey.c_str(), 0,
+                                  KEY_QUERY_VALUE, &hAffKey) == ERROR_SUCCESS) {
+                    hasDevPolicy = ReadRegDwordFromKey(hAffKey, L"DevicePolicy", devPolicy);
+                    hasAffMask   = ReadRegBinaryFromKey(hAffKey, L"AssignmentSetOverride", affMaskBytes);
+                    RegCloseKey(hAffKey);
+                }
                 uint64_t affMask = 0ULL;
-                const bool hasAffMask = ReadRegBinaryLocal(
-                    HKEY_LOCAL_MACHINE, affKey.c_str(), L"AssignmentSetOverride", affMaskBytes);
                 if (hasAffMask) {
                     const size_t nBytes = (affMaskBytes.size() < 8U) ? affMaskBytes.size() : 8U;
                     for (size_t b = 0; b < nBytes; ++b) {
@@ -1298,7 +1271,7 @@ int CmdDiag(uint32_t deviceIndex) {
                 }
                 std::snprintf(lineBuf, sizeof(lineBuf),
                               "USB Host (idle-safe): %s | Hub siblings=%u | IRQ Affinity=%s.",
-                              WideToUtf8Local(pciId.c_str()).c_str(),
+                              WideToUtf8(pciId).c_str(),
                               siblingCount,
                               affDesc);
                 ok(lineBuf);
@@ -1453,7 +1426,7 @@ int CmdDiag(uint32_t deviceIndex) {
             ok(lineBuf);
         }
 
-        /* xHCI <4 GB physical DMA check (informational OK when set; warn only if fallback while RUNNING) */
+        /* xHCI <4 GB physical DMA check (informational OK for both <4GB and 64-bit SG fallback) */
         const uint32_t expectedBelow4Gb =
             (stats.StreamOwner == NUDDC_OWNER_WASAPI)
                 ? (NUDDC_DMA_FLAG_WASAPI_BELOW_4GB | NUDDC_DMA_FLAG_OUT_BELOW_4GB | NUDDC_DMA_FLAG_FB_BELOW_4GB)
@@ -1602,23 +1575,14 @@ int CmdDiag(uint32_t deviceIndex) {
     }
 
     /* 5. DPC, Telemetry, ASIO SIMD, Batch & Live ASIO Runtime (IOCTL 0x808) checks */
+    bool diagBufExists = false;
+    uint32_t diagPrefFrames = 0U;
+    std::string diagRegErr;
+    const bool diagBufReadOk = ReadPreferredBufferFrames(diagBufExists, diagPrefFrames, diagRegErr);
     {
-        std::string diagBatchStr;
-        if (hasAsioInfo &&
-            (asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_SHM_MAPPED) != 0U &&
-            asioInfo.AsioBufferFrames > 0U &&
-            asioInfo.RingCapacityFrames > 0U) {
-            const uint32_t rateForBatch =
-                (stats.SampleRateHz > 0U) ? stats.SampleRateHz : asioInfo.SampleRateHz;
-            diagBatchStr = FormatAsioBatchSummaryLive(
-                t, rateForBatch, asioInfo.AsioBufferFrames, asioInfo.RingCapacityFrames);
-        } else {
-            bool diagBufExists = false;
-            uint32_t diagPrefFrames = 0U;
-            std::string diagRegErr;
-            (void)ReadPreferredBufferFrames(diagBufExists, diagPrefFrames, diagRegErr);
-            diagBatchStr = FormatAsioBatchSummary(t, stats.SampleRateHz, diagBufExists, diagPrefFrames);
-        }
+        const std::string diagBatchStr = FormatBatchSummaryForDisplay(
+            t, stats.SampleRateHz, hasAsioInfo ? &asioInfo : nullptr,
+            &diagBufExists, diagPrefFrames);
         std::snprintf(lineBuf, sizeof(lineBuf),
                       "Telemetry=%s, ASIO SIMD=%s, ASIO Batch=%s.",
                       TelemetryModeToString(t.TelemetryMode),
@@ -1781,20 +1745,17 @@ int CmdDiag(uint32_t deviceIndex) {
         ok("Streaming EP0 silence verified (DebugEp0PollMs=0, polls=0).");
     }
 
-    /* 7. HKCU Preferred ASIO Buffer check */
+    /* 7. HKCU Preferred ASIO Buffer check (reuses cached read from Section 5) */
     {
-        bool bufExists = false;
-        uint32_t prefFrames = 0U;
-        std::string regErr;
-        if (!ReadPreferredBufferFrames(bufExists, prefFrames, regErr)) {
+        if (!diagBufReadOk) {
             std::snprintf(lineBuf, sizeof(lineBuf),
-                          "HKCU PreferredBufferFrames read failed: %s", regErr.c_str());
+                          "HKCU PreferredBufferFrames read failed: %s", diagRegErr.c_str());
             warn(lineBuf);
         } else {
-            const std::string fmt = FormatBufferSetting(bufExists, prefFrames);
+            const std::string fmt = FormatBufferSetting(diagBufExists, diagPrefFrames);
             std::snprintf(lineBuf, sizeof(lineBuf),
                           "HKCU PreferredBufferFrames=%s", fmt.c_str());
-            if (bufExists && !IsValidPreferredBufferFrames(prefFrames)) {
+            if (diagBufExists && !IsValidPreferredBufferFrames(diagPrefFrames)) {
                 warn(lineBuf);
             } else {
                 ok(lineBuf);
@@ -1812,6 +1773,85 @@ int CmdDiag(uint32_t deviceIndex) {
         return 0;
     }
     std::printf("HEALTHY (0 errors, 0 warnings)\n");
+    return 0;
+}
+
+int CmdDiag(uint32_t deviceIndex) {
+    NuddcClient client;
+    std::string err;
+    if (!client.Open(deviceIndex, false, err)) {
+        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        return 1;
+    }
+
+    NUDDC_CAPS_OUT caps{};
+    NUDDC_STATS_OUT stats{};
+    if (!client.GetCaps(caps, err)) {
+        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        return 1;
+    }
+    if (!client.GetStats(false, stats, err)) {
+        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        return 1;
+    }
+
+    /* Zero-mutation probes for kernel IOCTLs (0x807 TelemetryLease & 0x808 GetAsioInfo) */
+    std::string leaseProbeErr;
+    const bool leaseProbeOk = client.SetTelemetryLease(false, leaseProbeErr);
+    const DWORD leaseProbeWinErr = client.LastWin32Error();
+    NUDDC_ASIO_INFO_OUT asioInfo{};
+    std::string asioInfoErr;
+    const bool hasAsioInfo = client.GetAsioInfo(asioInfo, asioInfoErr);
+    const DWORD asioInfoWinErr = client.LastWin32Error();
+
+    return PrintDiagReport(
+        deviceIndex, caps, stats,
+        leaseProbeOk, leaseProbeWinErr, leaseProbeErr,
+        hasAsioInfo, asioInfo, asioInfoWinErr, asioInfoErr);
+}
+
+/* [C1] Single-process / single-handle combined caps + stats + diag snapshot (4 IOCTLs total).
+ * Contract: returns exit code 0 whenever Open + GetCaps + GetStats succeed, even when diag
+ * reports Overall: ERRORS (GUI parses Overall: ERRORS from the DIAG section). */
+int CmdSnapshot(uint32_t deviceIndex) {
+    NuddcClient client;
+    std::string err;
+    if (!client.Open(deviceIndex, false, err)) {
+        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        return 1;
+    }
+
+    NUDDC_CAPS_OUT caps{};
+    if (!client.GetCaps(caps, err)) {
+        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        return 1;
+    }
+
+    NUDDC_STATS_OUT stats{};
+    if (!client.GetStats(false, stats, err)) {
+        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        return 1;
+    }
+
+    NUDDC_ASIO_INFO_OUT asioInfo{};
+    std::string asioInfoErr;
+    const bool hasAsioInfo = client.GetAsioInfo(asioInfo, asioInfoErr);
+    const DWORD asioInfoWinErr = client.LastWin32Error();
+
+    std::string leaseProbeErr;
+    const bool leaseProbeOk = client.SetTelemetryLease(false, leaseProbeErr);
+    const DWORD leaseProbeWinErr = client.LastWin32Error();
+
+    std::printf("<<<NUDDC_SNAPSHOT_CAPS>>>\n");
+    PrintCapsReport(client.DevicePath().c_str(), caps);
+    std::printf("<<<NUDDC_SNAPSHOT_STATS>>>\n");
+    PrintStatsSnapshot(stats, false, hasAsioInfo ? &asioInfo : nullptr);
+    std::printf("<<<NUDDC_SNAPSHOT_DIAG>>>\n");
+    (void)PrintDiagReport(
+        deviceIndex, caps, stats,
+        leaseProbeOk, leaseProbeWinErr, leaseProbeErr,
+        hasAsioInfo, asioInfo, asioInfoWinErr, asioInfoErr);
+    std::printf("<<<NUDDC_SNAPSHOT_END>>>\n");
     return 0;
 }
 
@@ -1833,7 +1873,7 @@ int main(int argc, char* argv[]) {
     while (argIdx < argc) {
         const char* arg = argv[argIdx];
         if (Eq(arg, "--device")) {
-            if (argIdx + 1 >= argc || !ParseU32(argv[argIdx + 1], deviceIndex)) {
+            if (argIdx + 1 >= argc || !ParseUint32Strict(argv[argIdx + 1], deviceIndex)) {
                 std::fprintf(stderr, "[ERR] --device requires a non-negative integer index.\n");
                 return 1;
             }
@@ -1883,6 +1923,13 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         return CmdDiag(deviceIndex);
+    }
+    if (Eq(cmd, "snapshot")) {
+        if (subArgc > 0) {
+            std::fprintf(stderr, "[ERR] Unexpected argument for 'snapshot': %s\n", subArgv[0]);
+            return 1;
+        }
+        return CmdSnapshot(deviceIndex);
     }
 
     std::fprintf(stderr, "[ERR] Unknown command '%s'. Run 'nuddc-ctl --help'.\n", cmd);

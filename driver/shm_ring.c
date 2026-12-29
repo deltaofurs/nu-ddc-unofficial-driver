@@ -19,12 +19,84 @@
 
 C_ASSERT((NUDDC_RING_DATA_BYTES % PAGE_SIZE) == 0U && (NUDDC_RING_DATA_BYTES / PAGE_SIZE) == 128U);
 
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcShmClearSavedFormat(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+NuddcShmAllocAndLockMdl(
+    _In_  PVOID Va,
+    _In_  ULONG Bytes,
+    _In_  LOCK_OPERATION Operation,
+    _Out_ PMDL* OutMdl
+);
+
 #ifdef ALLOC_PRAGMA
+#pragma alloc_text(PAGE, NuddcShmClearSavedFormat)
+#pragma alloc_text(PAGE, NuddcShmAllocAndLockMdl)
 #pragma alloc_text(PAGE, NuddcShmOpenStreamInCallerContext)
 #pragma alloc_text(PAGE, NuddcShmUpdateFormatMeta)
 #pragma alloc_text(PAGE, NuddcShmResetRingIndices)
 #pragma alloc_text(PAGE, NuddcEvtFileCleanup)
 #endif
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+NuddcShmAllocAndLockMdl(
+    _In_  PVOID Va,
+    _In_  ULONG Bytes,
+    _In_  LOCK_OPERATION Operation,
+    _Out_ PMDL* OutMdl
+)
+{
+    PMDL     mdl;
+    BOOLEAN  locked = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    PAGED_CODE();
+
+    *OutMdl = NULL;
+    mdl = IoAllocateMdl(Va, Bytes, FALSE, FALSE, NULL);
+    if (mdl == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    __try {
+        MmProbeAndLockPages(mdl, KernelMode, Operation);
+        locked = TRUE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+        locked = FALSE;
+    }
+
+    if (!locked) {
+        IoFreeMdl(mdl);
+        return NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
+    }
+
+    *OutMdl = mdl;
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcShmClearSavedFormat(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    PAGED_CODE();
+
+    DevCtx->Shm.FormatConfigured        = FALSE;
+    DevCtx->Shm.ConfiguredRateHz        = 0U;
+    DevCtx->Shm.ConfiguredFormatTag     = NUDDC_FMT_NONE;
+    DevCtx->Shm.ConfiguredBufferFrames  = 0U;
+    DevCtx->Shm.ConfiguredSilenceWord   = NUDDC_SILENCE_WORD_PCM;
+    DevCtx->Shm.ConfiguredRingCapFrames = NUDDC_RING_CAPACITY_FRAMES;
+    RtlZeroMemory(&DevCtx->Shm.ConfiguredAltCap, sizeof(DevCtx->Shm.ConfiguredAltCap));
+}
 
 /* Non-paged SpinLock helpers so PAGE-resident SHM lifecycle code never runs at DISPATCH_LEVEL */
 static __declspec(noinline) void
@@ -103,9 +175,7 @@ NuddcShmOpenStreamInCallerContext(
     PVOID                  sectionSystemVa = NULL;
     PVOID                  kernelVa        = NULL;
     PMDL                   pinMdl          = NULL;
-    BOOLEAN                pinMdlLocked    = FALSE;
     PMDL                   dmaMdl          = NULL;
-    BOOLEAN                dmaMdlLocked    = FALSE;
     PVOID                  userVa          = NULL;
     PEPROCESS              ownerProc       = NULL;
     NUDDC_SHM_HEADER*      hdr             = NULL;
@@ -131,8 +201,8 @@ NuddcShmOpenStreamInCallerContext(
         (PVOID*)&InParams,
         &inLen
     );
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status) || inLen < sizeof(NUDDC_OPEN_STREAM_IN)) {
+        WdfRequestComplete(Request, NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status);
         return;
     }
 
@@ -142,8 +212,8 @@ NuddcShmOpenStreamInCallerContext(
         (PVOID*)&OutParams,
         &outLen
     );
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_OPEN_STREAM_OUT)) {
+        WdfRequestComplete(Request, NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status);
         return;
     }
 
@@ -310,24 +380,9 @@ NuddcShmOpenStreamInCallerContext(
     }
 
     /* MDL 1: Pin Page 0..128 in RAM and obtain non-paged NX SystemPTE VA for DPC CPU access */
-    pinMdl = IoAllocateMdl(sectionSystemVa, NUDDC_SHM_TOTAL_BYTES, FALSE, FALSE, NULL);
-    if (pinMdl == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto Exit;
-    }
-
-    __try {
-        MmProbeAndLockPages(pinMdl, KernelMode, IoModifyAccess);
-        pinMdlLocked = TRUE;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        status       = GetExceptionCode();
-        pinMdlLocked = FALSE;
-    }
-    if (!pinMdlLocked) {
-        if (NT_SUCCESS(status)) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-        }
-        NUDDC_LOG_ERR("MmProbeAndLockPages(pinMdl) failed: 0x%08X", status);
+    status = NuddcShmAllocAndLockMdl(sectionSystemVa, NUDDC_SHM_TOTAL_BYTES, IoModifyAccess, &pinMdl);
+    if (!NT_SUCCESS(status)) {
+        NUDDC_LOG_ERR("NuddcShmAllocAndLockMdl(pinMdl) failed: 0x%08X", status);
         goto Exit;
     }
 
@@ -346,30 +401,14 @@ NuddcShmOpenStreamInCallerContext(
      * MDL 2: Dedicated DMA source MDL covering Page 1..128 (524,288 B ring data ONLY).
      * Hardware DMA isolation: USB xHCI DMA can NEVER address Page 0 metadata.
      */
-    dmaMdl = IoAllocateMdl(
+    status = NuddcShmAllocAndLockMdl(
         ((PUCHAR)sectionSystemVa) + NUDDC_SHM_HEADER_BYTES,
         NUDDC_RING_DATA_BYTES,
-        FALSE,
-        FALSE,
-        NULL
+        IoReadAccess,
+        &dmaMdl
     );
-    if (dmaMdl == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto Exit;
-    }
-
-    __try {
-        MmProbeAndLockPages(dmaMdl, KernelMode, IoReadAccess);
-        dmaMdlLocked = TRUE;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        status       = GetExceptionCode();
-        dmaMdlLocked = FALSE;
-    }
-    if (!dmaMdlLocked) {
-        if (NT_SUCCESS(status)) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-        }
-        NUDDC_LOG_ERR("MmProbeAndLockPages(dmaMdl) failed: 0x%08X", status);
+    if (!NT_SUCCESS(status)) {
+        NUDDC_LOG_ERR("NuddcShmAllocAndLockMdl(dmaMdl) failed: 0x%08X", status);
         goto Exit;
     }
 
@@ -394,7 +433,7 @@ NuddcShmOpenStreamInCallerContext(
     ownerProc = PsGetCurrentProcess();
     ObReferenceObject(ownerProc);
 
-    /* Initialize Page 0 metadata header via non-paged SystemPTE mapping */
+    /* Initialize Page 0 metadata header via non-paged SystemPTE mapping (zero-filled page) */
     RtlZeroMemory(kernelVa, NUDDC_SHM_HEADER_BYTES);
     hdr = (NUDDC_SHM_HEADER*)kernelVa;
     hdr->Meta.Magic              = NUDDC_ABI_MAGIC;
@@ -402,40 +441,21 @@ NuddcShmOpenStreamInCallerContext(
     hdr->Meta.RingCapacityFrames = NUDDC_RING_CAPACITY_FRAMES;
     hdr->Meta.RingMask           = NUDDC_RING_MASK;
     hdr->Meta.FrameStrideBytes   = NUDDC_FRAME_STRIDE_BYTES;
-    hdr->Meta.SampleRateHz       = 0U;
-    hdr->Meta.FormatTag          = NUDDC_FMT_NONE;
     hdr->Meta.AsioBufferFrames   = 1024U;
-    hdr->Meta.SilenceWord        = NUDDC_SILENCE_WORD_PCM;
     hdr->Meta.Channels           = NUDDC_CHANNELS;
     hdr->Meta.QpcFrequencyHz     = DevCtx->Hot->Engine.QpcFreqHz;
 
-    hdr->Producer.WriteFrameIndex    = 0ULL;
-    hdr->Producer.ProducerBlocksDone = 0ULL;
-    hdr->Producer.ProducerFlags      = 0U;
     hdr->Producer.NotifyThreshold    = 1024U;
     hdr->Producer.ActiveAsioCpuIndex = NUDDC_DEFAULT_ASIO_CPU;
 
-    hdr->Consumer.ReadFrameIndex      = 0ULL;
-    hdr->Consumer.PresentedFrames     = 0ULL;
-    hdr->Consumer.LastDpcQpcTicks     = 0ULL;
-    hdr->Consumer.StreamState         = NUDDC_STATE_OPENED;
-    hdr->Consumer.XrunCount           = 0U;
-    hdr->Consumer.RequestedAsioCpu    = NUDDC_CPU_UNCHANGED;
-    hdr->Consumer.SubmittedFrameIndex = 0ULL;
-    hdr->Consumer.TimingSeq           = 0U;
-    hdr->Consumer.ActiveQueueCount    = 0U;
+    hdr->Consumer.StreamState      = NUDDC_STATE_OPENED;
+    hdr->Consumer.RequestedAsioCpu = NUDDC_CPU_UNCHANGED;
 
-    DevCtx->Shm.OwnerProcess           = ownerProc;
-    DevCtx->Shm.SectionObject          = sectionObj;
-    DevCtx->Shm.SectionSystemVa        = sectionSystemVa;
-    DevCtx->Shm.ShmPinMdl              = pinMdl;
-    DevCtx->Shm.FormatConfigured        = FALSE;
-    DevCtx->Shm.ConfiguredRateHz        = 0U;
-    DevCtx->Shm.ConfiguredFormatTag     = NUDDC_FMT_NONE;
-    DevCtx->Shm.ConfiguredBufferFrames  = 0U;
-    DevCtx->Shm.ConfiguredSilenceWord   = NUDDC_SILENCE_WORD_PCM;
-    DevCtx->Shm.ConfiguredRingCapFrames = NUDDC_RING_CAPACITY_FRAMES;
-    RtlZeroMemory(&DevCtx->Shm.ConfiguredAltCap, sizeof(DevCtx->Shm.ConfiguredAltCap));
+    DevCtx->Shm.OwnerProcess    = ownerProc;
+    DevCtx->Shm.SectionObject   = sectionObj;
+    DevCtx->Shm.SectionSystemVa = sectionSystemVa;
+    DevCtx->Shm.ShmPinMdl       = pinMdl;
+    NuddcShmClearSavedFormat(DevCtx);
 
     NuddcShmCommitLocked(DevCtx, kernelVa, dmaMdl, notifyEvent, isContiguous, isBelow4GB);
     InterlockedExchangePointer(&DevCtx->Shm.ShmUserVa, userVa);
@@ -457,15 +477,11 @@ NuddcShmOpenStreamInCallerContext(
 
 Exit:
     if (dmaMdl != NULL) {
-        if (dmaMdlLocked) {
-            MmUnlockPages(dmaMdl);
-        }
+        MmUnlockPages(dmaMdl);
         IoFreeMdl(dmaMdl);
     }
     if (pinMdl != NULL) {
-        if (pinMdlLocked) {
-            MmUnlockPages(pinMdl);
-        }
+        MmUnlockPages(pinMdl);
         IoFreeMdl(pinMdl);
     }
     if (sectionSystemVa != NULL) {
@@ -706,13 +722,7 @@ NuddcEvtFileCleanup(
         ObDereferenceObject(ownerProc);
     }
 
-    devCtx->Shm.FormatConfigured        = FALSE;
-    devCtx->Shm.ConfiguredRateHz        = 0U;
-    devCtx->Shm.ConfiguredFormatTag     = NUDDC_FMT_NONE;
-    devCtx->Shm.ConfiguredBufferFrames  = 0U;
-    devCtx->Shm.ConfiguredSilenceWord   = NUDDC_SILENCE_WORD_PCM;
-    devCtx->Shm.ConfiguredRingCapFrames = NUDDC_RING_CAPACITY_FRAMES;
-    RtlZeroMemory(&devCtx->Shm.ConfiguredAltCap, sizeof(devCtx->Shm.ConfiguredAltCap));
+    NuddcShmClearSavedFormat(devCtx);
 
     if (ReadAcquire(&devCtx->ActiveStreamOwner) != NUDDC_OWNER_WASAPI) {
         WriteRelease(&devCtx->StreamState, NUDDC_STATE_CLOSED);

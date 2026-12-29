@@ -12,7 +12,7 @@ Class       = NuddcMinimalUsb
 ClassGuid   = {6E3D7A41-9B12-4F8C-A310-20B130660010}
 Provider    = %ManufacturerName%
 CatalogFile = nuddc_hybrid.cat
-DriverVer   = 12/28/2026,1.2.3.0
+DriverVer   = 12/29/2026,1.2.4.0
 PnpLockdown = 1
 
 [DestinationDirs]

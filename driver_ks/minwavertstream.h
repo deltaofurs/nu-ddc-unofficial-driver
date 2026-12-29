@@ -135,7 +135,12 @@ private:
     _IRQL_requires_(PASSIVE_LEVEL)
     VOID FreeBufferInternal();
 
-    /* Non-paged local notification event helpers (D0 resume failure wakeup) */
+    /* Non-paged Hot-4 shared position query helper */
+    _IRQL_requires_max_(DISPATCH_LEVEL)
+    __declspec(noinline)
+    NTSTATUS QueryBusPositionFast(_Out_ PNUDDC_KS_POSITION OutPos) const;
+
+    /* Non-paged local notification event helpers (D0 resume failure wakeup & teardown) */
     _IRQL_requires_max_(DISPATCH_LEVEL)
     VOID TrackLocalNotifyEvent(_In_ PKEVENT NotificationEvent);
 
@@ -143,21 +148,20 @@ private:
     VOID UntrackLocalNotifyEvent(_In_ PKEVENT NotificationEvent);
 
     _IRQL_requires_max_(DISPATCH_LEVEL)
-    VOID SignalLocalNotifyEvents();
+    VOID ProcessLocalNotifyEvents(_In_ BOOLEAN SignalAndKeep);
 
-    _IRQL_requires_max_(DISPATCH_LEVEL)
-    VOID ClearLocalNotifyEvents();
-
-    PNUDDC_KS_ADAPTER m_Adapter;
-    CMiniportWaveRT*  m_Miniport;
-    PPORTWAVERTSTREAM m_PortStream;
-
-    /* Hot-path cached parent bus handles (lifetime pinned by held m_Adapter COM ref) */
+    /* Hot-4 fields packed contiguously for single-CL access (48B, pinned by m_Adapter COM ref) */
     PVOID                         m_StreamHandle;
     PVOID                         m_BusContext;
     PFN_NUDDC_KS_GET_POSITION     m_BusGetPosition;
     PFN_NUDDC_KS_SET_WRITE_PACKET m_BusSetWritePacket;
     const volatile LONG*          m_pDeviceRemoved;
+    volatile LONG                 m_RunningForPoll; /* 1 only while KSSTATE_RUN && !m_SuspendedForPower */
+    volatile LONG                 m_ResumeFailed;   /* 1 when D0 resume StartWaveRtStream failed */
+
+    PNUDDC_KS_ADAPTER m_Adapter;
+    CMiniportWaveRT*  m_Miniport;
+    PPORTWAVERTSTREAM m_PortStream;
 
     ULONG             m_SampleRateHz;
     ULONG             m_FrameStrideBytes;
@@ -165,8 +169,6 @@ private:
     KSSTATE           m_State;
     BOOLEAN           m_SuspendedForPower;
     BOOLEAN           m_RegisteredWithAdapter;
-    volatile LONG     m_RunningForPoll; /* 1 only while KSSTATE_RUN && !m_SuspendedForPower (lock-free poll) */
-    volatile LONG     m_ResumeFailed;   /* 1 when D0 resume StartWaveRtStream failed (wakes/signals error) */
 
     /* Local SpinLock-protected copy of registered WaveRT events for D0-resume failure wakeup */
     KSPIN_LOCK        m_EventLock;

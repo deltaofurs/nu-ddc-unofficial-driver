@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cmake_policy(SET CMP0091 NEW)
     project(nuddc_asio_standalone
-        VERSION 1.2.3.0
+        VERSION 1.2.4.0
         DESCRIPTION "NU-DDC Unofficial Minimal Low-Latency Audio COM DLL"
         LANGUAGES CXX
     )
@@ -119,7 +119,7 @@ if(MSVC)
             /EHs-c-
             /GR-
             /d1trimfile:${CMAKE_CURRENT_SOURCE_DIR}/..
-            $<$<NOT:$<CONFIG:Debug>>:/Oi;/Gy;/Gw;/GF>
+            $<$<NOT:$<CONFIG:Debug>>:/Oi;/Gy;/Gw;/GF;/volatileMetadata->
             $<$<CONFIG:Release>:/Zi>
     )
 
@@ -145,7 +145,7 @@ if(MSVC)
 
     target_link_options(nuddc_asio
         PRIVATE
-            $<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF;/LTCG;/PDBALTPATH:%_PDB%>
+            $<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF;/LTCG;/PDBALTPATH:%_PDB%;/EMITVOLATILEMETADATA:NO>
     )
 
     # x64-only CET Shadow Stack compatibility (never pass on x86; generic CPU tuning for Intel & AMD).

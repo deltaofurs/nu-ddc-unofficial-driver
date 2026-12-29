@@ -149,13 +149,14 @@ try {
         $ksBound = $false
         $triedKsForceBind = $false
         for ($i = 0; $i -lt 24; $i++) {
-            $kids = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-                Where-Object { $null -ne $_ -and $null -ne $_.InstanceId -and $_.InstanceId -like 'NUDDC_ENUM\VID_20B1&PID_3066&KS*' })
+            $rawKids = Get-NuddcPresentKsChildDevices
+            $kids = @()
+            if ($null -ne $rawKids) { $kids = @($rawKids) }
             if ($kids.Count -ge $parentIds.Count) {
                 $allKidsReady = $true
                 foreach ($kid in $kids) {
                     $kSvc = (Get-NuddcDeviceServiceName -Device $kid).ToLowerInvariant()
-                    if ($kid.Status -ne 'OK' -or $kid.Class -ne 'MEDIA' -or $kSvc -ne 'nuddc_ks') {
+                    if ($kid.Status -ne 'OK' -or $kid.ProblemCode -ne 0 -or -not $kid.IsStarted -or $kid.Class -ne 'MEDIA' -or $kSvc -ne 'nuddc_ks') {
                         $allKidsReady = $false
                         break
                     }

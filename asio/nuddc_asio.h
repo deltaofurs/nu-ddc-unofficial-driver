@@ -32,6 +32,136 @@ namespace nuddc::asio {
 // device interface lists to prevent unbounded HeapAlloc from malformed PnP state.
 inline constexpr ULONG kCmMaxListChars = 1048576UL;
 
+// [RT6-1] Zero-DLL QueryDosDeviceW device discovery constants & pure 2-pass scanner.
+inline constexpr wchar_t kNuddcDosDeviceGuidSuffix[] = L"#{6e3d7a41-9b12-4f8c-a310-20b130660001}";
+inline constexpr wchar_t kNuddcPriorityVidPid[]      = L"VID_20B1&PID_3066";
+
+inline constexpr bool IsNuddcAccessConflictError(DWORD err) noexcept
+{
+    return (err == ERROR_SHARING_VIOLATION) ||
+           (err == ERROR_BUSY) ||
+           (err == ERROR_ACCESS_DENIED);
+}
+
+inline bool ContainsAsciiCaseInsensitiveN(const wchar_t* haystack,
+                                          size_t haystackLen,
+                                          const wchar_t* needle) noexcept
+{
+    if (haystack == nullptr || needle == nullptr || needle[0] == L'\0') {
+        return false;
+    }
+    size_t needleLen = 0U;
+    while (needle[needleLen] != L'\0') {
+        ++needleLen;
+    }
+    if (needleLen == 0U || needleLen > haystackLen) {
+        return false;
+    }
+    const size_t limit = haystackLen - needleLen;
+    for (size_t i = 0U; i <= limit; ++i) {
+        bool match = true;
+        for (size_t j = 0U; j < needleLen; ++j) {
+            wchar_t a = haystack[i + j];
+            wchar_t b = needle[j];
+            if (a >= L'A' && a <= L'Z') { a = static_cast<wchar_t>(a + (L'a' - L'A')); }
+            if (b >= L'A' && b <= L'Z') { b = static_cast<wchar_t>(b + (L'a' - L'A')); }
+            if (a != b) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Pure 2-pass scanner over a QueryDosDeviceW(nullptr, ...) double-NUL-terminated buffer:
+//   Pass 0: entries matching BOTH GUID suffix and priority VID_20B1&PID_3066
+//   Pass 1: remaining entries matching GUID suffix (fallback)
+// Invokes onCandidate(entryPtr, entryLen) for each candidate; stops early if callback returns true.
+// Strictly bounded by writtenChars <= bufCap; never reads past writtenChars.
+template <typename CallbackFn>
+inline bool ForEachNuddcDosDeviceInQueryBuffer(const wchar_t* dosBuf,
+                                               size_t writtenChars,
+                                               size_t bufCap,
+                                               CallbackFn&& onCandidate) noexcept
+{
+    if (dosBuf == nullptr || bufCap == 0U || writtenChars == 0U) {
+        return false;
+    }
+    const size_t limit = (writtenChars <= bufCap) ? writtenChars : bufCap;
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t pos = 0U;
+        while (pos < limit) {
+            if (dosBuf[pos] == L'\0') {
+                break;
+            }
+            size_t end = pos;
+            while (end < limit && dosBuf[end] != L'\0') {
+                ++end;
+            }
+            if (end >= limit) {
+                // Reject unterminated trailing entry safely.
+                break;
+            }
+            const size_t entryLen = end - pos;
+            const wchar_t* entry  = dosBuf + pos;
+            pos = end + 1U;
+
+            if (entryLen == 0U ||
+                !ContainsAsciiCaseInsensitiveN(entry, entryLen, kNuddcDosDeviceGuidSuffix)) {
+                continue;
+            }
+            const bool isPriority =
+                ContainsAsciiCaseInsensitiveN(entry, entryLen, kNuddcPriorityVidPid);
+            if ((pass == 0 && !isPriority) || (pass == 1 && isPriority)) {
+                continue;
+            }
+            if (onCandidate(entry, entryLen)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Testable convenience selector: returns the Nth (0-indexed) prioritized "\\?\" device path.
+inline bool SelectNuddcDosDeviceFromQueryBuffer(const wchar_t* dosBuf,
+                                                size_t writtenChars,
+                                                size_t bufCap,
+                                                size_t targetIndex,
+                                                wchar_t* outPath,
+                                                size_t outPathCap) noexcept
+{
+    if (outPath != nullptr && outPathCap > 0U) {
+        outPath[0] = L'\0';
+    }
+    if (outPath == nullptr || outPathCap < 6U) {
+        return false;
+    }
+    size_t seen = 0U;
+    return ForEachNuddcDosDeviceInQueryBuffer(
+        dosBuf, writtenChars, bufCap,
+        [&](const wchar_t* entry, size_t entryLen) noexcept -> bool {
+            if (seen == targetIndex) {
+                if (4U + entryLen >= outPathCap) {
+                    return false;
+                }
+                outPath[0] = L'\\';
+                outPath[1] = L'\\';
+                outPath[2] = L'?';
+                outPath[3] = L'\\';
+                std::wmemcpy(outPath + 4U, entry, entryLen);
+                outPath[4U + entryLen] = L'\0';
+                return true;
+            }
+            ++seen;
+            return false;
+        });
+}
+
 // Pure Multi-SZ device interface selector (bounded strictly by multiSzChars <= kCmMaxListChars).
 // Selects the first NUL-terminated non-empty entry that fits in outPath[0..outPathCap-1].
 // Rejects null pointers, empty lists, malformed unterminated buffers, oversized lists, and
@@ -111,7 +241,7 @@ public:
     // -------------------------------------------------------------------------
     // IUnknown (3 methods, STDMETHODCALLTYPE / __stdcall on x86)
     // -------------------------------------------------------------------------
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, _COM_Outptr_ void** ppvObject) override;
     ULONG   STDMETHODCALLTYPE AddRef() override;
     ULONG   STDMETHODCALLTYPE Release() override;
 
@@ -159,6 +289,9 @@ private:
     static void  DeferredDestroyTrampoline(void* ctx) noexcept;
 
     bool      TryAddRef() noexcept;
+    bool      SpawnDetachedNotifierThread(LPTHREAD_START_ROUTINE threadProc,
+                                          uint64_t expectedGen,
+                                          AsioMessageFn asioMsg) noexcept;
     void      LaunchAsyncResetNotifier(AsioMessageFn asioMessage) noexcept;
     void      LaunchAsyncLatenciesChangedNotifier(AsioMessageFn asioMessage) noexcept;
     void      LaunchAsyncBufferResetNotifier(AsioMessageFn asioMessage,
@@ -166,6 +299,7 @@ private:
     bool      CheckAndNotifyPreferredBufferChange(uint64_t expectedBufGen) noexcept;
     void      StartPanelWatcherLocked(HANDLE hProcess, uint64_t expectedBufGen) noexcept;
     void      StopPanelWatcherLocked() noexcept;
+    bool      ProbeAndOpenNuddcDosDevice(bool& outHardError) noexcept;
     bool      EnumerateDevicePath() noexcept;
     bool      OpenDeviceHandle() noexcept;
     void      CloseDeviceHandle() noexcept;
@@ -189,6 +323,10 @@ private:
                                         bool clampCachedOnFailure,
                                         uint32_t* outUrbMs = nullptr,
                                         uint32_t* outQueueCount = nullptr) noexcept;
+    void      SyncCachedTuningFromShmOrStats(uint32_t sampleRateHz,
+                                             bool clampCachedOnFailure,
+                                             uint32_t* outUrbMs = nullptr,
+                                             uint32_t* outQueueCount = nullptr) noexcept;
     bool      ApplyFormatToKernel(uint32_t sampleRateHz,
                                   uint32_t bufferFrames,
                                   DWORD* outLastError = nullptr) noexcept;
@@ -197,7 +335,8 @@ private:
     void      ResolveEffectiveAsioUrbAndQueue(uint32_t sampleRateHz,
                                               uint32_t& outUrbMs,
                                               uint32_t& outQueueCount,
-                                              uint32_t* outBatchMult = nullptr) const noexcept;
+                                              uint32_t* outBatchMult = nullptr,
+                                              uint32_t* outRingCap = nullptr) const noexcept;
     uint32_t  ComputeUsbQueueFrames(uint32_t sampleRateHz) const noexcept;
     void      SetErrorMessage(const char* fmt, ...) noexcept;
 
@@ -208,12 +347,13 @@ private:
     // RunLoop, getSamplePosition, getLatencies, and outputReady NEVER acquire m_lifecycleLock.
     mutable CRITICAL_SECTION m_lifecycleLock{};
 
-    // Device & kernel communication state (fixed path buffer: zero heap / zero MSVCP140)
-    wchar_t             m_devicePath[512] = {};
+    // Device & kernel communication state (fixed path buffer: zero heap / zero MSVCP140;
+    // NUL-terminated in constructor rather than full-array zero-filled on every CreateInstance).
+    wchar_t             m_devicePath[512];
     HANDLE              m_hDevice        = INVALID_HANDLE_VALUE;
     HANDLE              m_hNotifyEvent   = nullptr;
     HANDLE              m_hIoCancelEvent = nullptr;
-    NUDDC_CAPS_OUT      m_caps{};
+    uint32_t            m_supportedRatesMask = 0U;
     std::atomic<bool>   m_initialized{false};
     bool                m_streamOpened       = false;
     bool                m_buffersCreated     = false;
@@ -266,16 +406,15 @@ private:
     std::atomic<bool>          m_channelActive[2]{};
     int32_t*            m_channelBuffers[2][2] = { {nullptr, nullptr}, {nullptr, nullptr} };
 
-    // Host callbacks & SIMD dispatcher
+    // Host callbacks
     ASIOCallbacks       m_callbacks{};
     bool                m_useTimeInfo          = false;
-    StereoInterleaveFn  m_interleaveFn         = nullptr;
 
     // Real-time MMCSS worker thread
     MmcssAudioThread    m_workerThread;
 
-    // Last human-readable error message (max kASIOErrorMessageLength = 124 bytes)
-    char                m_errorMessage[kASIOErrorMessageLength] = {};
+    // Last human-readable error message (max kASIOErrorMessageLength = 124 bytes; NUL-init in ctor)
+    char                m_errorMessage[kASIOErrorMessageLength];
 };
 #pragma warning(pop)
 

@@ -2086,9 +2086,10 @@ NUDDC_TEST(UserSpaceVirtualLockAndPeTextPinHardening) {
         NUDDC_EXPECT_FALSE(pin.AcquireForModule(nullptr));
 
         NUDDC_ASSERT_TRUE(pin.AcquireForModule(hSelf));
+        const size_t pinnedBytes = pin.GetPinnedBytes();
         NUDDC_EXPECT_EQ(pin.GetRefCount(), 1U);
         NUDDC_EXPECT_TRUE(pin.IsPinned());
-        NUDDC_EXPECT_EQ(pin.GetPinnedBytes(), span.bytes);
+        NUDDC_EXPECT_GE(pinnedBytes, span.bytes);
 
         NUDDC_ASSERT_TRUE(pin.AcquireForModule(hSelf));
         NUDDC_EXPECT_EQ(pin.GetRefCount(), 2U);
@@ -2098,7 +2099,7 @@ NUDDC_TEST(UserSpaceVirtualLockAndPeTextPinHardening) {
         pin.Release();
         NUDDC_EXPECT_EQ(pin.GetRefCount(), 1U);
         NUDDC_EXPECT_TRUE(pin.IsPinned());
-        NUDDC_EXPECT_EQ(pin.GetPinnedBytes(), span.bytes);
+        NUDDC_EXPECT_EQ(pin.GetPinnedBytes(), pinnedBytes);
 
         /* Second Release: refcount drops 1 -> 0, pages cleanly unlocked */
         pin.Release();
@@ -4719,6 +4720,447 @@ NUDDC_TEST(V123_B1_NoMmcssGuardsAutoFollowAndLiveFallback) {
             CloseHandle(hNotify);
         }
     }
+}
+
+NUDDC_TEST(Phase2_ComputeRingWatermarksAndUnrolledNoSimdExact) {
+    /* 1. Verify ComputeRingWatermarks() matches the 4 legacy inline helpers bit-for-bit */
+    const uint32_t rates[]    = { 44100U, 48000U, 88200U, 96000U, 176400U, 192000U, 352800U, 384000U, 705600U };
+    const uint32_t bufs[]     = { 0U, 64U, 256U, 1024U, 3072U, 3528U, 4096U, 6144U, 7056U, 8192U };
+    const uint32_t urbs[]     = { 1U, 4U, 8U, 16U };
+    const uint32_t queues[]   = { 0U, 2U, 3U, 6U };
+    const uint32_t batches[]  = { 0U, 1U, 2U, 4U, 8U };
+    const uint32_t ringCaps[] = { 0U, 4096U, 16384U, 32768U, 65536U };
+
+    for (uint32_t sr : rates) {
+        for (uint32_t bf : bufs) {
+            for (uint32_t urb : urbs) {
+                for (uint32_t q : queues) {
+                    for (uint32_t b : batches) {
+                        for (uint32_t rc : ringCaps) {
+                            const RingWatermarks wm = ComputeRingWatermarks(bf, urb, sr, rc, q, b);
+                            const uint32_t expBatch  = ComputeEffectiveAsioBatchMultiplier(bf, urb, sr, rc, q, b);
+                            const uint32_t expFloor  = ComputeUsbSafetyFloorFrames(urb, sr, q);
+                            const uint32_t expTarget = ComputeTargetRingFill(bf, urb, sr, rc, q, expBatch);
+                            const uint32_t expLow    = ComputeNotifyLowWaterMark(expTarget, bf, expBatch, expFloor);
+                            NUDDC_EXPECT_EQ(wm.effBatchMult, expBatch);
+                            NUDDC_EXPECT_EQ(wm.usbFloor, expFloor);
+                            NUDDC_EXPECT_EQ(wm.targetFill, expTarget);
+                            NUDDC_EXPECT_EQ(wm.lowWaterMark, expLow);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Verify 4x-unrolled NoSimd & NoSimdNt across all tail lengths 0..33 & 1023..1025 + null inputs */
+    const uint32_t testLens[] = { 0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 15U, 16U, 17U, 31U, 32U, 33U, 1023U, 1024U, 1025U };
+    for (uint32_t len : testLens) {
+        std::vector<int32_t> chL(len), chR(len);
+        for (uint32_t i = 0U; i < len; ++i) {
+            chL[i] = static_cast<int32_t>(0x13579BDFU ^ (i * 2654435761U));
+            chR[i] = static_cast<int32_t>(0x2468ACE0U ^ (i * 2246822519U));
+        }
+        const size_t dstElems = static_cast<size_t>(len) * 2U + 4U;
+        std::vector<int32_t> outNoSimd(dstElems, 0x55555555);
+        std::vector<int32_t> outNoSimdNt(dstElems, 0x55555555);
+        NuddcInterleavePcmS32NoSimd(outNoSimd.data(), chL.data(), chR.data(), len);
+        NuddcInterleavePcmS32NoSimdNt(outNoSimdNt.data(), chL.data(), chR.data(), len);
+        for (uint32_t i = 0U; i < len; ++i) {
+            NUDDC_EXPECT_EQ(outNoSimd[static_cast<size_t>(i) * 2U], chL[i]);
+            NUDDC_EXPECT_EQ(outNoSimd[static_cast<size_t>(i) * 2U + 1U], chR[i]);
+            NUDDC_EXPECT_EQ(outNoSimdNt[static_cast<size_t>(i) * 2U], chL[i]);
+            NUDDC_EXPECT_EQ(outNoSimdNt[static_cast<size_t>(i) * 2U + 1U], chR[i]);
+        }
+        /* Guard tail sentinels untouched */
+        for (size_t g = static_cast<size_t>(len) * 2U; g < dstElems; ++g) {
+            NUDDC_EXPECT_EQ(outNoSimd[g], 0x55555555);
+            NUDDC_EXPECT_EQ(outNoSimdNt[g], 0x55555555);
+        }
+    }
+
+    /* 3. Verify 10 MHz 32-bit ReadInterpolatedPosition fast-path cap across standard audio rates */
+    TestShm shm;
+    NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+    shm.hdr->Meta.QpcFrequencyHz = 10000000ULL;
+    LARGE_INTEGER nowLi{};
+    QueryPerformanceCounter(&nowLi);
+    const uint64_t staleDpcQpc = (static_cast<uint64_t>(nowLi.QuadPart) > 10000000ULL)
+        ? (static_cast<uint64_t>(nowLi.QuadPart) - 10000000ULL)
+        : 1ULL;
+    const uint32_t fastRates[] = { 44100U, 48000U, 88200U, 96000U, 176400U, 192000U, 352800U, 384000U, 705600U, 768000U };
+    for (uint32_t sr : fastRates) {
+        MmcssAudioThread reader;
+        ShmStoreRelease32(&shm.hdr->Consumer.TimingSeq, 2U);
+        ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 100000ULL);
+        ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, staleDpcQpc);
+        const TimingSnapshot snap = reader.ReadInterpolatedPosition(shm.hdr, sr);
+        const uint64_t expectedMaxExtra = (32ULL * static_cast<uint64_t>(sr)) / 1000ULL;
+        NUDDC_EXPECT_EQ(snap.samplePosition, 100000ULL + expectedMaxExtra);
+    }
+}
+
+NUDDC_TEST(RT6_TebTidHotPeSectionsRtStackLockAndDosDeviceDiscovery) {
+    /* 1. [RT6-6d-i] 1-instruction TEB UniqueThread matches GetCurrentThreadId on main & worker threads */
+    NUDDC_EXPECT_EQ(ReadCurrentThreadIdFast(), GetCurrentThreadId());
+    {
+        struct TidCheckCtx {
+            DWORD fastTid = 0U;
+            DWORD winTid  = 0U;
+        } ctx{};
+        HANDLE hThr = CreateThread(
+            nullptr, 0U,
+            [](LPVOID p) -> DWORD {
+                auto* c = static_cast<TidCheckCtx*>(p);
+                c->fastTid = ReadCurrentThreadIdFast();
+                c->winTid  = GetCurrentThreadId();
+                return 0U;
+            },
+            &ctx, 0U, nullptr);
+        NUDDC_ASSERT_TRUE(hThr != nullptr);
+        WaitForSingleObject(hThr, 5000U);
+        CloseHandle(hThr);
+        NUDDC_EXPECT_NE(ctx.winTid, static_cast<DWORD>(0U));
+        NUDDC_EXPECT_EQ(ctx.fastTid, ctx.winTid);
+    }
+
+    /* 2. [A4d] Tear-free 64-bit SHM helpers round-trip across high-bit patterns (x86 direct SSE2 reg & x64) */
+    {
+        alignas(8) volatile uint64_t slot = 0ULL;
+        const uint64_t patterns[] = {
+            0ULL,
+            0x00000000FFFFFFFFULL,
+            0xFFFFFFFF00000000ULL,
+            0x1122334455667788ULL,
+            0x80000000FEDCBA98ULL,
+            0xFFFFFFFFFFFFFFFFULL
+        };
+        for (uint64_t pat : patterns) {
+            ShmStoreRelaxed64(&slot, pat);
+            NUDDC_EXPECT_EQ(ShmLoadAcquire64(&slot), pat);
+            ShmStoreRelease64(&slot, ~pat);
+            NUDDC_EXPECT_EQ(ShmLoadAcquire64(&slot), ~pat);
+        }
+    }
+
+    /* 3. [RT5-4 / A3] Live HMODULE FindPeHotSectionsFromImage + RefcountedCodePin multi-section symmetry */
+    {
+        HMODULE hSelf = GetModuleHandleW(nullptr);
+        NUDDC_ASSERT_TRUE(hSelf != nullptr);
+
+        ModuleHotSections liveSecs{};
+        NUDDC_ASSERT_TRUE(FindPeHotSectionsFromImage(hSelf, 0U, liveSecs));
+        NUDDC_EXPECT_GE(liveSecs.count, static_cast<size_t>(1U));
+        NUDDC_EXPECT_LE(liveSecs.count, ModuleHotSections::kMaxSpans);
+        NUDDC_EXPECT_TRUE(liveSecs.spans[0].base != nullptr);
+        NUDDC_EXPECT_GE(liveSecs.spans[0].bytes, static_cast<size_t>(4096U));
+
+        /* Verify strict 4 KB page non-overlap across all returned hot spans */
+        for (size_t i = 0U; i < liveSecs.count; ++i) {
+            const uintptr_t aStart = reinterpret_cast<uintptr_t>(liveSecs.spans[i].base) & ~static_cast<uintptr_t>(4095U);
+            const uintptr_t aEnd   = (reinterpret_cast<uintptr_t>(liveSecs.spans[i].base) + liveSecs.spans[i].bytes - 1U) & ~static_cast<uintptr_t>(4095U);
+            for (size_t j = i + 1U; j < liveSecs.count; ++j) {
+                const uintptr_t bStart = reinterpret_cast<uintptr_t>(liveSecs.spans[j].base) & ~static_cast<uintptr_t>(4095U);
+                const uintptr_t bEnd   = (reinterpret_cast<uintptr_t>(liveSecs.spans[j].base) + liveSecs.spans[j].bytes - 1U) & ~static_cast<uintptr_t>(4095U);
+                NUDDC_EXPECT_FALSE(aStart <= bEnd && bStart <= aEnd);
+            }
+        }
+
+        RefcountedCodePin pin;
+        NUDDC_ASSERT_TRUE(pin.AcquireForModule(hSelf));
+        NUDDC_EXPECT_EQ(pin.GetRefCount(), 1U);
+        NUDDC_EXPECT_TRUE(pin.IsPinned());
+        NUDDC_EXPECT_GE(pin.GetPinnedSpanCount(), static_cast<size_t>(1U));
+        NUDDC_EXPECT_GE(pin.GetPinnedBytes(), liveSecs.spans[0].bytes);
+        NUDDC_ASSERT_TRUE(pin.AcquireForModule(hSelf));
+        NUDDC_EXPECT_EQ(pin.GetRefCount(), 2U);
+        pin.Release();
+        NUDDC_EXPECT_EQ(pin.GetRefCount(), 1U);
+        NUDDC_EXPECT_TRUE(pin.IsPinned());
+        pin.Release();
+        NUDDC_EXPECT_EQ(pin.GetRefCount(), 0U);
+        NUDDC_EXPECT_FALSE(pin.IsPinned());
+        NUDDC_EXPECT_EQ(pin.GetPinnedSpanCount(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(pin.GetPinnedBytes(), static_cast<size_t>(0U));
+    }
+
+    /* 4. [RT5-4 / A3] Synthetic PE32 AND PE32+ parsing: .text/.rdata/.data included;
+     *    .rsrc/.reloc/.pdata/.tls excluded; discardable skipped; 4 KB page overlap rejected. */
+    {
+        auto buildAndTestSyntheticPe = [&](bool isPe64, bool overlapRdataOnTextPage, bool discardableData) {
+            constexpr size_t kImgSize = 0x10000U;
+            auto* img = static_cast<uint8_t*>(_aligned_malloc(kImgSize, 4096U));
+            NUDDC_ASSERT_TRUE(img != nullptr);
+            std::memset(img, 0, kImgSize);
+
+            auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img);
+            dos->e_magic  = IMAGE_DOS_SIGNATURE;
+            dos->e_lfanew = 0x80L;
+
+            const size_t ntOff = static_cast<size_t>(dos->e_lfanew);
+            const DWORD ntSig = IMAGE_NT_SIGNATURE;
+            std::memcpy(img + ntOff, &ntSig, sizeof(ntSig));
+
+            IMAGE_FILE_HEADER fh{};
+            fh.NumberOfSections     = 7U;
+            fh.SizeOfOptionalHeader = static_cast<WORD>(isPe64 ? sizeof(IMAGE_OPTIONAL_HEADER64) : sizeof(IMAGE_OPTIONAL_HEADER32));
+            std::memcpy(img + ntOff + sizeof(DWORD), &fh, sizeof(fh));
+
+            const size_t optOff = ntOff + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
+            if (isPe64) {
+                IMAGE_OPTIONAL_HEADER64 opt{};
+                opt.Magic       = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+                opt.SizeOfImage = static_cast<DWORD>(kImgSize);
+                std::memcpy(img + optOff, &opt, sizeof(opt));
+            } else {
+                IMAGE_OPTIONAL_HEADER32 opt{};
+                opt.Magic       = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+                opt.SizeOfImage = static_cast<DWORD>(kImgSize);
+                std::memcpy(img + optOff, &opt, sizeof(opt));
+            }
+
+            const size_t secOff = optOff + fh.SizeOfOptionalHeader;
+            auto putSec = [&](size_t idx, const char* name, DWORD rva, DWORD vsize, DWORD chars) {
+                IMAGE_SECTION_HEADER s{};
+                std::memcpy(s.Name, name, (std::min)(std::strlen(name), static_cast<size_t>(8U)));
+                s.VirtualAddress   = rva;
+                s.Misc.VirtualSize = vsize;
+                s.Characteristics  = chars;
+                std::memcpy(img + secOff + idx * sizeof(IMAGE_SECTION_HEADER), &s, sizeof(s));
+            };
+
+            putSec(0U, ".text",  0x1000U, 0x0800U, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ);
+            putSec(1U, ".rdata", overlapRdataOnTextPage ? 0x1900U : 0x2000U, 0x0500U, IMAGE_SCN_MEM_READ);
+            putSec(2U, ".data",  0x3000U, 0x0400U,
+                   IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | (discardableData ? IMAGE_SCN_MEM_DISCARDABLE : 0U));
+            putSec(3U, ".pdata", 0x4000U, 0x0400U, IMAGE_SCN_MEM_READ);
+            putSec(4U, ".rsrc",  0x5000U, 0x0400U, IMAGE_SCN_MEM_READ);
+            putSec(5U, ".reloc", 0x6000U, 0x0400U, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE);
+            putSec(6U, ".tls",   0x7000U, 0x0200U, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+
+            ModuleHotSections secs{};
+            NUDDC_ASSERT_TRUE(FindPeHotSectionsFromImage(img, kImgSize, secs));
+            const size_t expectedCount = 1U + (overlapRdataOnTextPage ? 0U : 1U) + (discardableData ? 0U : 1U);
+            NUDDC_EXPECT_EQ(secs.count, expectedCount);
+            NUDDC_EXPECT_EQ(secs.spans[0].base, static_cast<const void*>(img + 0x1000U));
+            NUDDC_EXPECT_EQ(secs.spans[0].bytes, static_cast<size_t>(0x0800U));
+            if (!overlapRdataOnTextPage && !discardableData) {
+                NUDDC_EXPECT_EQ(secs.spans[1].base, static_cast<const void*>(img + 0x2000U));
+                NUDDC_EXPECT_EQ(secs.spans[2].base, static_cast<const void*>(img + 0x3000U));
+            } else if (overlapRdataOnTextPage && !discardableData) {
+                NUDDC_EXPECT_EQ(secs.spans[1].base, static_cast<const void*>(img + 0x3000U));
+            }
+            _aligned_free(img);
+        };
+
+        buildAndTestSyntheticPe(false, false, false);
+        buildAndTestSyntheticPe(true,  false, false);
+        buildAndTestSyntheticPe(false, true,  false);
+        buildAndTestSyntheticPe(true,  true,  false);
+        buildAndTestSyntheticPe(true,  false, true);
+    }
+
+    /* 5. [RT6-6c] ScopedRtStackLock 2-stage VirtualQuery 32 KiB stack lock & symmetric unlock */
+    {
+        struct StackLockResult {
+            bool   locked      = false;
+            size_t lockedBytes = 0U;
+            bool   pageAligned = false;
+            bool   unlockedOk  = false;
+        } res{};
+
+        HANDLE hThr = CreateThread(
+            nullptr, 64U * 1024U,
+            [](LPVOID p) -> DWORD {
+                auto* r = static_cast<StackLockResult*>(p);
+                ScopedRtStackLock lock;
+                r->locked      = lock.LockCurrentThreadStackPages(ScopedRtStackLock::kDefaultStackLockBytes);
+                r->lockedBytes = lock.LockedBytes();
+                r->pageAligned = (reinterpret_cast<uintptr_t>(lock.LockedBase()) & 4095U) == 0U;
+                lock.Unlock();
+                r->unlockedOk  = !lock.IsLocked() && (lock.LockedBytes() == 0U);
+                return 0U;
+            },
+            &res, 0U, nullptr);
+        NUDDC_ASSERT_TRUE(hThr != nullptr);
+        WaitForSingleObject(hThr, 5000U);
+        CloseHandle(hThr);
+        NUDDC_EXPECT_TRUE(res.locked);
+        NUDDC_EXPECT_EQ(res.lockedBytes, static_cast<size_t>(32U * 1024U));
+        NUDDC_EXPECT_TRUE(res.pageAligned);
+        NUDDC_EXPECT_TRUE(res.unlockedOk);
+    }
+
+    /* 6. [RT6-1] QueryDosDeviceW 2-pass discovery & access-conflict error classification */
+    {
+        NUDDC_EXPECT_TRUE(IsNuddcAccessConflictError(ERROR_SHARING_VIOLATION));
+        NUDDC_EXPECT_TRUE(IsNuddcAccessConflictError(ERROR_BUSY));
+        NUDDC_EXPECT_TRUE(IsNuddcAccessConflictError(ERROR_ACCESS_DENIED));
+        NUDDC_EXPECT_FALSE(IsNuddcAccessConflictError(ERROR_FILE_NOT_FOUND));
+        NUDDC_EXPECT_FALSE(IsNuddcAccessConflictError(ERROR_PATH_NOT_FOUND));
+
+        const wchar_t dosList[] =
+            L"COM1\0"
+            L"USB#VID_9999&PID_0001#generic#{6e3d7a41-9b12-4f8c-a310-20b130660001}\0"
+            L"USB#VID_20B1&PID_3066#0001#{6E3D7A41-9B12-4F8C-A310-20B130660001}\0"
+            L"GLOBALROOT\0";
+        const size_t totalChars = sizeof(dosList) / sizeof(dosList[0]);
+        wchar_t outPath[256]{};
+
+        /* Pass 0 prioritizes VID_20B1&PID_3066 even when listed after a generic GUID entry */
+        NUDDC_ASSERT_TRUE(SelectNuddcDosDeviceFromQueryBuffer(dosList, totalChars, totalChars, 0U, outPath, _countof(outPath)));
+        NUDDC_EXPECT_EQ(std::wcscmp(outPath, L"\\\\?\\USB#VID_20B1&PID_3066#0001#{6E3D7A41-9B12-4F8C-A310-20B130660001}"), 0);
+
+        /* Pass 1 returns remaining GUID fallback at index 1 */
+        NUDDC_ASSERT_TRUE(SelectNuddcDosDeviceFromQueryBuffer(dosList, totalChars, totalChars, 1U, outPath, _countof(outPath)));
+        NUDDC_EXPECT_EQ(std::wcscmp(outPath, L"\\\\?\\USB#VID_9999&PID_0001#generic#{6e3d7a41-9b12-4f8c-a310-20b130660001}"), 0);
+
+        /* Index 2 out of range; writtenChars > bufCap clamped safely without OOB read */
+        NUDDC_EXPECT_FALSE(SelectNuddcDosDeviceFromQueryBuffer(dosList, totalChars + 999U, totalChars, 2U, outPath, _countof(outPath)));
+        NUDDC_EXPECT_TRUE(SelectNuddcDosDeviceFromQueryBuffer(dosList, totalChars + 999U, totalChars, 0U, outPath, _countof(outPath)));
+
+        /* Unterminated trailing buffer rejected cleanly */
+        const wchar_t unterm[] = { L'U', L'S', L'B', L'#', L'{', L'6', L'e', L'3', L'd' };
+        NUDDC_EXPECT_FALSE(SelectNuddcDosDeviceFromQueryBuffer(unterm, sizeof(unterm) / sizeof(unterm[0]), sizeof(unterm) / sizeof(unterm[0]), 0U, outPath, _countof(outPath)));
+    }
+}
+
+NUDDC_TEST(A3_TryExtrapolateFrames10MHzU32BoundariesAndCl0Layout) {
+    /* 1. Exact 64-bit reference parity across 0..320000 ticks and 44.1k..1 MHz rates */
+    const uint64_t validTicks[] = {
+        0ULL, 1ULL, 9ULL, 10ULL, 99ULL, 100ULL, 999ULL, 1000ULL,
+        12345ULL, 99999ULL, 100000ULL, 160000ULL, 240000ULL, 319999ULL, 320000ULL
+    };
+    const uint32_t validRates[] = {
+        0U, 100U, 44100U, 48000U, 88200U, 96000U, 176400U, 192000U,
+        352800U, 384000U, 705600U, 768000U, 1000000U
+    };
+
+    for (uint32_t rateHz : validRates) {
+        for (uint64_t ticks : validTicks) {
+            uint32_t outFrames = 0xDEADBEEFU;
+            NUDDC_EXPECT_TRUE(TryExtrapolateFrames10MHzU32(ticks, rateHz, outFrames));
+            const uint64_t ref64 = (ticks * static_cast<uint64_t>(rateHz)) / 10000000ULL;
+            NUDDC_EXPECT_EQ(static_cast<uint64_t>(outFrames), ref64);
+        }
+    }
+
+    /* Max U32 product boundary: 320,000 * 10,000 = 3,200,000,000 <= UINT32_MAX */
+    {
+        uint32_t maxOut = 0U;
+        NUDDC_EXPECT_TRUE(TryExtrapolateFrames10MHzU32(320000ULL, 1000000U, maxOut));
+        NUDDC_EXPECT_EQ(maxOut, 32000U);
+    }
+
+    /* 2. Fallback conditions MUST return false and zero outExtraFrames (zero U32 truncation) */
+    const uint64_t overTicks[] = {
+        320001ULL, 320002ULL, 10000000ULL, 0x100000000ULL, 0x100000000ULL + 1000ULL, UINT64_MAX
+    };
+    for (uint64_t ticks : overTicks) {
+        for (uint32_t rateHz : { 44100U, 48000U, 384000U, 1000000U }) {
+            uint32_t outFrames = 12345U;
+            NUDDC_EXPECT_FALSE(TryExtrapolateFrames10MHzU32(ticks, rateHz, outFrames));
+            NUDDC_EXPECT_EQ(outFrames, 0U);
+        }
+    }
+
+    /* > 1 MHz rates -> fallback */
+    for (uint32_t highRate : { 1000100U, 1411200U, 1536000U, 2822400U, UINT32_MAX }) {
+        for (uint64_t ticks : { 0ULL, 1000ULL, 320000ULL }) {
+            uint32_t outFrames = 12345U;
+            NUDDC_EXPECT_FALSE(TryExtrapolateFrames10MHzU32(ticks, highRate, outFrames));
+            NUDDC_EXPECT_EQ(outFrames, 0U);
+        }
+    }
+
+    /* Non-multiple-of-100 Hz rates -> fallback */
+    for (uint32_t oddRate : { 1U, 50U, 99U, 44099U, 44101U, 48050U, 96001U, 384001U, 999999U }) {
+        for (uint64_t ticks : { 0ULL, 1000ULL, 320000ULL }) {
+            uint32_t outFrames = 12345U;
+            NUDDC_EXPECT_FALSE(TryExtrapolateFrames10MHzU32(ticks, oddRate, outFrames));
+            NUDDC_EXPECT_EQ(outFrames, 0U);
+        }
+    }
+
+    /* 3. ReadInterpolatedPosition live fallback verification at 10 MHz QPC for non-100-mult & >1 MHz */
+    {
+        TestShm shm;
+        NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+        shm.hdr->Meta.QpcFrequencyHz = 10000000ULL;
+        LARGE_INTEGER nowLi{};
+        QueryPerformanceCounter(&nowLi);
+        const uint64_t staleQpc = (static_cast<uint64_t>(nowLi.QuadPart) > 10000000ULL)
+            ? (static_cast<uint64_t>(nowLi.QuadPart) - 10000000ULL)
+            : 1ULL;
+        for (uint32_t sr : { 44101U, 48050U, 1000000U, 1000100U, 1536000U }) {
+            MmcssAudioThread reader;
+            ShmStoreRelease32(&shm.hdr->Consumer.TimingSeq, 2U);
+            ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 200000ULL);
+            ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, staleQpc);
+            const TimingSnapshot snap = reader.ReadInterpolatedPosition(shm.hdr, sr);
+            const uint64_t expectedExtra = (32ULL * static_cast<uint64_t>(sr)) / 1000ULL;
+            NUDDC_EXPECT_EQ(snap.samplePosition, 200000ULL + expectedExtra);
+        }
+    }
+
+    /* 4. MmcssThreadConfig CL0 packing verification */
+    NUDDC_EXPECT_LE(offsetof(MmcssThreadConfig, hNotifyEvent) + sizeof(HANDLE), static_cast<size_t>(64U));
+    NUDDC_EXPECT_LE(offsetof(MmcssThreadConfig, channelBuffers) + sizeof(MmcssThreadConfig::channelBuffers),
+                    static_cast<size_t>(64U));
+    NUDDC_EXPECT_EQ(MmcssAudioThread::GetCacheLineOffsets().cfg, static_cast<size_t>(0U));
+}
+
+NUDDC_TEST(A3_NoSimdAndNoSimdNtZeroTo17StereoMonoCanaryGuard) {
+    constexpr uint32_t kMaxLen = 17U;
+    std::vector<int32_t> srcL(32U, 0);
+    std::vector<int32_t> srcR(32U, 0);
+    for (uint32_t i = 0U; i < 32U; ++i) {
+        srcL[i] = SampleL(i + 900U);
+        srcR[i] = SampleR(i + 900U);
+    }
+
+    constexpr size_t kBufElems = (kMaxLen * 2U) + 24U;
+    auto* bufRef      = static_cast<int32_t*>(_aligned_malloc(kBufElems * sizeof(int32_t), 64U));
+    auto* bufNoSimd   = static_cast<int32_t*>(_aligned_malloc(kBufElems * sizeof(int32_t), 64U));
+    auto* bufNoSimdNt = static_cast<int32_t*>(_aligned_malloc(kBufElems * sizeof(int32_t), 64U));
+    NUDDC_ASSERT_TRUE(bufRef != nullptr && bufNoSimd != nullptr && bufNoSimdNt != nullptr);
+
+    /* Exhaustively test every frame count 0..17 across all 4 alignments & stereo/mono/null modes */
+    for (uint32_t len = 0U; len <= kMaxLen; ++len) {
+        for (uint32_t lead = 0U; lead < 4U; ++lead) {
+            const size_t dstOff = 4U + lead; /* mod-16 = 0, 4, 8, 12 bytes */
+            for (int chMode = 0; chMode < 4; ++chMode) {
+                const int32_t* ch0 = (chMode == 0 || chMode == 1) ? (srcL.data() + lead) : nullptr;
+                const int32_t* ch1 = (chMode == 0 || chMode == 2) ? (srcR.data() + lead) : nullptr;
+
+                for (size_t k = 0U; k < kBufElems; ++k) {
+                    bufRef[k]      = kCanary;
+                    bufNoSimd[k]   = kCanary;
+                    bufNoSimdNt[k] = kCanary;
+                }
+
+                InterleavePcmS32_Scalar(bufRef + dstOff, ch0, ch1, len);
+                NuddcInterleavePcmS32NoSimd(bufNoSimd + dstOff, ch0, ch1, len);
+                NuddcInterleavePcmS32NoSimdNt(bufNoSimdNt + dstOff, ch0, ch1, len);
+
+                NUDDC_EXPECT_EQ(std::memcmp(bufRef, bufNoSimd, kBufElems * sizeof(int32_t)), 0);
+                NUDDC_EXPECT_EQ(std::memcmp(bufRef, bufNoSimdNt, kBufElems * sizeof(int32_t)), 0);
+
+                for (size_t g = 0U; g < dstOff; ++g) {
+                    NUDDC_EXPECT_EQ(bufNoSimd[g], kCanary);
+                    NUDDC_EXPECT_EQ(bufNoSimdNt[g], kCanary);
+                }
+                for (size_t g = dstOff + static_cast<size_t>(len) * 2U; g < kBufElems; ++g) {
+                    NUDDC_EXPECT_EQ(bufNoSimd[g], kCanary);
+                    NUDDC_EXPECT_EQ(bufNoSimdNt[g], kCanary);
+                }
+            }
+        }
+    }
+
+    _aligned_free(bufRef);
+    _aligned_free(bufNoSimd);
+    _aligned_free(bufNoSimdNt);
 }
 
 NUDDC_TEST_MAIN("test_asio_core")

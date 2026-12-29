@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 <#
 .SYNOPSIS
-    Shared helper library for NU-DDC Unofficial Minimal Driver (Public Edition v1.2.3).
+    Shared helper library for NU-DDC Unofficial Minimal Driver (Public Edition v1.2.4).
     Zero WDK / Visual Studio / vendor OEM driver dependency.
     Never exports, copies, or deletes pre-existing third-party OEM drivers.
 .NOTES
@@ -11,7 +11,7 @@
 
 Set-StrictMode -Version Latest
 
-$script:NuddcPublicVersion          = '1.2.3.0'
+$script:NuddcPublicVersion          = '1.2.4.0'
 $script:NuddcParentHardwareId       = 'USB\VID_20B1&PID_3066'
 $script:NuddcKsChildHardwareId      = 'NUDDC_ENUM\VID_20B1&PID_3066&KS'
 $script:NuddcInstallDir             = Join-Path $env:ProgramFiles 'NUDDC_Unofficial'
@@ -206,15 +206,56 @@ function Ensure-NuddcNativeInterops {
     if (-not ('NuddcPublicInterop' -as [type])) {
         $code = @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
+
+public sealed class NuddcPnpDeviceInfo
+{
+    public string InstanceId;
+    public bool Present;
+    public string Status;
+    public int ProblemCode;
+    public bool IsStarted;
+    public uint DevNodeStatus;
+    public string Service;
+    public string Class;
+    public string FriendlyName;
+    public string DeviceDesc;
+    public string Manufacturer;
+    public string BusReportedDeviceDesc;
+    public string DriverInfPath;
+}
 
 public static class NuddcPublicInterop
 {
     private const uint CR_SUCCESS = 0;
+    private const uint CR_BUFFER_SMALL = 0x0000001A;
+    private const uint CM_LOCATE_DEVNODE_NORMAL = 0x00000000;
+    private const uint CM_LOCATE_DEVNODE_PHANTOM = 0x00000001;
+    private const uint DN_STARTED = 0x00000008;
     private const uint DN_HAS_PROBLEM = 0x00000400;
+    private const uint DN_PRIVATE_PROBLEM = 0x00008000;
+    private const int CM_PROB_PHANTOM = 45;
+    private const uint DEVPROP_TYPE_STRING = 0x00000012;
     private const uint INSTALLFLAG_FORCE = 0x00000001;
     private const uint MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DEVPROPKEY
+    {
+        public Guid fmtid;
+        public uint pid;
+    }
+
+    private static readonly DEVPROPKEY DEVPKEY_Device_DeviceDesc            = new DEVPROPKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 2 };
+    private static readonly DEVPROPKEY DEVPKEY_Device_Service               = new DEVPROPKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 6 };
+    private static readonly DEVPROPKEY DEVPKEY_Device_Class                 = new DEVPROPKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 9 };
+    private static readonly DEVPROPKEY DEVPKEY_Device_Manufacturer          = new DEVPROPKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 13 };
+    private static readonly DEVPROPKEY DEVPKEY_Device_FriendlyName          = new DEVPROPKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
+    private static readonly DEVPROPKEY DEVPKEY_Device_BusReportedDeviceDesc = new DEVPROPKEY { fmtid = new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2"), pid = 4 };
+    private static readonly DEVPROPKEY DEVPKEY_Device_DriverInfPath         = new DEVPROPKEY { fmtid = new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6"), pid = 5 };
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
@@ -224,6 +265,21 @@ public static class NuddcPublicInterop
 
     [DllImport("cfgmgr32.dll")]
     private static extern uint CM_Get_DevNode_Status(out uint pulStatus, out uint pulProblemNumber, uint dnDevInst, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll")]
+    private static extern uint CM_Get_Device_ID_Size(out uint pulLen, uint dnDevInst, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_Device_IDW(uint dnDevInst, StringBuilder Buffer, uint BufferLen, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_DevNode_PropertyW(
+        uint dnDevInst,
+        ref DEVPROPKEY PropertyKey,
+        out uint PropertyType,
+        byte[] PropertyBuffer,
+        ref uint PropertyBufferSize,
+        uint ulFlags);
 
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SetupGetInfDriverStoreLocationW(
@@ -236,14 +292,198 @@ public static class NuddcPublicInterop
         IntPtr hwndParent, string HardwareId, string FullInfPath,
         uint InstallFlags, [MarshalAs(UnmanagedType.Bool)] out bool bRebootRequired);
 
+    private static string GetCanonicalDeviceId(uint devInst, string fallback)
+    {
+        uint charLen = 0;
+        uint cr = CM_Get_Device_ID_Size(out charLen, devInst, 0);
+        uint cap = (cr == CR_SUCCESS && charLen > 0u && charLen < 4096u) ? (charLen + 1u) : 512u;
+        StringBuilder sb = new StringBuilder((int)cap);
+        if (CM_Get_Device_IDW(devInst, sb, cap, 0) == CR_SUCCESS && sb.Length > 0)
+        {
+            return sb.ToString();
+        }
+        return string.IsNullOrEmpty(fallback) ? string.Empty : fallback;
+    }
+
+    private static string GetDevNodeStringProperty(uint devInst, DEVPROPKEY key, byte[] scratch)
+    {
+        uint propType = 0;
+        byte[] buf = scratch ?? new byte[1024];
+        uint cb = (uint)buf.Length;
+        uint cr = CM_Get_DevNode_PropertyW(devInst, ref key, out propType, buf, ref cb, 0);
+        if (cr == CR_BUFFER_SMALL && propType == DEVPROP_TYPE_STRING && cb >= 2u && cb <= 65536u)
+        {
+            buf = new byte[cb];
+            cr = CM_Get_DevNode_PropertyW(devInst, ref key, out propType, buf, ref cb, 0);
+            if (cr == CR_BUFFER_SMALL && propType == DEVPROP_TYPE_STRING && cb >= 2u && cb <= 65536u)
+            {
+                buf = new byte[cb];
+                cr = CM_Get_DevNode_PropertyW(devInst, ref key, out propType, buf, ref cb, 0);
+            }
+        }
+        if (cr != CR_SUCCESS || propType != DEVPROP_TYPE_STRING || cb < 2u)
+        {
+            return string.Empty;
+        }
+        int byteLen = (int)cb;
+        if (byteLen > buf.Length) { byteLen = buf.Length; }
+        byteLen &= ~1;
+        if (byteLen < 2) { return string.Empty; }
+        string s = Encoding.Unicode.GetString(buf, 0, byteLen);
+        int nul = s.IndexOf('\0');
+        return (nul >= 0) ? s.Substring(0, nul) : s;
+    }
+
     public static int GetProblemCode(string instanceId)
     {
         if (string.IsNullOrEmpty(instanceId)) return -1;
         uint devInst = 0;
-        if (CM_Locate_DevNodeW(out devInst, instanceId, 0) != CR_SUCCESS) return -2;
+        if (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return -2;
         uint status = 0, prob = 0;
         if (CM_Get_DevNode_Status(out status, out prob, devInst, 0) != CR_SUCCESS) return -3;
-        return ((status & DN_HAS_PROBLEM) == 0) ? 0 : (int)prob;
+        if ((status & DN_HAS_PROBLEM) != 0) return (int)prob;
+        if ((status & DN_PRIVATE_PROBLEM) != 0) return -4;
+        return 0;
+    }
+
+    public static string GetDeviceService(string instanceId)
+    {
+        if (string.IsNullOrEmpty(instanceId)) return string.Empty;
+        uint devInst = 0;
+        if (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return string.Empty;
+        return GetDevNodeStringProperty(devInst, DEVPKEY_Device_Service, null).Trim();
+    }
+
+    private static NuddcPnpDeviceInfo QueryDeviceInternal(string instanceId, bool presentOnly, byte[] scratch)
+    {
+        if (string.IsNullOrEmpty(instanceId)) return null;
+        uint devInst = 0;
+        bool isPresent = (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS);
+        if (!isPresent)
+        {
+            if (presentOnly) return null;
+            if (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS)
+            {
+                return null;
+            }
+        }
+        uint status = 0, prob = 0;
+        bool hasStatus = isPresent && (CM_Get_DevNode_Status(out status, out prob, devInst, 0) == CR_SUCCESS);
+        string statusStr;
+        int problemCode;
+        bool isStarted = false;
+        if (!isPresent)
+        {
+            statusStr = "Unknown";
+            problemCode = CM_PROB_PHANTOM;
+        }
+        else if (!hasStatus)
+        {
+            statusStr = "Unknown";
+            problemCode = -3;
+        }
+        else
+        {
+            isStarted = ((status & DN_STARTED) != 0);
+            if ((status & DN_HAS_PROBLEM) != 0)
+            {
+                statusStr = "Error";
+                problemCode = (int)prob;
+            }
+            else if ((status & DN_PRIVATE_PROBLEM) != 0)
+            {
+                statusStr = "Error";
+                problemCode = -4;
+            }
+            else
+            {
+                statusStr = "OK";
+                problemCode = 0;
+            }
+        }
+        string canonicalId = GetCanonicalDeviceId(devInst, instanceId);
+        string devDesc = GetDevNodeStringProperty(devInst, DEVPKEY_Device_DeviceDesc, scratch);
+        string friendly = GetDevNodeStringProperty(devInst, DEVPKEY_Device_FriendlyName, scratch);
+        if (string.IsNullOrEmpty(friendly)) { friendly = devDesc; }
+        return new NuddcPnpDeviceInfo
+        {
+            InstanceId = canonicalId,
+            Present = isPresent,
+            Status = statusStr,
+            ProblemCode = problemCode,
+            IsStarted = isStarted,
+            DevNodeStatus = hasStatus ? status : 0u,
+            Service = GetDevNodeStringProperty(devInst, DEVPKEY_Device_Service, scratch).Trim(),
+            Class = GetDevNodeStringProperty(devInst, DEVPKEY_Device_Class, scratch),
+            FriendlyName = friendly,
+            DeviceDesc = devDesc,
+            Manufacturer = GetDevNodeStringProperty(devInst, DEVPKEY_Device_Manufacturer, scratch),
+            BusReportedDeviceDesc = GetDevNodeStringProperty(devInst, DEVPKEY_Device_BusReportedDeviceDesc, scratch),
+            DriverInfPath = GetDevNodeStringProperty(devInst, DEVPKEY_Device_DriverInfPath, scratch)
+        };
+    }
+
+    public static NuddcPnpDeviceInfo QueryDevice(string instanceId, bool presentOnly)
+    {
+        return QueryDeviceInternal(instanceId, presentOnly, new byte[1024]);
+    }
+
+    public static NuddcPnpDeviceInfo QueryPresentDevice(string instanceId)
+    {
+        return QueryDeviceInternal(instanceId, true, new byte[1024]);
+    }
+
+    public static NuddcPnpDeviceInfo[] QueryPresentDevices(string enumerator, string hwIdFilter, bool prefixMatch)
+    {
+        return QueryDevices(enumerator, hwIdFilter, prefixMatch, true);
+    }
+
+    public static NuddcPnpDeviceInfo[] QueryDevices(string enumerator, string hwIdFilter, bool prefixMatch, bool presentOnly)
+    {
+        List<NuddcPnpDeviceInfo> list = new List<NuddcPnpDeviceInfo>();
+        if (string.IsNullOrEmpty(enumerator))
+        {
+            return list.ToArray();
+        }
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        byte[] scratch = new byte[1024];
+        try
+        {
+            using (RegistryKey enumRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + enumerator, false))
+            {
+                if (enumRoot == null) { return list.ToArray(); }
+                bool enumerateAll = string.IsNullOrEmpty(hwIdFilter);
+                string[] hwKeys = (enumerateAll || prefixMatch) ? enumRoot.GetSubKeyNames() : new string[] { hwIdFilter };
+                for (int h = 0; h < hwKeys.Length; h++)
+                {
+                    string hwName = hwKeys[h];
+                    if (!enumerateAll && prefixMatch && !hwName.StartsWith(hwIdFilter, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        using (RegistryKey hwKey = enumRoot.OpenSubKey(hwName, false))
+                        {
+                            if (hwKey == null) { continue; }
+                            string[] instNames = hwKey.GetSubKeyNames();
+                            for (int i = 0; i < instNames.Length; i++)
+                            {
+                                string fullId = enumerator + "\\" + hwName + "\\" + instNames[i];
+                                NuddcPnpDeviceInfo info = QueryDeviceInternal(fullId, presentOnly, scratch);
+                                if (info != null && seen.Add(info.InstanceId))
+                                {
+                                    list.Add(info);
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception) { }
+                }
+            }
+        }
+        catch (Exception) { }
+        return list.ToArray();
     }
 
     public static string GetDriverStoreLocation(string infName)
@@ -282,22 +522,68 @@ public static class NuddcPublicInterop
 function Get-NuddcDeviceServiceName {
     param($Device)
     if ($null -eq $Device) { return '' }
-    $svc = ''
-    try {
-        $p = Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($p -and $p.PSObject.Properties['Data'] -and $p.Data) { $svc = ([string]$p.Data).Trim() }
-    } catch {}
-    if (-not $svc) {
-        $sp = $Device.PSObject.Properties['Service']
-        if ($sp -and $sp.Value) { $svc = ([string]$sp.Value).Trim() }
+    $sp = $Device.PSObject.Properties['Service']
+    if ($null -ne $sp -and $null -ne $sp.Value) {
+        $s = ([string]$sp.Value).Trim()
+        if ($s -or ($Device -is [NuddcPnpDeviceInfo])) { return $s }
     }
-    return $svc
+    $idProp = $Device.PSObject.Properties['InstanceId']
+    if ($null -ne $idProp -and $idProp.Value) {
+        Ensure-NuddcNativeInterops
+        return [NuddcPublicInterop]::GetDeviceService([string]$idProp.Value)
+    }
+    return ''
+}
+
+function Get-NuddcPnpDevices {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('USB', 'NUDDC_ENUM', 'TUSBAUDIO_ENUM', 'SWD\MMDEVAPI', 'AllNuDdc')]
+        [string]$Root,
+        [string]$HardwareIdFilter = '',
+        [switch]$PrefixMatch,
+        [switch]$PresentOnly
+    )
+    Ensure-NuddcNativeInterops
+    $po = $PresentOnly.IsPresent
+    if ($Root -eq 'SWD\MMDEVAPI') {
+        $allSwd = [NuddcPublicInterop]::QueryDevices('SWD', 'MMDEVAPI', $false, $po)
+        if ([string]::IsNullOrEmpty($HardwareIdFilter)) { return $allSwd }
+        $filtered = New-Object System.Collections.Generic.List[object]
+        foreach ($d in $allSwd) {
+            if ($null -eq $d -or [string]::IsNullOrEmpty($d.InstanceId)) { continue }
+            $matched = if ($PrefixMatch.IsPresent) {
+                $d.InstanceId.StartsWith($HardwareIdFilter, [System.StringComparison]::OrdinalIgnoreCase)
+            } else {
+                $d.InstanceId.Equals($HardwareIdFilter, [System.StringComparison]::OrdinalIgnoreCase)
+            }
+            if ($matched) { $filtered.Add($d) }
+        }
+        return $filtered.ToArray()
+    }
+    if ($Root -eq 'AllNuDdc') {
+        $combined = New-Object System.Collections.Generic.List[object]
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($item in [NuddcPublicInterop]::QueryDevices('USB', 'VID_20B1&PID_3066', $true, $po)) {
+            if ($null -ne $item -and $seen.Add($item.InstanceId)) { $combined.Add($item) }
+        }
+        foreach ($item in [NuddcPublicInterop]::QueryDevices('NUDDC_ENUM', 'VID_20B1&PID_3066', $true, $po)) {
+            if ($null -ne $item -and $seen.Add($item.InstanceId)) { $combined.Add($item) }
+        }
+        foreach ($item in [NuddcPublicInterop]::QueryDevices('TUSBAUDIO_ENUM', '', $false, $po)) {
+            if ($null -ne $item -and $seen.Add($item.InstanceId)) { $combined.Add($item) }
+        }
+        return $combined.ToArray()
+    }
+    return [NuddcPublicInterop]::QueryDevices($Root, $HardwareIdFilter, $PrefixMatch.IsPresent, $po)
 }
 
 function Get-NuddcPresentTargetDevices {
-    $devs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-        Where-Object { $null -ne $_ -and $null -ne $_.InstanceId -and $_.InstanceId -like 'USB\VID_20B1&PID_3066\*' })
-    return ,$devs
+    return (Get-NuddcPnpDevices -Root 'USB' -HardwareIdFilter 'VID_20B1&PID_3066' -PresentOnly)
+}
+
+function Get-NuddcPresentKsChildDevices {
+    return (Get-NuddcPnpDevices -Root 'NUDDC_ENUM' -HardwareIdFilter 'VID_20B1&PID_3066&KS' -PrefixMatch -PresentOnly)
 }
 
 function Assert-NuddcTargetDeviceSafety {
@@ -310,37 +596,23 @@ function Assert-NuddcTargetDeviceSafety {
         [Parameter(Mandatory = $true)]$UsbDevices,
         [switch]$ForceDeviceMatch
     )
+    Ensure-NuddcNativeInterops
     foreach ($d in @($UsbDevices)) {
         if ($null -eq $d) { continue }
-        $busDesc  = ''
-        $devDesc  = ''
-        $mfg      = ''
         $instId   = if ($d.PSObject.Properties['InstanceId'] -and $d.InstanceId) { [string]$d.InstanceId } else { '' }
         $friendly = if ($d.PSObject.Properties['FriendlyName'] -and $d.FriendlyName) { [string]$d.FriendlyName } else { '' }
+        $busDesc  = if ($d.PSObject.Properties['BusReportedDeviceDesc'] -and $d.BusReportedDeviceDesc) { [string]$d.BusReportedDeviceDesc } else { '' }
+        $mfg      = if ($d.PSObject.Properties['Manufacturer'] -and $d.Manufacturer) { [string]$d.Manufacturer } else { '' }
+        $devDesc  = if ($d.PSObject.Properties['DeviceDesc'] -and $d.DeviceDesc) { [string]$d.DeviceDesc } else { '' }
 
-        if ($instId) {
-            try {
-                $p1 = Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_BusReportedDeviceDesc' -ErrorAction SilentlyContinue
-                if ($p1 -and $p1.PSObject.Properties['Data'] -and $p1.Data) { $busDesc = [string]$p1.Data }
-            } catch {}
-            try {
-                $p2 = Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_Manufacturer' -ErrorAction SilentlyContinue
-                if ($p2 -and $p2.PSObject.Properties['Data'] -and $p2.Data) { $mfg = [string]$p2.Data }
-            } catch {}
-            try {
-                $p3 = Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_DeviceDesc' -ErrorAction SilentlyContinue
-                if ($p3 -and $p3.PSObject.Properties['Data'] -and $p3.Data) { $devDesc = [string]$p3.Data }
-            } catch {}
-        }
-
-        if (-not $busDesc -and $d.PSObject.Properties['BusReportedDeviceDesc'] -and $d.BusReportedDeviceDesc) {
-            $busDesc = [string]$d.BusReportedDeviceDesc
-        }
-        if (-not $mfg -and $d.PSObject.Properties['Manufacturer'] -and $d.Manufacturer) {
-            $mfg = [string]$d.Manufacturer
-        }
-        if (-not $devDesc -and $d.PSObject.Properties['DeviceDesc'] -and $d.DeviceDesc) {
-            $devDesc = [string]$d.DeviceDesc
+        if ($instId -and (-not $busDesc -or -not $mfg -or -not $devDesc)) {
+            $live = [NuddcPublicInterop]::QueryPresentDevice($instId)
+            if ($null -ne $live) {
+                if (-not $busDesc -and $live.BusReportedDeviceDesc) { $busDesc = [string]$live.BusReportedDeviceDesc }
+                if (-not $mfg -and $live.Manufacturer) { $mfg = [string]$live.Manufacturer }
+                if (-not $devDesc -and $live.DeviceDesc) { $devDesc = [string]$live.DeviceDesc }
+                if (-not $friendly -and $live.FriendlyName) { $friendly = [string]$live.FriendlyName }
+            }
         }
 
         $combined = ("$friendly $devDesc $busDesc $mfg").Trim()
@@ -369,6 +641,28 @@ function Resolve-NuddcPublicPackageDir {
     throw ("Driver package directory for Edition '{0}' not found under '{1}'." -f $Edition, $PublicRoot)
 }
 
+function Get-NuddcTrackedCertThumbprints {
+    param([Parameter(Mandatory = $true)][string]$RecordPath)
+    $list = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $RecordPath -PathType Leaf)) {
+        return ,$list
+    }
+    $rec = (Get-Content -LiteralPath $RecordPath -Raw) | ConvertFrom-Json
+    if ($null -ne $rec) {
+        if ($rec.PSObject.Properties['Thumbprints'] -and $null -ne $rec.Thumbprints) {
+            foreach ($tp in @($rec.Thumbprints)) {
+                $tStr = if ($null -ne $tp) { ([string]$tp).Trim().ToUpperInvariant() } else { '' }
+                if ($tStr -match '^[0-9A-F]{40}$' -and -not $list.Contains($tStr)) { $list.Add($tStr) }
+            }
+        }
+        if ($rec.PSObject.Properties['Thumbprint'] -and $rec.Thumbprint) {
+            $tStr = ([string]$rec.Thumbprint).Trim().ToUpperInvariant()
+            if ($tStr -match '^[0-9A-F]{40}$' -and -not $list.Contains($tStr)) { $list.Add($tStr) }
+        }
+    }
+    return ,$list
+}
+
 function Import-NuddcPublicTestCertificateIfPresent {
     <#
     .SYNOPSIS
@@ -382,20 +676,18 @@ function Import-NuddcPublicTestCertificateIfPresent {
     $cerPath = Join-Path $PublicRoot 'cert\nuddc_public_test.cer'
     if (-not (Test-Path -LiteralPath $cerPath -PathType Leaf)) {
         Write-Host '[INFO] No bundled public test .cer found; assuming driver package is already trusted.' -ForegroundColor DarkGray
-        return $null
+        return ''
     }
 
     $certObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cerPath)
-    $thumb   = ''
-    $subj    = ''
+    $normThumb = ''
+    $subj      = ''
     try {
-        $thumb = [string]$certObj.Thumbprint
-        $subj  = [string]$certObj.Subject
+        $normThumb = ([string]$certObj.Thumbprint).Trim().ToUpperInvariant()
+        $subj      = [string]$certObj.Subject
 
-        $inRoot = $null -ne (Get-ChildItem -LiteralPath 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue |
-            Where-Object { $null -ne $_ -and $_.Thumbprint -ieq $thumb } | Select-Object -First 1)
-        $inPub  = $null -ne (Get-ChildItem -LiteralPath 'Cert:\LocalMachine\TrustedPublisher' -ErrorAction SilentlyContinue |
-            Where-Object { $null -ne $_ -and $_.Thumbprint -ieq $thumb } | Select-Object -First 1)
+        $inRoot = Test-Path -LiteralPath ("Cert:\LocalMachine\Root\{0}" -f $normThumb)
+        $inPub  = Test-Path -LiteralPath ("Cert:\LocalMachine\TrustedPublisher\{0}" -f $normThumb)
 
         $addedRoot = $false
         $addedPub  = $false
@@ -406,7 +698,7 @@ function Import-NuddcPublicTestCertificateIfPresent {
             $rootStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
             try { $rootStore.Add($certObj) } finally { $rootStore.Close() }
             $addedRoot = $true
-            Write-Host ("[OK] Imported public test cert into LocalMachine\Root: {0} ({1})" -f $subj, $thumb) -ForegroundColor Green
+            Write-Host ("[OK] Imported public test cert into LocalMachine\Root: {0} ({1})" -f $subj, $normThumb) -ForegroundColor Green
         }
         if (-not $inPub) {
             $pubStore = New-Object System.Security.Cryptography.X509Certificates.X509Store(
@@ -415,10 +707,10 @@ function Import-NuddcPublicTestCertificateIfPresent {
             $pubStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
             try { $pubStore.Add($certObj) } finally { $pubStore.Close() }
             $addedPub = $true
-            Write-Host ("[OK] Imported public test cert into LocalMachine\TrustedPublisher: {0} ({1})" -f $subj, $thumb) -ForegroundColor Green
+            Write-Host ("[OK] Imported public test cert into LocalMachine\TrustedPublisher: {0} ({1})" -f $subj, $normThumb) -ForegroundColor Green
         }
         if (-not $addedRoot -and -not $addedPub) {
-            Write-Host ("[SKIP] Public test certificate already trusted: {0} ({1})" -f $subj, $thumb) -ForegroundColor DarkGray
+            Write-Host ("[SKIP] Public test certificate already trusted: {0} ({1})" -f $subj, $normThumb) -ForegroundColor DarkGray
         }
     } finally {
         $certObj.Dispose()
@@ -429,22 +721,9 @@ function Import-NuddcPublicTestCertificateIfPresent {
     $trackedList = New-Object System.Collections.Generic.List[string]
     if (Test-Path -LiteralPath $certRecordPath -PathType Leaf) {
         try {
-            $existing = (Get-Content -LiteralPath $certRecordPath -Raw) | ConvertFrom-Json
-            if ($null -ne $existing) {
-                if ($existing.PSObject.Properties['Thumbprints'] -and $null -ne $existing.Thumbprints) {
-                    foreach ($tp in @($existing.Thumbprints)) {
-                        $tStr = if ($null -ne $tp) { ([string]$tp).Trim().ToUpperInvariant() } else { '' }
-                        if ($tStr -and -not $trackedList.Contains($tStr)) { $trackedList.Add($tStr) }
-                    }
-                }
-                if ($existing.PSObject.Properties['Thumbprint'] -and $existing.Thumbprint) {
-                    $tStr = ([string]$existing.Thumbprint).Trim().ToUpperInvariant()
-                    if ($tStr -and -not $trackedList.Contains($tStr)) { $trackedList.Add($tStr) }
-                }
-            }
+            $trackedList = Get-NuddcTrackedCertThumbprints -RecordPath $certRecordPath
         } catch {}
     }
-    $normThumb = $thumb.Trim().ToUpperInvariant()
     if ($normThumb -and -not $trackedList.Contains($normThumb)) {
         $trackedList.Add($normThumb)
     }
@@ -456,7 +735,7 @@ function Import-NuddcPublicTestCertificateIfPresent {
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($certRecordPath, ($rec | ConvertTo-Json -Depth 3) + [Environment]::NewLine, $utf8NoBom)
-    return $thumb
+    return $normThumb
 }
 
 function Assert-NuddcPublicPackageFilesPresent {
@@ -500,7 +779,7 @@ function Get-NuddcPublishedOemInfs {
             })
         }
     }
-    return ,$items.ToArray()
+    return $items.ToArray()
 }
 
 function Remove-AllNuddcCustomDriversPublic {
@@ -582,6 +861,7 @@ function Install-NuddcLockedBinary {
         $srcHash = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash
         $dstHash = (Get-FileHash -LiteralPath $DestinationPath -Algorithm SHA256).Hash
         if ($srcHash -eq $dstHash) {
+            Unblock-File -LiteralPath $DestinationPath -ErrorAction SilentlyContinue
             return [PSCustomObject]@{ RebootRequired = $false }
         }
     }
@@ -654,14 +934,6 @@ function Sync-NuddcPublicUserSpace {
                 Copy-Item -LiteralPath $scSrc -Destination $scDst -Force -ErrorAction Stop
                 Unblock-File -LiteralPath $scDst -ErrorAction SilentlyContinue
             }
-        }
-    }
-
-    # Ensure already-unchanged binaries in Program Files do not keep Mark-of-the-Web (Zone.Identifier)
-    foreach ($uBin in @('nuddc-ctl.exe', 'nuddc_asio64.dll', 'nuddc_asio32.dll', 'NuddcPanel.exe')) {
-        $uPath = Join-Path $dstDir $uBin
-        if (Test-Path -LiteralPath $uPath -PathType Leaf) {
-            Unblock-File -LiteralPath $uPath -ErrorAction SilentlyContinue
         }
     }
 
@@ -786,21 +1058,8 @@ function Remove-NuddcInstalledPublicTestCert {
     if (-not (Test-Path -LiteralPath $certRecordPath -PathType Leaf)) {
         return $true
     }
-    $thumbs = New-Object System.Collections.Generic.List[string]
     try {
-        $rec = (Get-Content -LiteralPath $certRecordPath -Raw) | ConvertFrom-Json
-        if ($null -ne $rec) {
-            if ($rec.PSObject.Properties['Thumbprints'] -and $null -ne $rec.Thumbprints) {
-                foreach ($tp in @($rec.Thumbprints)) {
-                    $tStr = if ($null -ne $tp) { ([string]$tp).Trim().ToUpperInvariant() } else { '' }
-                    if ($tStr -and -not $thumbs.Contains($tStr)) { $thumbs.Add($tStr) }
-                }
-            }
-            if ($rec.PSObject.Properties['Thumbprint'] -and $rec.Thumbprint) {
-                $tStr = ([string]$rec.Thumbprint).Trim().ToUpperInvariant()
-                if ($tStr -and -not $thumbs.Contains($tStr)) { $thumbs.Add($tStr) }
-            }
-        }
+        $thumbs = Get-NuddcTrackedCertThumbprints -RecordPath $certRecordPath
     } catch {
         Write-Warning ("Could not read public test certificate record ({0}): {1}" -f $certRecordPath, $_.Exception.Message)
         return $false
@@ -814,13 +1073,10 @@ function Remove-NuddcInstalledPublicTestCert {
     foreach ($thumb in $thumbs) {
         foreach ($store in @('Cert:\LocalMachine\TrustedPublisher', 'Cert:\LocalMachine\Root')) {
             try {
-                $matchedCerts = @(Get-ChildItem -LiteralPath $store -ErrorAction Stop |
-                    Where-Object { $null -ne $_ -and $_.Thumbprint -ieq $thumb })
-                foreach ($item in $matchedCerts) {
-                    if ($null -ne $item -and $item.PSObject.Properties['PSPath'] -and $item.PSPath) {
-                        Remove-Item -LiteralPath $item.PSPath -Force -ErrorAction Stop
-                        Write-Host ("[OK] Removed public test certificate ({0}) from {1}" -f $thumb, $store) -ForegroundColor Green
-                    }
+                $certItemPath = "{0}\{1}" -f $store, $thumb
+                if (Test-Path -LiteralPath $certItemPath) {
+                    Remove-Item -LiteralPath $certItemPath -Force -ErrorAction Stop
+                    Write-Host ("[OK] Removed public test certificate ({0}) from {1}" -f $thumb, $store) -ForegroundColor Green
                 }
             } catch {
                 $allClean = $false

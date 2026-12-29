@@ -11,9 +11,24 @@
 #include "precomp.h"
 #include "trace.h"
 #include "uac2_ctrl.h"
+#include "stream_engine.h"
 
 #define NUDDC_EP0_TIMEOUT_MS         500
 #define NUDDC_CLOCK_LOCK_MAX_POLLS   20U
+
+/*
+ * Record any physical EP0 transfer that occurs while StreamState == RUNNING.
+ * Called strictly from PAGE-resident EP0 transfer gates (zero hot-path / steady playback cost).
+ */
+static __forceinline void
+NuddcCtrlNoteEp0TransferIfRunning(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    if (ReadAcquire(&DevCtx->StreamState) == (LONG)NUDDC_STATE_RUNNING) {
+        (void)InterlockedIncrement(&DevCtx->StreamingEp0ControlCount);
+    }
+}
 
 _IRQL_requires_(PASSIVE_LEVEL)
 static NTSTATUS
@@ -28,11 +43,46 @@ NuddcCtrlSendClassIf(
     _Out_opt_ PULONG BytesTransferred
 );
 
-static __forceinline BOOLEAN
+_IRQL_requires_(PASSIVE_LEVEL)
+static BOOLEAN
+NuddcIsFatalDisconnectStatus(
+    _In_ NTSTATUS Status
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+NuddcCheckFatalDisconnect(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ NTSTATUS Status
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+NuddcCtrlQuerySupportedRates(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+);
+
+#ifdef ALLOC_PRAGMA
+#pragma alloc_text(PAGE, NuddcIsFatalDisconnectStatus)
+#pragma alloc_text(PAGE, NuddcCheckFatalDisconnect)
+#pragma alloc_text(PAGE, NuddcCtrlClearActivePipes)
+#pragma alloc_text(PAGE, NuddcCtrlSendClassIf)
+#pragma alloc_text(PAGE, NuddcCtrlQuerySupportedRates)
+#pragma alloc_text(PAGE, NuddcCtrlInitDevice)
+#pragma alloc_text(PAGE, NuddcCtrlSelectAsAltSetting)
+#pragma alloc_text(PAGE, NuddcCtrlVerifyClockValid)
+#pragma alloc_text(PAGE, NuddcCtrlSetSampleRateAndSelectAlt)
+#pragma alloc_text(PAGE, NuddcCtrlEnsureClockAndAlt)
+#endif
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static BOOLEAN
 NuddcIsFatalDisconnectStatus(
     _In_ NTSTATUS Status
 )
 {
+    PAGED_CODE();
+
     switch (Status) {
     case STATUS_DEVICE_REMOVED:
     case STATUS_DEVICE_NOT_CONNECTED:
@@ -46,18 +96,38 @@ NuddcIsFatalDisconnectStatus(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 static NTSTATUS
-NuddcCtrlQuerySupportedRates(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
-);
+NuddcCheckFatalDisconnect(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ NTSTATUS Status
+)
+{
+    PAGED_CODE();
 
-#ifdef ALLOC_PRAGMA
-#pragma alloc_text(PAGE, NuddcCtrlSendClassIf)
-#pragma alloc_text(PAGE, NuddcCtrlQuerySupportedRates)
-#pragma alloc_text(PAGE, NuddcCtrlInitDevice)
-#pragma alloc_text(PAGE, NuddcCtrlSelectAsAltSetting)
-#pragma alloc_text(PAGE, NuddcCtrlVerifyClockValid)
-#pragma alloc_text(PAGE, NuddcCtrlSetSampleRateAndSelectAlt)
-#endif
+    if (NuddcIsFatalDisconnectStatus(Status)) {
+        return Status;
+    }
+    if (ReadAcquire(&DevCtx->HardwarePresent) == 0) {
+        return STATUS_DEVICE_REMOVED;
+    }
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+void
+NuddcCtrlClearActivePipes(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    PAGED_CODE();
+
+    DevCtx->CurrentAsAltSetting = 0U;
+    DevCtx->OutIsochPipe        = NULL;
+    DevCtx->FbIsochPipe         = NULL;
+    DevCtx->OutPipeHandle       = NULL;
+    DevCtx->OutIoTarget         = NULL;
+    DevCtx->FbPipeHandle        = NULL;
+    DevCtx->FbIoTarget          = NULL;
+}
 
 _IRQL_requires_(PASSIVE_LEVEL)
 static NTSTATUS
@@ -101,6 +171,7 @@ NuddcCtrlSendClassIf(
 
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memDesc, Buffer, BufferLength);
 
+    NuddcCtrlNoteEp0TransferIfRunning(DevCtx);
     status = WdfUsbTargetDeviceSendControlTransferSynchronously(
         DevCtx->UsbDevice,
         WDF_NO_HANDLE,
@@ -149,11 +220,13 @@ NuddcCtrlQuerySupportedRates(
         &transferred
     );
 
-    if (NuddcIsFatalDisconnectStatus(status) ||
-        ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-        NUDDC_LOG_WARN("Clock Source %u RANGE query aborted on disconnect (0x%08X)",
-            DevCtx->DescInfo.ClockSourceId, status);
-        return NuddcIsFatalDisconnectStatus(status) ? status : STATUS_DEVICE_REMOVED;
+    {
+        NTSTATUS discStatus = NuddcCheckFatalDisconnect(DevCtx, status);
+        if (!NT_SUCCESS(discStatus)) {
+            NUDDC_LOG_WARN("Clock Source %u RANGE query aborted on disconnect (0x%08X)",
+                DevCtx->DescInfo.ClockSourceId, status);
+            return discStatus;
+        }
     }
 
     if (!NT_SUCCESS(status) || transferred < 2U) {
@@ -180,7 +253,7 @@ NuddcCtrlQuerySupportedRates(
                 uint32_t rate = kCandidateRates[rIdx];
                 if (rate >= dMin && rate <= dMax) {
                     if (dRes == 0U || ((rate - dMin) % dRes) == 0U) {
-                        mask |= NuddcSampleRateToBit(rate);
+                        mask |= NuddcKernelSampleRateToBit(rate);
                     }
                 }
             }
@@ -215,7 +288,8 @@ NuddcCtrlInitDevice(
 
     /* 1. Verify Clock Selector 40 selects input pin 1 (Clock Source 41) */
     if (DevCtx->DescInfo.ClockSelectorId != 0U) {
-        uint8_t selPin = 0U;
+        uint8_t  selPin = 0U;
+        NTSTATUS discStatus;
         status = NuddcCtrlSendClassIf(
             DevCtx,
             BmRequestDeviceToHost,
@@ -226,10 +300,11 @@ NuddcCtrlInitDevice(
             (ULONG)sizeof(selPin),
             &xfer
         );
+        discStatus = NuddcCheckFatalDisconnect(DevCtx, status);
+        if (!NT_SUCCESS(discStatus)) {
+            return discStatus;
+        }
         if (NT_SUCCESS(status) && xfer == 1U) {
-            if (ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-                return STATUS_DEVICE_REMOVED;
-            }
             if (selPin != 1U) {
                 uint8_t pin1 = 1U;
                 NUDDC_LOG_WARN("Clock Selector %u was pin %u; forcing pin 1",
@@ -244,32 +319,28 @@ NuddcCtrlInitDevice(
                     (ULONG)sizeof(pin1),
                     NULL
                 );
+                discStatus = NuddcCheckFatalDisconnect(DevCtx, status);
+                if (!NT_SUCCESS(discStatus)) {
+                    return discStatus;
+                }
                 if (!NT_SUCCESS(status)) {
                     NUDDC_LOG_WARN("Clock Selector %u SET_CUR(pin 1) failed: 0x%08X",
                         DevCtx->DescInfo.ClockSelectorId, status);
-                    if (NuddcIsFatalDisconnectStatus(status) ||
-                        ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-                        return NuddcIsFatalDisconnectStatus(status) ? status : STATUS_DEVICE_REMOVED;
-                    }
-                } else if (ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-                    return STATUS_DEVICE_REMOVED;
                 }
             }
         } else {
             NUDDC_LOG_WARN("Clock Selector %u GET_CUR failed: 0x%08X",
                 DevCtx->DescInfo.ClockSelectorId, status);
-            if (NuddcIsFatalDisconnectStatus(status) ||
-                ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-                return NuddcIsFatalDisconnectStatus(status) ? status : STATUS_DEVICE_REMOVED;
-            }
         }
     }
 
     /* 2. Query Clock Source 41 supported sample rates */
     status = NuddcCtrlQuerySupportedRates(DevCtx);
-    if (NuddcIsFatalDisconnectStatus(status) ||
-        ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-        return NuddcIsFatalDisconnectStatus(status) ? status : STATUS_DEVICE_REMOVED;
+    {
+        NTSTATUS discStatus = NuddcCheckFatalDisconnect(DevCtx, status);
+        if (!NT_SUCCESS(discStatus)) {
+            return discStatus;
+        }
     }
 
     /*
@@ -289,6 +360,7 @@ NuddcCtrlInitDevice(
 
         for (ch = 0U; ch <= maxCh; ++ch) {
             uint32_t ctrl = DevCtx->DescInfo.FeatureUnitControls[ch];
+            NTSTATUS discStatus;
 
             /* Mute control bits [1:0]: 0x03 = Read/Write */
             if ((ctrl & 0x03U) == 0x03U) {
@@ -303,9 +375,9 @@ NuddcCtrlInitDevice(
                     (ULONG)sizeof(mute),
                     &xfer
                 );
-                if (NuddcIsFatalDisconnectStatus(status) ||
-                    ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-                    return NuddcIsFatalDisconnectStatus(status) ? status : STATUS_DEVICE_REMOVED;
+                discStatus = NuddcCheckFatalDisconnect(DevCtx, status);
+                if (!NT_SUCCESS(discStatus)) {
+                    return discStatus;
                 }
                 if (NT_SUCCESS(status) && xfer == 1U) {
                     if (mute != 0U) {
@@ -320,9 +392,9 @@ NuddcCtrlInitDevice(
                             (ULONG)sizeof(unmute),
                             NULL
                         );
-                        if (NuddcIsFatalDisconnectStatus(status) ||
-                            ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-                            return NuddcIsFatalDisconnectStatus(status) ? status : STATUS_DEVICE_REMOVED;
+                        discStatus = NuddcCheckFatalDisconnect(DevCtx, status);
+                        if (!NT_SUCCESS(discStatus)) {
+                            return discStatus;
                         }
                         if (NT_SUCCESS(status)) {
                             DevCtx->Caps.FuInitNormalized |= NUDDC_FU_NORM_UNMUTED;
@@ -348,9 +420,9 @@ NuddcCtrlInitDevice(
                     (ULONG)sizeof(vol),
                     &xfer
                 );
-                if (NuddcIsFatalDisconnectStatus(status) ||
-                    ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-                    return NuddcIsFatalDisconnectStatus(status) ? status : STATUS_DEVICE_REMOVED;
+                discStatus = NuddcCheckFatalDisconnect(DevCtx, status);
+                if (!NT_SUCCESS(discStatus)) {
+                    return discStatus;
                 }
                 if (NT_SUCCESS(status) && xfer == 2U) {
                     if (vol != 0) {
@@ -365,9 +437,9 @@ NuddcCtrlInitDevice(
                             (ULONG)sizeof(zeroDb),
                             NULL
                         );
-                        if (NuddcIsFatalDisconnectStatus(status) ||
-                            ReadAcquire(&DevCtx->HardwarePresent) == 0) {
-                            return NuddcIsFatalDisconnectStatus(status) ? status : STATUS_DEVICE_REMOVED;
+                        discStatus = NuddcCheckFatalDisconnect(DevCtx, status);
+                        if (!NT_SUCCESS(discStatus)) {
+                            return discStatus;
                         }
                         if (NT_SUCCESS(status)) {
                             DevCtx->Caps.FuInitNormalized |= NUDDC_FU_NORM_VOL_RESET_0DB;
@@ -410,6 +482,7 @@ NuddcCtrlSelectAsAltSetting(
 
     WDF_USB_INTERFACE_SELECT_SETTING_PARAMS_INIT_SETTING(&selectParams, AltSetting);
 
+    NuddcCtrlNoteEp0TransferIfRunning(DevCtx);
     status = WdfUsbInterfaceSelectSetting(
         DevCtx->AsOutInterface,
         WDF_NO_OBJECT_ATTRIBUTES,
@@ -421,13 +494,8 @@ NuddcCtrlSelectAsAltSetting(
         return status;
     }
 
+    NuddcCtrlClearActivePipes(DevCtx);
     DevCtx->CurrentAsAltSetting = AltSetting;
-    DevCtx->OutIsochPipe        = NULL;
-    DevCtx->FbIsochPipe         = NULL;
-    DevCtx->OutPipeHandle       = NULL;
-    DevCtx->OutIoTarget         = NULL;
-    DevCtx->FbPipeHandle        = NULL;
-    DevCtx->FbIoTarget          = NULL;
 
     if (AltSetting == 0U) {
         return STATUS_SUCCESS;
@@ -477,18 +545,13 @@ NuddcCtrlSelectAsAltSetting(
             AltSetting, DevCtx->OutIsochPipe, DevCtx->FbIsochPipe);
         /* Return to Alt 0 safely */
         WDF_USB_INTERFACE_SELECT_SETTING_PARAMS_INIT_SETTING(&selectParams, 0U);
+        NuddcCtrlNoteEp0TransferIfRunning(DevCtx);
         (void)WdfUsbInterfaceSelectSetting(
             DevCtx->AsOutInterface,
             WDF_NO_OBJECT_ATTRIBUTES,
             &selectParams
         );
-        DevCtx->CurrentAsAltSetting = 0U;
-        DevCtx->OutIsochPipe        = NULL;
-        DevCtx->FbIsochPipe         = NULL;
-        DevCtx->OutPipeHandle       = NULL;
-        DevCtx->OutIoTarget         = NULL;
-        DevCtx->FbPipeHandle        = NULL;
-        DevCtx->FbIoTarget          = NULL;
+        NuddcCtrlClearActivePipes(DevCtx);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -716,6 +779,63 @@ NuddcCtrlSetSampleRateAndSelectAlt(
         LARGE_INTEGER nowQpc = KeQueryPerformanceCounter(NULL);
         DevCtx->LastClockVerifiedQpc    = (nowQpc.QuadPart > 0) ? (uint64_t)nowQpc.QuadPart : 0ULL;
         DevCtx->LastClockVerifiedRateHz = SampleRateHz;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Shared clock verification/reprogramming & IF 1 Alt selection helper (PASSIVE_LEVEL).
+ * - Reprograms Clock Source 41 on resume, rate change, or unlocked clock.
+ * - SelectActiveAlt==TRUE (StreamStart): ensures IF 1 active Alt & pipes are selected.
+ * - SelectActiveAlt==FALSE (SET_FORMAT): ensures IF 1 rests in Zero-BW Alt 0 while idle.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+NuddcCtrlEnsureClockAndAlt(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ uint32_t SampleRateHz,
+    _In_ const NUDDC_ALT_CAP* TargetAltCap,
+    _In_ BOOLEAN SelectActiveAlt
+)
+{
+    NTSTATUS status;
+    BOOLEAN  needProgram;
+
+    PAGED_CODE();
+
+    needProgram = (DevCtx->NeedsClockReprogramAfterResume ||
+                   DevCtx->HardwareClockRateHz != SampleRateHz) ? TRUE : FALSE;
+
+    if (!needProgram) {
+        BOOLEAN clockValid = FALSE;
+        status = NuddcCtrlVerifyClockValid(DevCtx, SampleRateHz, &clockValid);
+        if (!NT_SUCCESS(status) || !clockValid) {
+            needProgram = TRUE;
+        }
+    }
+
+    if (needProgram) {
+        status = NuddcCtrlSetSampleRateAndSelectAlt(DevCtx, SampleRateHz, TargetAltCap, SelectActiveAlt);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        DevCtx->HardwareClockRateHz            = SampleRateHz;
+        DevCtx->NeedsClockReprogramAfterResume = FALSE;
+        DevCtx->RateChangedSinceLastPlay       = 1U;
+    } else if (SelectActiveAlt) {
+        if (DevCtx->CurrentAsAltSetting != TargetAltCap->AltSetting ||
+            DevCtx->OutIsochPipe == NULL ||
+            DevCtx->FbIsochPipe == NULL) {
+            status = NuddcCtrlSelectAsAltSetting(DevCtx, TargetAltCap->AltSetting, TargetAltCap);
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+        }
+    }
+
+    if (!SelectActiveAlt && DevCtx->AsOutInterface != NULL && DevCtx->CurrentAsAltSetting != 0U) {
+        (void)NuddcCtrlSelectAsAltSetting(DevCtx, 0U, NULL);
     }
 
     return STATUS_SUCCESS;

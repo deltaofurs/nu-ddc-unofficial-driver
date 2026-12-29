@@ -35,6 +35,19 @@ namespace nuddc::asio {
 // (Safe on both x64 and WoW64 32-bit x86 without 64-bit torn reads/writes)
 // =========================================================================
 
+// 1-instruction Win32 TEB ClientId.UniqueThread read (eliminates KERNEL32!GetCurrentThreadId
+// IAT call from IASIO::outputReady() hot path on both x64 and 32-bit WoW64 x86).
+inline DWORD ReadCurrentThreadIdFast() noexcept
+{
+#if defined(_M_X64)
+    return static_cast<DWORD>(__readgsdword(0x48U));
+#elif defined(_M_IX86)
+    return static_cast<DWORD>(__readfsdword(0x24U));
+#else
+    return GetCurrentThreadId();
+#endif
+}
+
 inline uint32_t ShmLoadAcquire32(volatile uint32_t* ptr) noexcept
 {
     const uint32_t val = *ptr;
@@ -99,14 +112,14 @@ inline uint64_t ShmLoadAcquire64(volatile uint64_t* ptr) noexcept
 #else
     // Aligned 64-bit SSE2 load (movq) is guaranteed atomic on x86 (Intel SDM Vol. 3A 8.1.1)
     // and keeps the kernel-owned Consumer cache line in Shared state (no MESI invalidation
-    // unlike lock cmpxchg8b). Signal + acquire fences prevent compiler hoisting/CSE cleanly.
+    // unlike lock cmpxchg8b). Direct register extraction eliminates stack temp bounce.
     std::atomic_signal_fence(std::memory_order_acquire);
-    alignas(8) uint64_t tmp = 0ULL;
     const __m128i vec = _mm_loadl_epi64(
         reinterpret_cast<const __m128i*>(const_cast<const uint64_t*>(ptr)));
-    _mm_storel_epi64(reinterpret_cast<__m128i*>(&tmp), vec);
+    const uint32_t lo = static_cast<uint32_t>(_mm_cvtsi128_si32(vec));
+    const uint32_t hi = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(vec, 4)));
     std::atomic_thread_fence(std::memory_order_acquire);
-    return tmp;
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
 #endif
 }
 
@@ -115,8 +128,10 @@ inline void ShmStoreRelaxed64(volatile uint64_t* ptr, uint64_t val) noexcept
 #if defined(_M_X64)
     *ptr = val;
 #else
-    alignas(8) const uint64_t tmp = val;
-    const __m128i vec = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&tmp));
+    std::atomic_signal_fence(std::memory_order_release);
+    const __m128i lo  = _mm_cvtsi32_si128(static_cast<int>(static_cast<uint32_t>(val)));
+    const __m128i hi  = _mm_cvtsi32_si128(static_cast<int>(static_cast<uint32_t>(val >> 32)));
+    const __m128i vec = _mm_unpacklo_epi32(lo, hi);
     _mm_storel_epi64(reinterpret_cast<__m128i*>(const_cast<uint64_t*>(ptr)), vec);
     std::atomic_signal_fence(std::memory_order_release);
 #endif
@@ -131,10 +146,11 @@ inline void ShmStoreRelease64(volatile uint64_t* ptr, uint64_t val) noexcept
     // On 32-bit x86 (SSE2 baseline, single-producer 8B-aligned WriteBack SHM),
     // an aligned 64-bit SSE2 store (movq) is guaranteed atomic (Intel SDM Vol. 3A 8.1.1)
     // and obeys x86-TSO store-store release ordering, eliminating two LOCK CMPXCHG8B
-    // bus locks per ASIO buffer commit on 32-bit WoW64 hosts.
+    // bus locks and stack temp bounce per ASIO buffer commit on 32-bit WoW64 hosts.
     std::atomic_thread_fence(std::memory_order_release);
-    alignas(8) const uint64_t tmp = val;
-    const __m128i vec = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&tmp));
+    const __m128i lo  = _mm_cvtsi32_si128(static_cast<int>(static_cast<uint32_t>(val)));
+    const __m128i hi  = _mm_cvtsi32_si128(static_cast<int>(static_cast<uint32_t>(val >> 32)));
+    const __m128i vec = _mm_unpacklo_epi32(lo, hi);
     _mm_storel_epi64(reinterpret_cast<__m128i*>(const_cast<uint64_t*>(ptr)), vec);
     std::atomic_signal_fence(std::memory_order_release);
 #endif
@@ -154,6 +170,35 @@ uint64_t GetCachedQpcFrequencyHz() noexcept;
 
 // Overflow-safe QPC ticks -> nanoseconds conversion (safe for any qpcFrequencyHz).
 uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexcept;
+
+// Maximum QPC extrapolation window: 32 ms (= max(2 * activeUrbMs, 32) since NUDDC_MAX_URB_MS <= 16).
+static_assert(NUDDC_MAX_URB_MS <= 16U,
+              "kMaxExtrapolationMs assumes 2 * NUDDC_MAX_URB_MS <= 32 ms");
+inline constexpr uint32_t kMaxExtrapolationMs         = 32U;
+inline constexpr uint32_t kMaxExtrapolationTicks10MHz = kMaxExtrapolationMs * 10000U; // 320,000 ticks
+
+// Bit-exact 32-bit 10 MHz QPC frame extrapolation fast path (0 __allmul / 0 __aulldiv on x86).
+// Returns false (caller falls back to exact 64-bit ExtrapolateFramesNon10MHzCold) whenever:
+//   clampedElapsedTicks > 320000 || sampleRateHz > 1000000 || (sampleRateHz % 100) != 0.
+// Proof of zero 32-bit overflow:
+//   ticks32 <= 320,000 and rate100 = sampleRateHz / 100 <= 10,000
+//   => ticks32 * rate100 <= 3,200,000,000 <= UINT32_MAX (4,294,967,295).
+//   And (ticks32 * rate100) / 100,000 == floor((ticks * sampleRateHz) / 10,000,000).
+constexpr bool TryExtrapolateFrames10MHzU32(uint64_t clampedElapsedTicks,
+                                            uint32_t sampleRateHz,
+                                            uint32_t& outExtraFrames) noexcept
+{
+    if (clampedElapsedTicks > static_cast<uint64_t>(kMaxExtrapolationTicks10MHz) ||
+        sampleRateHz > 1000000U ||
+        (sampleRateHz % 100U) != 0U) {
+        outExtraFrames = 0U;
+        return false;
+    }
+    const uint32_t ticks32 = static_cast<uint32_t>(clampedElapsedTicks);
+    const uint32_t rate100 = sampleRateHz / 100U;
+    outExtraFrames = (ticks32 * rate100) / 100000U;
+    return true;
+}
 
 // Assigns a 64-bit unsigned value to ASIO's ASIOSamples / ASIOTimeStamp representation.
 inline void AssignAsioSamples(ASIOSamples& dst, uint64_t value) noexcept
@@ -442,6 +487,22 @@ inline uint32_t ComputeNotifyLowWaterMark(uint32_t targetRingFill,
     return low;
 }
 
+struct RingWatermarks {
+    uint32_t effBatchMult = 1U;
+    uint32_t usbFloor     = 0U;
+    uint32_t targetFill   = 0U;
+    uint32_t lowWaterMark = 0U;
+};
+
+// Single-pass ring watermark computation (avoids redundant ComputeUsbSafetyFloorFrames
+// and ComputeEffectiveAsioBatchMultiplier calls across start / getLatencies / RunLoop setup).
+RingWatermarks ComputeRingWatermarks(uint32_t asioBufferFrames,
+                                     uint32_t activeUrbMs,
+                                     uint32_t sampleRateHz,
+                                     uint32_t ringCapacityFrames,
+                                     uint32_t activeQueueCount = 3U,
+                                     uint32_t requestedBatch   = 1U) noexcept;
+
 enum class CpuAffinityPlan : uint32_t {
     UnpinRestoreProcessMask = 0,
     HardPinAndCpuSet        = 1,
@@ -705,22 +766,34 @@ struct ModuleCodeSpan {
     size_t      bytes = 0U;
 };
 
-// Pure PE32/PE32+ image parser: locates the executable .text section of an in-memory image.
-// Pass maxProbeBytes == 0 for a live Windows-mapped HMODULE, or the buffer size for bounded tests.
+struct ModuleHotSections {
+    static constexpr size_t kMaxSpans = 3U; // .text (required) + .rdata + .data (optional)
+    ModuleCodeSpan spans[kMaxSpans]{};
+    size_t         count = 0U;
+};
+
+// Pure PE32/PE32+ image parser: locates hot non-discardable sections (.text required at
+// spans[0], plus optional .rdata and .data with a strict 4 KB page non-overlap guard;
+// excludes .rsrc/.reloc/.pdata/.tls). Pass maxProbeBytes == 0 for a live HMODULE.
+bool FindPeHotSectionsFromImage(const void* imageBase,
+                                size_t maxProbeBytes,
+                                ModuleHotSections& outSections) noexcept;
+
 bool FindPeTextSectionFromImage(const void* imageBase,
                                 size_t maxProbeBytes,
                                 ModuleCodeSpan& outSpan) noexcept;
 
-// Refcounted page-pin manager for a shared read-only module .text span.
+// Refcounted page-pin manager for a shared module's hot PE sections (.text + .rdata + .data).
 // Windows VirtualLock/VirtualUnlock is NOT reference-counted per page; this guard serializes
-// 0->1 read-only pre-touch + VirtualLock and 1->0 VirtualUnlock under an SRWLOCK.
+// 0->1 pre-touch + VirtualLock and 1->0 symmetric VirtualUnlock (unlocking ONLY spans that
+// succeeded VirtualLock) under an SRWLOCK.
 class RefcountedCodePin final {
 public:
     constexpr RefcountedCodePin() noexcept = default;
     RefcountedCodePin(const RefcountedCodePin&) = delete;
     RefcountedCodePin& operator=(const RefcountedCodePin&) = delete;
 
-    // Acquires a pin reference for moduleBase's PE .text section.
+    // Acquires a pin reference for moduleBase's hot PE sections (.text required; .rdata/.data best-effort).
     // Returns true iff a pin reference was acquired (caller must pair with Release()).
     bool AcquireForModule(HMODULE moduleBase) noexcept;
 
@@ -730,16 +803,45 @@ public:
     uint32_t GetRefCount() const noexcept;
     bool     IsPinned() const noexcept;
     size_t   GetPinnedBytes() const noexcept;
+    size_t   GetPinnedSpanCount() const noexcept;
 
 private:
-    mutable SRWLOCK m_lock       = SRWLOCK_INIT;
-    const void*     m_pinnedBase = nullptr;
-    size_t          m_pinnedSize = 0U;
-    uint32_t        m_refCount   = 0U;
+    mutable SRWLOCK m_lock = SRWLOCK_INIT;
+    ModuleCodeSpan  m_pinnedSpans[ModuleHotSections::kMaxSpans]{};
+    size_t          m_pinnedCount      = 0U;
+    size_t          m_totalPinnedBytes = 0U;
+    uint32_t        m_refCount         = 0U;
 };
 
-// Process-global refcounted .text pin shared by all NuddcAsioDriver instances in this DLL.
+// Process-global DLL hot-section code pin manager.
 RefcountedCodePin& GetGlobalDllCodePin() noexcept;
+
+// RAII 32 KiB RT worker stack page locker with 2-stage VirtualQuery safety validation
+// (clamps upper bound strictly to StackBase with caller-page inclusion & anchor-page
+// boundary guard; verifies contiguous MEM_COMMIT PAGE_READWRITE !PAGE_GUARD same
+// AllocationBase before VirtualLock; unlocks explicitly after RunLoop() returns).
+class ScopedRtStackLock final {
+public:
+    static constexpr size_t kDefaultStackLockBytes = static_cast<size_t>(32U) * 1024U;
+
+    constexpr ScopedRtStackLock() noexcept = default;
+    ~ScopedRtStackLock() noexcept;
+
+    ScopedRtStackLock(const ScopedRtStackLock&) = delete;
+    ScopedRtStackLock& operator=(const ScopedRtStackLock&) = delete;
+
+    __declspec(noinline) bool LockCurrentThreadStackPages(
+        size_t targetBytes = kDefaultStackLockBytes) noexcept;
+    void Unlock() noexcept;
+
+    bool        IsLocked() const noexcept    { return m_base != nullptr && m_bytes > 0U; }
+    const void* LockedBase() const noexcept  { return m_base; }
+    size_t      LockedBytes() const noexcept { return m_bytes; }
+
+private:
+    void*  m_base  = nullptr;
+    size_t m_bytes = 0U;
+};
 
 // Idempotent RAII guard combining private-page object VirtualLock (`this`) and
 // RefcountedCodePin (DLL `.text`) so track/rate switches across disposeBuffers() ->
@@ -809,18 +911,26 @@ struct MmcssThreadConfig {
     using PrefBufCheckFn     = bool(*)(void* ctx) noexcept;
     using WorkerExitFinalFn  = void(*)(void* ctx) noexcept;
 
+    // Hot-read steady-state fields packed strictly inside CL0 (<= 64 B on both x64 and x86):
+    //   x64: shmHeader(8) + ringBase(8) + hNotifyEvent(8) + channelBuffers[2][2](32)
+    //        + ringCapacityFrames(4) + asioBufferFrames(4) = 64 B exact.
+    //   x86: 4 + 4 + 4 + 16 + 4 + 4 = 36 B.
     NUDDC_SHM_HEADER*  shmHeader              = nullptr;
     int32_t*           ringBase               = nullptr;
+    HANDLE             hNotifyEvent           = nullptr;
+    const int32_t*     channelBuffers[2][2]   = { {nullptr, nullptr}, {nullptr, nullptr} };
     uint32_t           ringCapacityFrames     = 0;
     uint32_t           asioBufferFrames       = 0;
+
+    // Warm callback / stream parameters (CL1 on x64, CL0 on x86).
+    ASIOCallbacks      callbacks              = {};
     uint32_t           sampleRateHz           = 44100;
     uint32_t           initialUrbMs           = 8;
     uint32_t           initialQueueCount      = 3;
-    HANDLE             hNotifyEvent           = nullptr;
-    const int32_t*     channelBuffers[2][2]   = { {nullptr, nullptr}, {nullptr, nullptr} };
-    ASIOCallbacks      callbacks              = {};
     bool               useTimeInfo            = false;
     bool               notifyLatenciesChanged = false;
+
+    // Cold setup / notification / lifecycle fields.
     StereoInterleaveFn interleaveFn           = nullptr;
     uint64_t           initialWriteFrameIndex = 0;
 
@@ -829,7 +939,7 @@ struct MmcssThreadConfig {
     //   m_running was true; MUST dispatch kAsioResetRequest asynchronously and return immediately.
     // - onLatenciesChanged: invoked after live tuning alters effective URB/Queue/Batch latency
     //   when notifyLatenciesChanged is true; MUST dispatch kAsioLatenciesChanged asynchronously.
-    // - onCheckPrefBufChange: invoked when ActiveTuningGen bumps or periodically (1 Hz) after
+    // - onCheckPrefBufChange: invoked when ActiveTuningGen bumps or periodically (~1 Hz) after
     //   refill completes so HKCU PreferredBufferFrames updates can trigger async kAsioResetRequest.
     // - onWorkerExitFinal: invoked at the very end of ThreadEntryProc AFTER m_workerThreadId
     //   is cleared to 0 and AFTER every member access (safe point for deferred owner destroy).
@@ -850,6 +960,14 @@ struct MmcssThreadConfig {
     bool               noMmcssDedicatedCoreOptIn = false;
     bool               memoryPinned              = false;
 };
+
+static_assert(offsetof(MmcssThreadConfig, hNotifyEvent) + sizeof(HANDLE) <= 64U,
+              "MmcssThreadConfig::hNotifyEvent must reside in CL0 (<= 64 B)");
+static_assert(offsetof(MmcssThreadConfig, channelBuffers) +
+                  sizeof(MmcssThreadConfig::channelBuffers) <= 64U,
+              "MmcssThreadConfig::channelBuffers must reside in CL0 (<= 64 B)");
+static_assert(offsetof(MmcssThreadConfig, asioBufferFrames) + sizeof(uint32_t) <= 64U,
+              "MmcssThreadConfig steady-state hot fields must fit in CL0 (<= 64 B)");
 
 #pragma warning(push)
 #pragma warning(disable : 4324) // structure padded due to alignas(64) cache-line isolation
@@ -884,29 +1002,36 @@ public:
     void ResetPositionTracking() noexcept;
 
     struct RunLoopLiveState {
-        uint32_t defaultQueueCount     = 3U;
-        uint32_t lastTuningGen         = 0U;
-        uint32_t lastRequestedCpu      = NUDDC_CPU_UNCHANGED;
-        uint32_t currentAppliedCpu     = 0U;
-        uint32_t lastPackedAsioMode    = 0U;
-        uint32_t lastActiveUrbMs       = 8U;
-        uint32_t lastActiveQueueCount  = 3U;
-        uint32_t lastBatchMult         = 1U;
-        uint32_t effBatchMult          = 1U;
-        uint32_t usbFloor              = 0U;
-        uint32_t targetFill            = 0U;
-        uint32_t lowWaterMark          = 0U;
-        uint32_t lastNotifyThreshold   = 0U;
-        uint32_t blockMs               = 20U;
-        DWORD    waitTimeoutMs         = 250U;
-        uint64_t speedBits             = 0ULL;
-        uint64_t sampleRateBits        = 0ULL;
-        uint64_t lastPrefBufPollTick   = 0ULL;
-        bool     latencyChangedPending = false;
-        bool     tuningGenCheckPrefBuf = false;
+        // Hot steady-state fields packed into the first 64B cache line (61B total).
+        uint32_t lastTuningGen           = 0U;
+        uint32_t targetFill              = 0U;
+        uint32_t lowWaterMark            = 0U;
+        DWORD    waitTimeoutMs           = 250U;
+        uint32_t lastRequestedCpu        = NUDDC_CPU_UNCHANGED;
+        uint32_t currentAppliedCpu       = 0U;
+        uint64_t speedBits               = 0ULL;
+        uint64_t sampleRateBits          = 0ULL;
+        uint64_t nextPrefBufPollBlock    = 0ULL;
+        bool     latencyChangedPending   = false;
+        bool     tuningGenCheckPrefBuf   = false;
+        bool     hasPrefBufCheck         = false;
+        bool     callTimeInfo            = false;
+
+        // Cold live-tuning / polling state (only touched on ActiveTuningGen bump or 1 Hz poll).
+        uint32_t prefBufPollBlockStride  = 1U;
+        uint32_t defaultQueueCount       = 3U;
+        uint32_t lastPackedAsioMode      = 0U;
+        uint32_t lastActiveUrbMs         = 8U;
+        uint32_t lastActiveQueueCount    = 3U;
+        uint32_t lastBatchMult           = 1U;
+        uint32_t effBatchMult            = 1U;
+        uint32_t lastNotifyThreshold     = 0U;
+        uint32_t blockMs                 = 20U;
+        uint64_t lastPrefBufPollTick     = 0ULL;
     };
 
     struct CacheLineOffsets {
+        size_t cfg;
         size_t running;
         size_t workerThreadId;
         size_t inBufferSwitch;
@@ -919,7 +1044,10 @@ public:
 
 private:
     static DWORD WINAPI ThreadEntryProc(LPVOID param) noexcept;
-    __declspec(noinline) void InitRunLoopCold() noexcept;
+    __declspec(noinline) void InitRunLoopCold(uint32_t initReqCpu,
+                                              uint32_t initTargetCpu,
+                                              bool postMmcssApplied,
+                                              uint32_t postMmcssCpu) noexcept;
     __declspec(noinline) void SyncLiveTuningCold(uint32_t tuningGen) noexcept;
     __declspec(noinline) void DispatchPostRefillNotificationsCold() noexcept;
     __declspec(noinline) void FallbackEnrollMmcssCold() noexcept;
@@ -967,6 +1095,7 @@ inline constexpr MmcssAudioThread::CacheLineOffsets
 MmcssAudioThread::GetCacheLineOffsets() noexcept
 {
     return CacheLineOffsets{
+        offsetof(MmcssAudioThread, m_cfg),
         offsetof(MmcssAudioThread, m_running),
         offsetof(MmcssAudioThread, m_workerThreadId),
         offsetof(MmcssAudioThread, m_inBufferSwitch),
@@ -979,6 +1108,8 @@ MmcssAudioThread::GetCacheLineOffsets() noexcept
 
 static_assert(alignof(MmcssAudioThread) == 64U,
               "MmcssAudioThread must be 64B-aligned");
+static_assert(MmcssAudioThread::GetCacheLineOffsets().cfg == 0U,
+              "MmcssAudioThread::m_cfg must start at offset 0 (CL0)");
 static_assert((MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch % 64U) == 0U,
               "MmcssAudioThread::m_inBufferSwitch must be 64B cache-line aligned");
 static_assert((MmcssAudioThread::GetCacheLineOffsets().liveTuning % 64U) == 0U,

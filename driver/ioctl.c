@@ -98,7 +98,7 @@ NuddcIoctlApplyEngineFormat(
 
         NuddcStreamLiveTuningSnapshotLocked(DevCtx, &snap);
         tuning      = snap.ActiveTuning;
-        reqPreroll  = snap.RequestedPrerollMs;
+        reqPreroll  = snap.Cas.RequestedPrerollMs;
         expectedGen = tuning.TuningGeneration;
 
         if (tuning.TuningGeneration <= 1U) {
@@ -151,36 +151,37 @@ NuddcIoctlApplyEngineFormat(
 }
 
 _Use_decl_annotations_
-VOID
+__declspec(safebuffers) VOID
 NuddcEvtIoInCallerContext(
     WDFDEVICE  Device,
     WDFREQUEST Request
 )
 {
     WDF_REQUEST_PARAMETERS params;
-    NTSTATUS               status;
+    NTSTATUS               status = STATUS_INVALID_DEVICE_REQUEST;
 
-    WDF_REQUEST_PARAMETERS_INIT(&params);
+    C_ASSERT((sizeof(WDF_REQUEST_PARAMETERS) % sizeof(unsigned __int64)) == 0U);
+    __stosq((unsigned __int64*)&params, 0ULL, sizeof(params) / sizeof(unsigned __int64));
+    params.Size = (USHORT)WDF_STRUCTURE_SIZE(WDF_REQUEST_PARAMETERS);
     WdfRequestGetParameters(Request, &params);
 
     if (params.Type == WdfRequestTypeDeviceControl &&
         params.Parameters.DeviceIoControl.IoControlCode == IOCTL_NUDDC_OPEN_STREAM) {
-        if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
-            WdfRequestGetRequestorMode(Request) != UserMode) {
-            WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            WdfRequestGetRequestorMode(Request) == UserMode) {
+            /* Strictly PASSIVE_LEVEL verified above; delegate buffer retrieval & mapping to PAGE */
+            NuddcShmOpenStreamInCallerContext(Device, Request);
             return;
         }
-
-        /* Strictly PASSIVE_LEVEL verified above; delegate buffer retrieval & mapping to PAGE */
-        NuddcShmOpenStreamInCallerContext(Device, Request);
-        return;
+    } else {
+        /* Forward all other requests to the standard parallel I/O queue */
+        status = WdfDeviceEnqueueRequest(Device, Request);
+        if (NT_SUCCESS(status)) {
+            return;
+        }
     }
 
-    /* Forward all other requests to the standard parallel I/O queue */
-    status = WdfDeviceEnqueueRequest(Device, Request);
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(Request, status);
-    }
+    WdfRequestComplete(Request, status);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -204,8 +205,8 @@ NuddcHandleGetCaps(
         (PVOID*)&outBuf,
         &outLen
     );
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_CAPS_OUT)) {
+        return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
     NuddcAcquireControlLock(DevCtx);
@@ -249,8 +250,8 @@ NuddcHandleSetFormat(
         (PVOID*)&inBuf,
         &inLen
     );
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!NT_SUCCESS(status) || inLen < sizeof(NUDDC_SET_FORMAT_IN)) {
+        return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
     RtlCopyMemory(&reqIn, inBuf, sizeof(reqIn));
@@ -315,39 +316,10 @@ NuddcHandleSetFormat(
     targetAlt   = DevCtx->DescInfo.AltCaps[DevCtx->DescInfo.PcmAltIndex];
     silenceWord = NUDDC_SILENCE_WORD_PCM;
 
-    /*
-     * Clock & idle-bandwidth policy:
-     *   - Only reprogram Clock Source 41 when rate actually changed or after resume.
-     *   - When rate already matches, run a fast non-intrusive CS_CLOCK_VALID check
-     *     (reprogramming only if the hardware clock unlocked, e.g. input switched).
-     *   - Always return IF 1 to Zero-BW Alt 0 while idle so stopped state holds zero
-     *     periodic xHCI bandwidth until NuddcStreamStart selects Alt 1.
-     */
-    if (DevCtx->NeedsClockReprogramAfterResume ||
-        DevCtx->HardwareClockRateHz != reqIn.SampleRateHz) {
-        status = NuddcCtrlSetSampleRateAndSelectAlt(DevCtx, reqIn.SampleRateHz, &targetAlt, FALSE);
-        if (!NT_SUCCESS(status)) {
-            goto Exit;
-        }
-        DevCtx->HardwareClockRateHz            = reqIn.SampleRateHz;
-        DevCtx->NeedsClockReprogramAfterResume = FALSE;
-        DevCtx->RateChangedSinceLastPlay       = 1U;
-    } else {
-        BOOLEAN clockValid = FALSE;
-        status = NuddcCtrlVerifyClockValid(DevCtx, reqIn.SampleRateHz, &clockValid);
-        if (!NT_SUCCESS(status) || !clockValid) {
-            status = NuddcCtrlSetSampleRateAndSelectAlt(DevCtx, reqIn.SampleRateHz, &targetAlt, FALSE);
-            if (!NT_SUCCESS(status)) {
-                goto Exit;
-            }
-            DevCtx->HardwareClockRateHz            = reqIn.SampleRateHz;
-            DevCtx->NeedsClockReprogramAfterResume = FALSE;
-            DevCtx->RateChangedSinceLastPlay       = 1U;
-        }
-    }
-
-    if (DevCtx->AsOutInterface != NULL && DevCtx->CurrentAsAltSetting != 0U) {
-        (void)NuddcCtrlSelectAsAltSetting(DevCtx, 0U, NULL);
+    /* Verify/reprogram Clock Source 41 as needed and keep IF 1 in Zero-BW Alt 0 while idle */
+    status = NuddcCtrlEnsureClockAndAlt(DevCtx, reqIn.SampleRateHz, &targetAlt, FALSE);
+    if (!NT_SUCCESS(status)) {
+        goto Exit;
     }
 
     /* Update engine format, tuning clamp (PAGE), and dynamic compact ring capacity */
@@ -408,28 +380,28 @@ NuddcHandleStart(
     NuddcAcquireControlLock(DevCtx);
 
     if (DevCtx->Shm.StreamOwnerFile != FileObject) {
-        NuddcReleaseControlLock(DevCtx);
-        return STATUS_ACCESS_DENIED;
+        status = STATUS_ACCESS_DENIED;
+        goto Exit;
     }
 
     if (ReadAcquire(&DevCtx->HardwarePresent) == 0 || ReadAcquire(&DevCtx->DeviceInD0) == 0) {
-        NuddcReleaseControlLock(DevCtx);
-        return STATUS_DEVICE_REMOVED;
+        status = STATUS_DEVICE_REMOVED;
+        goto Exit;
     }
 
     curOwner = ReadAcquire(&DevCtx->ActiveStreamOwner);
     if (curOwner == NUDDC_OWNER_WASAPI) {
-        NuddcReleaseControlLock(DevCtx);
-        return STATUS_DEVICE_BUSY;
+        status = STATUS_DEVICE_BUSY;
+        goto Exit;
     }
     if (curOwner == NUDDC_OWNER_ASIO &&
         ReadAcquire(&DevCtx->StreamState) == NUDDC_STATE_RUNNING) {
-        NuddcReleaseControlLock(DevCtx);
-        return STATUS_SUCCESS;
+        status = STATUS_SUCCESS;
+        goto Exit;
     }
     if (!DevCtx->Shm.FormatConfigured || DevCtx->Shm.ConfiguredRateHz == 0U) {
-        NuddcReleaseControlLock(DevCtx);
-        return STATUS_INVALID_DEVICE_STATE;
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Exit;
     }
 
     if (ReadAcquire(&DevCtx->StreamState) == NUDDC_STATE_ERROR ||
@@ -450,8 +422,7 @@ NuddcHandleStart(
         NULL
     );
     if (!NT_SUCCESS(status)) {
-        NuddcReleaseControlLock(DevCtx);
-        return status;
+        goto Exit;
     }
 
     WriteRelease(&DevCtx->ActiveStreamOwner, NUDDC_OWNER_ASIO);
@@ -467,6 +438,7 @@ NuddcHandleStart(
         }
     }
 
+Exit:
     NuddcReleaseControlLock(DevCtx);
     return status;
 }
@@ -534,8 +506,8 @@ NuddcHandleSetTuningLive(
         (PVOID*)&inBuf,
         &inLen
     );
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!NT_SUCCESS(status) || inLen < sizeof(NUDDC_TUNING_PARAMS)) {
+        return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
     status = WdfRequestRetrieveOutputBuffer(
@@ -544,8 +516,8 @@ NuddcHandleSetTuningLive(
         (PVOID*)&outBuf,
         &outLen
     );
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_TUNING_PARAMS)) {
+        return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
     /* METHOD_BUFFERED shares input/output buffer: copy input before writing output */
@@ -588,8 +560,8 @@ NuddcHandleGetStats(
             (PVOID*)&inBuf,
             &inLen
         );
-        if (!NT_SUCCESS(status)) {
-            return status;
+        if (!NT_SUCCESS(status) || inLen < sizeof(NUDDC_STATS_IN)) {
+            return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
         }
         flags = inBuf->Flags;
     }
@@ -600,8 +572,8 @@ NuddcHandleGetStats(
         (PVOID*)&outBuf,
         &outLen
     );
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_STATS_OUT)) {
+        return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
     NuddcStreamGetStats(
@@ -669,8 +641,8 @@ NuddcHandleGetAsioInfo(
         (PVOID*)&outBuf,
         &outLen
     );
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_ASIO_INFO_OUT)) {
+        return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
     NuddcStreamGetAsioInfo(DevCtx, outBuf);

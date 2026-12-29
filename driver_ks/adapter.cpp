@@ -107,6 +107,47 @@ operator delete(
 
 _Use_decl_annotations_
 NTSTATUS
+NuddcQueryInterfaceTable(
+    const NUDDC_QI_ENTRY* Table,
+    ULONG                 Count,
+    REFIID                Interface,
+    PVOID*                Object
+)
+{
+    PAGED_CODE();
+
+    if (Object == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    for (ULONG i = 0UL; i < Count; ++i) {
+        if (IsEqualGUIDAligned(Interface, *Table[i].Iid)) {
+            *Object = Table[i].InterfacePtr;
+            static_cast<PUNKNOWN>(*Object)->AddRef();
+            return STATUS_SUCCESS;
+        }
+    }
+
+    *Object = NULL;
+    return STATUS_NOINTERFACE;
+}
+
+_Use_decl_annotations_
+VOID
+NuddcReleaseUnknown(
+    PUNKNOWN* Ptr
+)
+{
+    PAGED_CODE();
+
+    if (*Ptr != NULL) {
+        (*Ptr)->Release();
+        *Ptr = NULL;
+    }
+}
+
+_Use_decl_annotations_
+NTSTATUS
 NuddcPropertyHandlerBasicSupport(
     PPCPROPERTY_REQUEST PropertyRequest,
     ULONG               AccessFlags,
@@ -239,22 +280,24 @@ QueryParentKsBusInterface(
         return status;
     }
 
-    /* Validate interface header and all 12 required parent callbacks */
-    if (OutInterface->InterfaceHeader.Size < sizeof(NUDDC_KS_BUS_INTERFACE) ||
-        OutInterface->InterfaceHeader.Version != NUDDC_KS_BUS_INTERFACE_VERSION ||
-        OutInterface->InterfaceHeader.InterfaceDereference == NULL ||
-        OutInterface->QueryCaps == NULL ||
-        OutInterface->NotifyChildDetaching == NULL ||
-        OutInterface->OpenWaveRtStream == NULL ||
-        OutInterface->AttachWaveRtBuffer == NULL ||
-        OutInterface->DetachWaveRtBuffer == NULL ||
-        OutInterface->RegisterNotifyEvent == NULL ||
-        OutInterface->UnregisterNotifyEvent == NULL ||
-        OutInterface->StartWaveRtStream == NULL ||
-        OutInterface->StopWaveRtStream == NULL ||
-        OutInterface->CloseWaveRtStream == NULL ||
-        OutInterface->GetPosition == NULL ||
-        OutInterface->SetWritePacket == NULL) {
+    /* Validate interface header and all 12 contiguous required parent callbacks */
+    C_ASSERT(sizeof(NUDDC_KS_BUS_INTERFACE) ==
+             FIELD_OFFSET(NUDDC_KS_BUS_INTERFACE, QueryCaps) + (12U * sizeof(PVOID)));
+    BOOLEAN callbacksValid = (
+        OutInterface->InterfaceHeader.Size >= sizeof(NUDDC_KS_BUS_INTERFACE) &&
+        OutInterface->InterfaceHeader.Version == NUDDC_KS_BUS_INTERFACE_VERSION &&
+        OutInterface->InterfaceHeader.InterfaceDereference != NULL
+    ) ? TRUE : FALSE;
+    if (callbacksValid) {
+        const PVOID* cbs = reinterpret_cast<const PVOID*>(&OutInterface->QueryCaps);
+        for (ULONG i = 0UL; i < 12UL; ++i) {
+            if (cbs[i] == NULL) {
+                callbacksValid = FALSE;
+                break;
+            }
+        }
+    }
+    if (!callbacksValid) {
         NUDDC_KS_LOG_ERR("Parent KS bus interface incomplete (Size=%u Ver=%u)",
             (unsigned)OutInterface->InterfaceHeader.Size,
             (unsigned)OutInterface->InterfaceHeader.Version);
@@ -274,7 +317,7 @@ QueryParentKsBusInterface(
  * ========================================================================= */
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static NTSTATUS
+static __forceinline NTSTATUS
 RegisterWavePacketSizeConstraints(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject
 )
@@ -310,13 +353,11 @@ RegisterWavePacketSizeConstraints(
 
     constraints.TransportConstraints.ProcessingModeConstraints[0].ProcessingMode =
         AUDIO_SIGNALPROCESSINGMODE_DEFAULT;
-    constraints.TransportConstraints.ProcessingModeConstraints[0].SamplesPerProcessingPacket = 0UL;
     constraints.TransportConstraints.ProcessingModeConstraints[0].ProcessingPacketDurationInHns =
         100000UL; /* 10 ms */
 
     constraints.ExtraModeConstraint.ProcessingMode =
         AUDIO_SIGNALPROCESSINGMODE_RAW;
-    constraints.ExtraModeConstraint.SamplesPerProcessingPacket = 0UL;
     constraints.ExtraModeConstraint.ProcessingPacketDurationInHns =
         30000UL; /* 3 ms */
 
@@ -366,9 +407,6 @@ public:
     _IRQL_requires_(PASSIVE_LEVEL)
     VOID OnSurpriseRemoval();
 
-    _IRQL_requires_(PASSIVE_LEVEL)
-    VOID OnStopDevice();
-
     /* INuddcKsAdapter methods */
     STDMETHODIMP_(const NUDDC_KS_CAPS*) GetCaps() override;
     STDMETHODIMP_(BOOLEAN) IsDeviceRemoved() override;
@@ -388,7 +426,6 @@ public:
     STDMETHODIMP_(NTSTATUS) StartWaveRtStream(_In_ PVOID StreamHandle, _In_ uint32_t SampleRateHz, _In_ uint32_t ValidBitsPerSample) override;
     STDMETHODIMP_(VOID) StopWaveRtStream(_In_ PVOID StreamHandle, _In_ BOOLEAN ResetPosition) override;
     STDMETHODIMP_(VOID) CloseWaveRtStream(_In_ PVOID StreamHandle) override;
-    STDMETHODIMP_(NTSTATUS) GetPosition(_In_ PVOID StreamHandle, _Out_ PNUDDC_KS_POSITION OutPosition) override;
 
     /* IAdapterPowerManagement methods */
     STDMETHODIMP_(void) PowerChangeState(_In_ POWER_STATE NewState) override;
@@ -448,23 +485,12 @@ CAdapterCommon::NonDelegatingQueryInterface(
 {
     PAGED_CODE();
 
-    if (Object == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
-        *Object = static_cast<PVOID>(static_cast<PUNKNOWN>(static_cast<PNUDDC_KS_ADAPTER>(this)));
-    } else if (IsEqualGUIDAligned(Interface, IID_INuddcKsAdapter)) {
-        *Object = static_cast<PVOID>(static_cast<PNUDDC_KS_ADAPTER>(this));
-    } else if (IsEqualGUIDAligned(Interface, IID_IAdapterPowerManagement)) {
-        *Object = static_cast<PVOID>(static_cast<PADAPTERPOWERMANAGEMENT>(this));
-    } else {
-        *Object = NULL;
-        return STATUS_NOINTERFACE;
-    }
-
-    static_cast<PUNKNOWN>(*Object)->AddRef();
-    return STATUS_SUCCESS;
+    const NUDDC_QI_ENTRY entries[3] = {
+        { &IID_IUnknown,                static_cast<PUNKNOWN>(static_cast<PNUDDC_KS_ADAPTER>(this)) },
+        { &IID_INuddcKsAdapter,         static_cast<PNUDDC_KS_ADAPTER>(this) },
+        { &IID_IAdapterPowerManagement, static_cast<PADAPTERPOWERMANAGEMENT>(this) }
+    };
+    return NuddcQueryInterfaceTable(entries, ARRAYSIZE(entries), Interface, Object);
 }
 
 _Use_decl_annotations_
@@ -513,36 +539,24 @@ CAdapterCommon::OnSurpriseRemoval()
     }
 }
 
-_Use_decl_annotations_
-VOID
-CAdapterCommon::OnStopDevice()
-{
-    PAGED_CODE();
-
-    WriteRelease(&m_DeviceRemoved, 1L);
-
-    if (m_HasBusInterface && InterlockedExchange(&m_ChildDetached, 1L) == 0L) {
-        m_Bus.NotifyChildDetaching(m_Bus.InterfaceHeader.Context);
-    }
-}
-
-#pragma code_seg()
-
 STDMETHODIMP_(const NUDDC_KS_CAPS*)
 CAdapterCommon::GetCaps()
 {
+    PAGED_CODE();
     return &m_Caps;
 }
 
 STDMETHODIMP_(BOOLEAN)
 CAdapterCommon::IsDeviceRemoved()
 {
+    PAGED_CODE();
     return (ReadAcquire(&m_DeviceRemoved) != 0L) ? TRUE : FALSE;
 }
 
 STDMETHODIMP_(BOOLEAN)
 CAdapterCommon::IsInD0()
 {
+    PAGED_CODE();
     return (ReadAcquire(&m_PowerState) == static_cast<LONG>(PowerDeviceD0)) ? TRUE : FALSE;
 }
 
@@ -551,6 +565,8 @@ CAdapterCommon::GetFastBusHandles(
     _Out_ NUDDC_KS_FAST_BUS_HANDLES* OutHandles
 )
 {
+    PAGED_CODE();
+
     if (OutHandles == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -570,8 +586,6 @@ CAdapterCommon::GetFastBusHandles(
     OutHandles->DeviceRemovedFlag = &m_DeviceRemoved;
     return STATUS_SUCCESS;
 }
-
-#pragma code_seg("PAGE")
 
 STDMETHODIMP_(VOID)
 CAdapterCommon::AcquireStreamLock()
@@ -724,26 +738,6 @@ CAdapterCommon::CloseWaveRtStream(
     }
 }
 
-#pragma code_seg()
-
-STDMETHODIMP_(NTSTATUS)
-CAdapterCommon::GetPosition(
-    _In_  PVOID              StreamHandle,
-    _Out_ PNUDDC_KS_POSITION OutPosition
-)
-{
-    if (OutPosition == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (!m_HasBusInterface || ReadAcquire(&m_DeviceRemoved) != 0L) {
-        RtlZeroMemory(OutPosition, sizeof(*OutPosition));
-        return STATUS_DEVICE_REMOVED;
-    }
-    return m_Bus.GetPosition(m_Bus.InterfaceHeader.Context, StreamHandle, OutPosition);
-}
-
-#pragma code_seg("PAGE")
-
 STDMETHODIMP_(void)
 CAdapterCommon::PowerChangeState(
     _In_ POWER_STATE NewState
@@ -805,7 +799,7 @@ CAdapterCommon::QueryDeviceCapabilities(
  * ========================================================================= */
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static VOID
+static __forceinline VOID
 NuddcKsUnregisterPowerMgmt(
     _In_    PDEVICE_OBJECT       DeviceObject,
     _Inout_ NUDDC_KS_DEVICE_EXT* Ext
@@ -851,57 +845,107 @@ NuddcKsUnregisterSubdevices(
         } else {
             NUDDC_KS_LOG_WARN("QI(IID_IUnregisterPhysicalConnection) failed: 0x%08X", status);
         }
-        Ext->PhysicalConnRegistered = FALSE;
     }
-
-    if (Ext->TopoSubdevRegistered && Ext->UnknownTopology != NULL) {
-        IUnregisterSubdevice* unregSubdev = NULL;
-        NTSTATUS status = Ext->UnknownTopology->QueryInterface(
-            IID_IUnregisterSubdevice,
-            reinterpret_cast<PVOID*>(&unregSubdev)
-        );
-        if (NT_SUCCESS(status) && unregSubdev != NULL) {
-            status = unregSubdev->UnregisterSubdevice(DeviceObject, Ext->UnknownTopology);
-            if (!NT_SUCCESS(status)) {
-                NUDDC_KS_LOG_WARN("UnregisterSubdevice(Topology) failed: 0x%08X", status);
-            }
-            unregSubdev->Release();
-        } else {
-            NUDDC_KS_LOG_WARN("QI(IID_IUnregisterSubdevice, Topology) failed: 0x%08X", status);
-        }
-        Ext->TopoSubdevRegistered = FALSE;
-    }
-
-    if (Ext->WaveSubdevRegistered && Ext->UnknownWave != NULL) {
-        IUnregisterSubdevice* unregSubdev = NULL;
-        NTSTATUS status = Ext->UnknownWave->QueryInterface(
-            IID_IUnregisterSubdevice,
-            reinterpret_cast<PVOID*>(&unregSubdev)
-        );
-        if (NT_SUCCESS(status) && unregSubdev != NULL) {
-            status = unregSubdev->UnregisterSubdevice(DeviceObject, Ext->UnknownWave);
-            if (!NT_SUCCESS(status)) {
-                NUDDC_KS_LOG_WARN("UnregisterSubdevice(Wave) failed: 0x%08X", status);
-            }
-            unregSubdev->Release();
-        } else {
-            NUDDC_KS_LOG_WARN("QI(IID_IUnregisterSubdevice, Wave) failed: 0x%08X", status);
-        }
-        Ext->WaveSubdevRegistered = FALSE;
-    }
-
     Ext->PhysicalConnRegistered = FALSE;
-    Ext->TopoSubdevRegistered   = FALSE;
-    Ext->WaveSubdevRegistered   = FALSE;
 
-    if (Ext->UnknownTopology != NULL) {
-        Ext->UnknownTopology->Release();
-        Ext->UnknownTopology = NULL;
+    {
+        PUNKNOWN  subdevs[2] = { Ext->UnknownTopology, Ext->UnknownWave };
+        PBOOLEAN  flags[2]   = { &Ext->TopoSubdevRegistered, &Ext->WaveSubdevRegistered };
+        for (ULONG i = 0UL; i < 2UL; ++i) {
+            if (*flags[i] && subdevs[i] != NULL) {
+                IUnregisterSubdevice* unregSubdev = NULL;
+                NTSTATUS status = subdevs[i]->QueryInterface(
+                    IID_IUnregisterSubdevice,
+                    reinterpret_cast<PVOID*>(&unregSubdev)
+                );
+                if (NT_SUCCESS(status) && unregSubdev != NULL) {
+                    status = unregSubdev->UnregisterSubdevice(DeviceObject, subdevs[i]);
+                    if (!NT_SUCCESS(status)) {
+                        NUDDC_KS_LOG_WARN("UnregisterSubdevice failed: 0x%08X", status);
+                    }
+                    unregSubdev->Release();
+                } else {
+                    NUDDC_KS_LOG_WARN("QI(IID_IUnregisterSubdevice) failed: 0x%08X", status);
+                }
+            }
+            *flags[i] = FALSE;
+        }
     }
-    if (Ext->UnknownWave != NULL) {
-        Ext->UnknownWave->Release();
-        Ext->UnknownWave = NULL;
+
+    NuddcReleaseUnknown(&Ext->UnknownTopology);
+    NuddcReleaseUnknown(&Ext->UnknownWave);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+_Success_(return >= 0)
+static __declspec(safebuffers) NTSTATUS
+NuddcKsInitSubdevice(
+    _In_                        PDEVICE_OBJECT DeviceObject,
+    _In_                        PDEVICE_OBJECT Pdo,
+    _In_                        PIRP           Irp,
+    _In_                        BOOLEAN        IsWave,
+    _In_                        PUNKNOWN       UnknownAdapter,
+    _In_                        PRESOURCELIST  ResourceList,
+    _Outptr_result_nullonfailure_ PPORT*       OutPort,
+    _Outptr_result_nullonfailure_ PUNKNOWN*    ExtUnknownSlot,
+    _Out_                       PBOOLEAN       ExtRegisteredFlag
+)
+{
+    PAGED_CODE();
+
+    *OutPort           = NULL;
+    *ExtUnknownSlot    = NULL;
+    *ExtRegisteredFlag = FALSE;
+    PPORT    port      = NULL;
+    PUNKNOWN miniport  = NULL;
+
+    NTSTATUS status = PcNewPort(&port, IsWave ? CLSID_PortWaveRT : CLSID_PortTopology);
+    if (!NT_SUCCESS(status)) {
+        NUDDC_KS_LOG_ERR("PcNewPort failed: 0x%08X", status);
+        goto Exit;
     }
+
+    status = IsWave ? CreateMiniportWaveRT(&miniport, NULL)
+                    : CreateMiniportTopology(&miniport, NULL);
+    if (!NT_SUCCESS(status)) {
+        NUDDC_KS_LOG_ERR("CreateMiniport failed: 0x%08X", status);
+        goto Exit;
+    }
+
+    status = port->Init(DeviceObject, Irp, miniport, UnknownAdapter, ResourceList);
+    if (!NT_SUCCESS(status)) {
+        NUDDC_KS_LOG_ERR("Port::Init failed: 0x%08X", status);
+        goto Exit;
+    }
+
+    if (IsWave) {
+        /* Register DEVPKEY_KsAudio_PacketSize_Constraints2 immediately before PcRegisterSubdevice */
+        status = RegisterWavePacketSizeConstraints(Pdo);
+        if (!NT_SUCCESS(status)) {
+            goto Exit;
+        }
+    }
+
+    status = PcRegisterSubdevice(
+        DeviceObject,
+        const_cast<PWSTR>(IsWave ? L"Wave" : L"Topology"),
+        port
+    );
+    if (!NT_SUCCESS(status)) {
+        NUDDC_KS_LOG_ERR("PcRegisterSubdevice failed: 0x%08X", status);
+        goto Exit;
+    }
+
+    *ExtUnknownSlot = static_cast<PUNKNOWN>(port);
+    (*ExtUnknownSlot)->AddRef();
+    *ExtRegisteredFlag = TRUE;
+    *OutPort = port;
+    port = NULL;
+
+Exit:
+    NuddcReleaseUnknown(&miniport);
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&port));
+    return status;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -918,8 +962,6 @@ NuddcKsStartDevice(
     CAdapterCommon* adapter              = NULL;
     PPORT          portWave              = NULL;
     PPORT          portTopo              = NULL;
-    PUNKNOWN       miniportWave          = NULL;
-    PUNKNOWN       miniportTopo          = NULL;
     PRESOURCELIST  effectiveResourceList = ResourceList;
     PRESOURCELIST  fallbackResourceList  = NULL;
 
@@ -930,18 +972,13 @@ NuddcKsStartDevice(
     }
 
     NUDDC_KS_DEVICE_EXT* ext = GetNuddcDeviceExt(DeviceObject);
-    if (ext->Adapter != NULL ||
-        ext->UnknownWave != NULL ||
-        ext->UnknownTopology != NULL ||
-        ext->PowerMgmtRegistered) {
-        NuddcKsUnregisterSubdevices(DeviceObject, ext);
-        NuddcKsUnregisterPowerMgmt(DeviceObject, ext);
-        if (ext->Adapter != NULL) {
-            CAdapterCommon* oldAdapter = ext->Adapter;
-            ext->Adapter = NULL;
-            oldAdapter->OnStopDevice();
-            oldAdapter->Release();
-        }
+    NuddcKsUnregisterSubdevices(DeviceObject, ext);
+    NuddcKsUnregisterPowerMgmt(DeviceObject, ext);
+    if (ext->Adapter != NULL) {
+        CAdapterCommon* oldAdapter = ext->Adapter;
+        ext->Adapter = NULL;
+        oldAdapter->OnSurpriseRemoval();
+        oldAdapter->Release();
     }
 
     adapter = new (POOL_FLAG_NON_PAGED, NUDDC_KS_TAG_OBJ) CAdapterCommon(NULL);
@@ -984,79 +1021,41 @@ NuddcKsStartDevice(
         effectiveResourceList = fallbackResourceList;
     }
 
-    /* 1. WaveRT port + miniport */
-    status = PcNewPort(&portWave, CLSID_PortWaveRT);
-    if (!NT_SUCCESS(status)) {
-        NUDDC_KS_LOG_ERR("PcNewPort(CLSID_PortWaveRT) failed: 0x%08X", status);
-        goto Exit;
-    }
+    {
+        PUNKNOWN unkAdapter = static_cast<PUNKNOWN>(static_cast<PNUDDC_KS_ADAPTER>(adapter));
 
-    status = CreateMiniportWaveRT(&miniportWave, NULL);
-    if (!NT_SUCCESS(status)) {
-        NUDDC_KS_LOG_ERR("CreateMiniportWaveRT failed: 0x%08X", status);
-        goto Exit;
-    }
+        /* 1. WaveRT port + miniport */
+        status = NuddcKsInitSubdevice(
+            DeviceObject,
+            pdo,
+            Irp,
+            TRUE,
+            unkAdapter,
+            effectiveResourceList,
+            &portWave,
+            &ext->UnknownWave,
+            &ext->WaveSubdevRegistered
+        );
+        if (!NT_SUCCESS(status)) {
+            goto Exit;
+        }
 
-    status = portWave->Init(
-        DeviceObject,
-        Irp,
-        miniportWave,
-        static_cast<PUNKNOWN>(static_cast<PNUDDC_KS_ADAPTER>(adapter)),
-        effectiveResourceList
-    );
-    if (!NT_SUCCESS(status)) {
-        NUDDC_KS_LOG_ERR("PortWaveRT::Init failed: 0x%08X", status);
-        goto Exit;
+        /* 2. Topology port + miniport */
+        status = NuddcKsInitSubdevice(
+            DeviceObject,
+            pdo,
+            Irp,
+            FALSE,
+            unkAdapter,
+            effectiveResourceList,
+            &portTopo,
+            &ext->UnknownTopology,
+            &ext->TopoSubdevRegistered
+        );
+        if (!NT_SUCCESS(status)) {
+            goto Exit;
+        }
     }
-
-    /* Register DEVPKEY_KsAudio_PacketSize_Constraints2 immediately before PcRegisterSubdevice */
-    status = RegisterWavePacketSizeConstraints(pdo);
-    if (!NT_SUCCESS(status)) {
-        goto Exit;
-    }
-
-    status = PcRegisterSubdevice(DeviceObject, L"Wave", portWave);
-    if (!NT_SUCCESS(status)) {
-        NUDDC_KS_LOG_ERR("PcRegisterSubdevice(Wave) failed: 0x%08X", status);
-        goto Exit;
-    }
-    ext->UnknownWave = static_cast<PUNKNOWN>(portWave);
-    ext->UnknownWave->AddRef();
-    ext->WaveSubdevRegistered = TRUE;
-
-    /* 2. Topology port + miniport */
-    status = PcNewPort(&portTopo, CLSID_PortTopology);
-    if (!NT_SUCCESS(status)) {
-        NUDDC_KS_LOG_ERR("PcNewPort(CLSID_PortTopology) failed: 0x%08X", status);
-        goto Exit;
-    }
-
-    status = CreateMiniportTopology(&miniportTopo, NULL);
-    if (!NT_SUCCESS(status)) {
-        NUDDC_KS_LOG_ERR("CreateMiniportTopology failed: 0x%08X", status);
-        goto Exit;
-    }
-
-    status = portTopo->Init(
-        DeviceObject,
-        Irp,
-        miniportTopo,
-        static_cast<PUNKNOWN>(static_cast<PNUDDC_KS_ADAPTER>(adapter)),
-        effectiveResourceList
-    );
-    if (!NT_SUCCESS(status)) {
-        NUDDC_KS_LOG_ERR("PortTopology::Init failed: 0x%08X", status);
-        goto Exit;
-    }
-
-    status = PcRegisterSubdevice(DeviceObject, L"Topology", portTopo);
-    if (!NT_SUCCESS(status)) {
-        NUDDC_KS_LOG_ERR("PcRegisterSubdevice(Topology) failed: 0x%08X", status);
-        goto Exit;
-    }
-    ext->UnknownTopology = static_cast<PUNKNOWN>(portTopo);
-    ext->UnknownTopology->AddRef();
-    ext->TopoSubdevRegistered = TRUE;
 
     /* 3. Physical connection: Wave pin 1 (Bridge Out) -> Topology pin 0 (WaveOut In) */
     status = PcRegisterPhysicalConnection(
@@ -1083,21 +1082,9 @@ Exit:
         NuddcKsUnregisterSubdevices(DeviceObject, ext);
         NuddcKsUnregisterPowerMgmt(DeviceObject, ext);
     }
-    if (fallbackResourceList != NULL) {
-        fallbackResourceList->Release();
-    }
-    if (miniportTopo != NULL) {
-        miniportTopo->Release();
-    }
-    if (portTopo != NULL) {
-        portTopo->Release();
-    }
-    if (miniportWave != NULL) {
-        miniportWave->Release();
-    }
-    if (portWave != NULL) {
-        portWave->Release();
-    }
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&fallbackResourceList));
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&portTopo));
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&portWave));
     if (adapter != NULL) {
         adapter->Release();
     }
@@ -1171,7 +1158,7 @@ NuddcKsPnpDispatch(
         NuddcKsUnregisterSubdevices(DeviceObject, ext);
         NuddcKsUnregisterPowerMgmt(DeviceObject, ext);
         if (ext->Adapter != NULL) {
-            ext->Adapter->OnStopDevice();
+            ext->Adapter->OnSurpriseRemoval();
         }
         NTSTATUS status = PcDispatchIrp(DeviceObject, Irp);
         if (ext->Adapter != NULL) {
@@ -1204,12 +1191,8 @@ NuddcKsPnpDispatch(
 
         NuddcKsUnregisterPowerMgmt(DeviceObject, ext);
 
-        if (unknownTopo != NULL) {
-            unknownTopo->Release();
-        }
-        if (unknownWave != NULL) {
-            unknownWave->Release();
-        }
+        NuddcReleaseUnknown(&unknownTopo);
+        NuddcReleaseUnknown(&unknownWave);
         if (adapter != NULL) {
             adapter->OnSurpriseRemoval();
         }

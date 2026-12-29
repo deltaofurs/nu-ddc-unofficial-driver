@@ -115,13 +115,22 @@ typedef struct _NUDDC_UAC2_DESC_INFO {
     uint16_t DfuBcdVersion;          /* Real HW: 0x0110 */
 } NUDDC_UAC2_DESC_INFO;
 
+#ifdef _KERNEL_MODE
+#pragma code_seg(push, "PAGE")
+#define NUDDC_DESC_PAGED_CODE() PAGED_CODE()
+#else
+#define NUDDC_DESC_PAGED_CODE() ((void)0)
+#endif
+
 static __inline uint16_t NuddcReadLe16(const uint8_t* p)
 {
+    NUDDC_DESC_PAGED_CODE();
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
 static __inline uint32_t NuddcReadLe32(const uint8_t* p)
 {
+    NUDDC_DESC_PAGED_CODE();
     return ((uint32_t)p[0])
          | (((uint32_t)p[1]) << 8)
          | (((uint32_t)p[2]) << 16)
@@ -130,16 +139,17 @@ static __inline uint32_t NuddcReadLe32(const uint8_t* p)
 
 static __inline void NuddcDescZeroMem(void* dst, uint32_t bytes)
 {
+    NUDDC_DESC_PAGED_CODE();
+#ifdef _KERNEL_MODE
+    RtlZeroMemory(dst, (SIZE_T)bytes);
+#else
     uint8_t* b = (uint8_t*)dst;
     uint32_t i;
     for (i = 0U; i < bytes; ++i) {
         b[i] = 0U;
     }
-}
-
-#ifdef _KERNEL_MODE
-#pragma code_seg(push, "PAGE")
 #endif
+}
 
 static __inline void NuddcCommitPendingAlt(
     NUDDC_UAC2_DESC_INFO* info,
@@ -148,6 +158,7 @@ static __inline void NuddcCommitPendingAlt(
     uint8_t pendingTerminalLink,
     uint8_t pendingChannels)
 {
+    NUDDC_DESC_PAGED_CODE();
     if (*pHasPending == 0) {
         return;
     }
@@ -206,6 +217,8 @@ static __inline NUDDC_DESC_PARSE_STATUS NuddcParseUac2ConfigDescriptor(
     NUDDC_ALT_CAP pendingAlt;
     uint8_t       pendingTermLink = 0U;
     uint8_t       pendingChannels = 0U;
+
+    NUDDC_DESC_PAGED_CODE();
     uint8_t       lastEpAddr      = 0U;
 
     if (descBuf == NULL || outInfo == NULL) {

@@ -12,6 +12,11 @@
 #define POOL_NX_OPTIN 1
 #endif
 
+/* Inline KeGetCurrentIrql (mov rax, cr8) instead of ntoskrnl IAT call */
+#ifndef NT_INLINE_GET_CURRENT_IRQL
+#define NT_INLINE_GET_CURRENT_IRQL 1
+#endif
+
 /* Suppress legacy inline operator new/delete in stdunk.h (avoids C4595/C4996) */
 #ifndef _NEW_DELETE_OPERATORS_
 #define _NEW_DELETE_OPERATORS_
@@ -112,12 +117,31 @@ DECLARE_INTERFACE_(INuddcKsAdapter, IUnknown)
     STDMETHOD_(NTSTATUS, StartWaveRtStream)(THIS_ _In_ PVOID StreamHandle, _In_ uint32_t SampleRateHz, _In_ uint32_t ValidBitsPerSample) PURE;
     STDMETHOD_(VOID, StopWaveRtStream)(THIS_ _In_ PVOID StreamHandle, _In_ BOOLEAN ResetPosition) PURE;
     STDMETHOD_(VOID, CloseWaveRtStream)(THIS_ _In_ PVOID StreamHandle) PURE;
-    STDMETHOD_(NTSTATUS, GetPosition)(THIS_ _In_ PVOID StreamHandle, _Out_ PNUDDC_KS_POSITION OutPosition) PURE;
 };
 
 typedef INuddcKsAdapter* PNUDDC_KS_ADAPTER;
 
-/* Shared BasicSupport property helper (implemented in adapter.cpp) */
+/* Shared PAGE COM & property helpers (implemented in adapter.cpp) */
+struct NUDDC_QI_ENTRY {
+    const GUID* Iid;
+    PVOID       InterfacePtr;
+};
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+NuddcQueryInterfaceTable(
+    _In_reads_(Count) const NUDDC_QI_ENTRY* Table,
+    _In_              ULONG                 Count,
+    _In_              REFIID                Interface,
+    _COM_Outptr_      PVOID*                Object
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+NuddcReleaseUnknown(
+    _Inout_ PUNKNOWN* Ptr
+);
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 NuddcPropertyHandlerBasicSupport(

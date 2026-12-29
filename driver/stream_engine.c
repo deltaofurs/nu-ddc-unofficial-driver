@@ -33,12 +33,10 @@ static const ULONG kFbPacketsPerVariant[NUDDC_FB_SIZE_VARIANTS] = {
     16UL   /* 16 ms ( 62.5 Hz, default <= 384.0 kHz) */
 };
 
-/* Stack-local OUT preparation plan produced inside SpinLock and dispatched outside SpinLock (80B, 0 arrays) */
+/* Stack-local OUT preparation plan produced inside SpinLock and dispatched outside SpinLock (64B, 0 arrays) */
 typedef struct _NUDDC_OUT_SUBMIT_PLAN {
     PNUDDC_OUT_URB_SLOT Slot;
     PMDL                ShmDmaMdl;
-    PVOID               ZeroCopyVa;
-    PVOID               ZeroCopyVa2;
     uint32_t            ZeroCopyByteOffset;
     uint32_t            UrbMs;
     uint32_t            NumPackets;
@@ -58,7 +56,7 @@ typedef struct _NUDDC_OUT_SUBMIT_PLAN {
     uint8_t             Reserved1;
     uint8_t             Reserved2;
 } NUDDC_OUT_SUBMIT_PLAN;
-C_ASSERT(sizeof(NUDDC_OUT_SUBMIT_PLAN) == 80);
+C_ASSERT(sizeof(NUDDC_OUT_SUBMIT_PLAN) == 64);
 
 /* Stack-local FB preparation plan produced inside SpinLock and dispatched outside SpinLock (40B, 0 arrays) */
 typedef struct _NUDDC_FB_SUBMIT_PLAN {
@@ -105,9 +103,9 @@ NuddcStreamAllocPools(
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static uint16_t
-NuddcComposeExtStatusFlags(
-    _In_ const NUDDC_TUNING_PARAMS* Tuning,
+static void
+NuddcFinalizeTuningStatusForUser(
+    _Inout_ NUDDC_TUNING_PARAMS* Tuning,
     _In_ BOOLEAN ChainedMdlsSupported,
     _In_ LONG StreamState,
     _In_ uint8_t FbSparseActive,
@@ -136,7 +134,7 @@ NuddcCaptureFirstDpcCoreLockedCold(
     _In_ PNUDDC_STREAM_ENGINE Eng
 );
 
-static __forceinline void
+static __declspec(noinline) void
 NuddcRefreshEffectiveTelemLocked(
     _Inout_ PNUDDC_STREAM_ENGINE Eng
 )
@@ -161,12 +159,104 @@ NuddcAssignPersistedBlobToKey(
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
+static PVOID
+NuddcAllocContigPreferredBuf(
+    _In_  SIZE_T Bytes,
+    _In_  LONGLONG BoundaryBytes,
+    _Out_ uint8_t* OutIsContig,
+    _Out_ uint8_t* OutIsBelow4GB
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcInitOutSlotUrbs(
+    _Inout_ PNUDDC_OUT_URB_SLOT Slot,
+    _In_    uint32_t OutVarCount,
+    _In_    USBD_PIPE_HANDLE OutPipeHandle,
+    _In_    BOOLEAN InitStaticFields
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcInitFbSlotUrbs(
+    _Inout_ PNUDDC_FB_URB_SLOT Slot,
+    _In_    uint32_t FbVarCount,
+    _In_    USBD_PIPE_HANDLE FbPipeHandle,
+    _In_    uint32_t FbPktStride,
+    _In_    BOOLEAN InitStaticFields
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+_Success_(return != FALSE)
+static BOOLEAN
+NuddcTryLoadPersistedFromKey(
+    _In_  WDFKEY Key,
+    _Out_ NUDDC_TUNING_PARAMS* OutLoaded,
+    _Out_ uint16_t* OutPreroll
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcTrySavePersistedToDeviceKey(
+    _In_    WDFDEVICE Device,
+    _In_    ULONG DeviceInstanceKeyType,
+    _In_    const NUDDC_PERSISTED_TUNING_V1* Blob,
+    _Inout_ PBOOLEAN InOutAnySaved
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+_Success_(return >= 0)
+static NTSTATUS
+NuddcCreateIsochUrb(
+    _In_                          PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_                          ULONG NumPackets,
+    _Outptr_result_nullonfailure_ WDFMEMORY* OutMem,
+    _Outptr_result_nullonfailure_ PURB* OutUrb
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcKernelPackPersistedV1(
+    _In_  const NUDDC_TUNING_PARAMS* Src,
+    _In_  uint16_t RequestedPrerollMs,
+    _Out_ NUDDC_PERSISTED_TUNING_V1* OutBlob
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+NuddcAllocMdlAndBuild(
+    _In_  PVOID Buf,
+    _In_  ULONG Bytes,
+    _Out_ PMDL* OutMdl
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcResetOutSlotState(
+    _In_ PNUDDC_HOT_RUNTIME Hot,
+    _In_ uint32_t SlotIdx
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcResetFbSlotState(
+    _Inout_ PNUDDC_FB_URB_SLOT Slot
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
 static void
 NuddcStreamPersistTuningIfChanged(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
 );
 
 #ifdef ALLOC_PRAGMA
+#pragma alloc_text(PAGE, NuddcAllocContigPreferredBuf)
+#pragma alloc_text(PAGE, NuddcCreateIsochUrb)
+#pragma alloc_text(PAGE, NuddcInitOutSlotUrbs)
+#pragma alloc_text(PAGE, NuddcInitFbSlotUrbs)
+#pragma alloc_text(PAGE, NuddcAllocMdlAndBuild)
+#pragma alloc_text(PAGE, NuddcResetOutSlotState)
+#pragma alloc_text(PAGE, NuddcResetFbSlotState)
 #pragma alloc_text(PAGE, NuddcStreamFreePools)
 #pragma alloc_text(PAGE, NuddcStreamResetPoolsForIdleReuse)
 #pragma alloc_text(PAGE, NuddcCalcPoolGeometry)
@@ -177,9 +267,12 @@ NuddcStreamPersistTuningIfChanged(
 #pragma alloc_text(PAGE, NuddcStreamSuspendAndDrain)
 #pragma alloc_text(PAGE, NuddcStreamSetTelemetryLease)
 #pragma alloc_text(PAGE, NuddcStreamReclampIdleTuning)
-#pragma alloc_text(PAGE, NuddcComposeExtStatusFlags)
+#pragma alloc_text(PAGE, NuddcFinalizeTuningStatusForUser)
 #pragma alloc_text(PAGE, NuddcQueryPersistedBlobFromKey)
 #pragma alloc_text(PAGE, NuddcAssignPersistedBlobToKey)
+#pragma alloc_text(PAGE, NuddcTryLoadPersistedFromKey)
+#pragma alloc_text(PAGE, NuddcTrySavePersistedToDeviceKey)
+#pragma alloc_text(PAGE, NuddcKernelPackPersistedV1)
 #pragma alloc_text(PAGE, NuddcStreamLoadPersistedTuning)
 #pragma alloc_text(PAGE, NuddcStreamPersistTuningIfChanged)
 #pragma alloc_text(PAGE, NuddcStreamApplyLiveTuning)
@@ -190,7 +283,77 @@ NuddcStreamPersistTuningIfChanged(
 #pragma alloc_text(PAGE, NuddcKernelTuningApplyClamp)
 #pragma alloc_text(PAGE, NuddcKernelTuningApplyClampForWasapi)
 #pragma alloc_text(PAGE, NuddcKernelTuningApplyZeroCopyStrideClamp)
+#pragma alloc_text(PAGE, NuddcKernelResolveWasapiEffPacketMode)
+#pragma alloc_text(PAGE, NuddcKernelClampTuningForSession)
 #endif
+
+/* Compact 0-XMM struct copy & zero helpers for cold SpinLock helpers (.text compaction) */
+static __declspec(noinline) void
+NuddcCopyStructCold(
+    _Out_writes_bytes_(Bytes) void* Dst,
+    _In_reads_bytes_(Bytes) const void* Src,
+    _In_ SIZE_T Bytes
+)
+{
+    __movsb((unsigned char*)Dst, (const unsigned char*)Src, Bytes);
+}
+
+static __declspec(noinline) void
+NuddcZeroStructCold(
+    _Out_writes_bytes_(Bytes) void* Dst,
+    _In_ SIZE_T Bytes
+)
+{
+    __stosb((unsigned char*)Dst, 0U, Bytes);
+}
+
+static __declspec(noinline) BOOLEAN
+NuddcMemEqualCold(
+    _In_reads_bytes_(Bytes) const void* A,
+    _In_reads_bytes_(Bytes) const void* B,
+    _In_ SIZE_T Bytes
+)
+{
+    const uint8_t* pa = (const uint8_t*)A;
+    const uint8_t* pb = (const uint8_t*)B;
+    SIZE_T         i;
+
+    for (i = 0U; i < Bytes; ++i) {
+        if (pa[i] != pb[i]) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* Refresh CL0 ActiveUrbMem/ActiveUrbPtr only on cold first-use or live UrbMs variant change */
+static __declspec(noinline) PURB
+NuddcOutSlotRefreshActiveUrbCold(
+    _Inout_ PNUDDC_OUT_URB_SLOT Slot,
+    _In_    uint32_t PoolIdx
+)
+{
+    WDFMEMORY mem = Slot->Urb[PoolIdx].Mem;
+    PURB      ptr = Slot->Urb[PoolIdx].Ptr;
+
+    Slot->ActiveUrbMem    = mem;
+    Slot->ActiveUrbPtr    = ptr;
+    Slot->PoolIdxInFlight = (uint8_t)PoolIdx;
+    Slot->ActiveUrbValid  = (mem != NULL && ptr != NULL) ? 1U : 0U;
+    return (Slot->ActiveUrbValid != 0U) ? ptr : NULL;
+}
+
+static __forceinline PURB
+NuddcOutSlotSelectUrbLocked(
+    _Inout_ PNUDDC_OUT_URB_SLOT Slot,
+    _In_    uint32_t PoolIdx
+)
+{
+    if (Slot->ActiveUrbValid != 0U && (uint32_t)Slot->PoolIdxInFlight == PoolIdx) {
+        return Slot->ActiveUrbPtr;
+    }
+    return NuddcOutSlotRefreshActiveUrbCold(Slot, PoolIdx);
+}
 
 /* Outlined cold stack-remaining check invoked ONLY if >=4 nested synchronous completions occur */
 static __declspec(noinline) BOOLEAN
@@ -260,7 +423,8 @@ NuddcPacingFillIsochSimpleChunkCold(
     return total;
 }
 
-/* Outlined cold /O1 Infra-Pace Blk16 packet filler (exact 128-pkt / 16 ms URB, 0 mul, 0 div) */
+/* Outlined /O1 Infra-Pace Blk16 packet filler (exact 128-pkt / 16 ms URB, 0 mul, 0 div) */
+#pragma code_seg(".text$01hot")
 static __declspec(noinline) uint32_t
 NuddcPacingFillIsochInfraBlk16Cold(
     _Inout_ NUDDC_PACING_STATE* S,
@@ -315,10 +479,11 @@ NuddcPacingFillIsochUrbPackets(
 {
     uint32_t i;
     uint32_t byteOffset = 0U;
-    uint32_t total      = 0U;
     uint32_t maxF;
     uint64_t acc;
     uint64_t rate;
+
+    C_ASSERT(NUDDC_FRAME_STRIDE_BYTES == 8U);
 
     if (S == NULL || Pkts == NULL || NumPackets == 0U) {
         return 0U;
@@ -347,15 +512,15 @@ NuddcPacingFillIsochUrbPackets(
         Pkts[i].Offset = byteOffset;
         Pkts[i].Length = 0UL;
         Pkts[i].Status = 0;
-        total      += n;
-        byteOffset += n * NUDDC_FRAME_STRIDE_BYTES;
+        byteOffset += n << 3;
     }
     S->PhaseAcc32_32 = acc;
-    return total;
+    return byteOffset >> 3;
 }
 #ifndef DBG
 #pragma optimize("", on)
 #endif
+#pragma code_seg()
 
 /* =========================================================================
  * Force-Inlined Hot Helpers: Adaptive Lock, Drain Ref, Cleanup, SafeRead
@@ -372,6 +537,8 @@ NuddcGetActiveAsioHdrLocked(
     return NULL;
 }
 
+#pragma warning(push)
+#pragma warning(disable : 28167)
 static __forceinline BOOLEAN
 NuddcAcquireEngineLock(
     _Inout_ PKSPIN_LOCK Lock,
@@ -400,6 +567,7 @@ NuddcReleaseEngineLock(
         KeReleaseSpinLock(Lock, OldIrql);
     }
 }
+#pragma warning(pop)
 
 static __forceinline void
 NuddcReleaseActiveUrbRef(
@@ -424,7 +592,7 @@ NuddcReleaseActiveUrbRefs(
     }
 }
 
-static __forceinline BOOLEAN
+static __declspec(noinline) BOOLEAN
 NuddcIsChainedMdlRejectStatus(
     _In_ NTSTATUS IoStatus,
     _In_ USBD_STATUS UrbStatus
@@ -463,6 +631,7 @@ NuddcIsFatalUsbIoStatus(
  * Unlink PartialMdl->Next BEFORE MmPrepareMdlForReuse on EVERY exit path
  * to prevent MDL list corruption / Verifier Bug Checks (0x40 / 0x50).
  */
+#pragma code_seg(".text$01hot")
 static __declspec(noinline) void
 NuddcCleanupPartialMdls(
     _In_ PNUDDC_OUT_URB_SLOT Slot,
@@ -478,8 +647,9 @@ NuddcCleanupPartialMdls(
         MmPrepareMdlForReuse(Slot->PartialMdl2);
     }
 }
+#pragma code_seg()
 
-/* Fill buffer with repeated 32-bit silence words (PCM=0x00000000, DSD=0x69696969) */
+/* Fill buffer with repeated 32-bit silence words (PCM=0x00000000, DSD=0x69696969; 0 XMM) */
 static __declspec(noinline) void
 NuddcFillSilenceFrames(
     _Out_writes_bytes_(FrameCount * NUDDC_FRAME_STRIDE_BYTES) PVOID Dst,
@@ -487,18 +657,9 @@ NuddcFillSilenceFrames(
     _In_ uint32_t SilenceWord
 )
 {
-    if (FrameCount == 0U) {
-        return;
-    }
-    if (SilenceWord == 0U) {
-        RtlZeroMemory(Dst, (SIZE_T)FrameCount * NUDDC_FRAME_STRIDE_BYTES);
-    } else {
-        uint32_t* p     = (uint32_t*)Dst;
-        uint32_t  words = FrameCount * 2U; /* 2ch * 32-bit */
-        uint32_t  i;
-        for (i = 0U; i < words; ++i) {
-            p[i] = SilenceWord;
-        }
+    C_ASSERT(NUDDC_FRAME_STRIDE_BYTES == (2U * sizeof(unsigned long)));
+    if (FrameCount > 0U) {
+        __stosd((unsigned long*)Dst, (unsigned long)SilenceWord, (SIZE_T)FrameCount * 2U);
     }
 }
 
@@ -507,6 +668,7 @@ NuddcFillSilenceFrames(
  * Inactive / non-ZC slots hold ~0ULL so 6 CMOVB comparisons touch 1 L1 line (48B)
  * instead of scanning 6 x 192B OutSlots[]. Caller MUST hold Hot->LockLine.SpinLock.
  */
+#pragma code_seg(".text$01hot")
 static __declspec(noinline) void
 NuddcUpdateSafeReadLocked(
     _In_ PNUDDC_HOT_RUNTIME Hot,
@@ -538,6 +700,7 @@ NuddcUpdateSafeReadLocked(
         WriteRelease64((volatile LONG64*)&Hdr->Consumer.ReadFrameIndex, (LONG64)safeRead);
     }
 }
+#pragma code_seg()
 
 /* Shared cold helper: release/reset one OUT slot and decrement ActiveOutCount under SpinLock */
 static __declspec(noinline) void
@@ -604,6 +767,7 @@ NuddcInitRequestReuseParamsNoXmm(
     volatile uint64_t* p64 = (volatile uint64_t*)Params;
 
     C_ASSERT(sizeof(WDF_REQUEST_REUSE_PARAMS) == 24U);
+    C_ASSERT(WDF_STRUCTURE_SIZE(WDF_REQUEST_REUSE_PARAMS) == 24U);
     C_ASSERT(FIELD_OFFSET(WDF_REQUEST_REUSE_PARAMS, Size) == 0U);
     C_ASSERT(FIELD_OFFSET(WDF_REQUEST_REUSE_PARAMS, Flags) == 4U);
     C_ASSERT(FIELD_OFFSET(WDF_REQUEST_REUSE_PARAMS, Status) == 8U);
@@ -691,7 +855,7 @@ NuddcStorePpmCacheLocked(
         (ClearOnly == FALSE && Rate16_48 <= 0LL)) {
         return;
     }
-    family = (int)RateSlot & 1;
+    family = (((uint32_t)RateSlot & 1U) != 0U) ? 1 : 0;
     /* Invalidate all sibling slots in this crystal family so revisits always use fresh clock */
     for (s = family; s < (int)NUDDC_PACING_RATE_CACHE_SLOTS; s += 2) {
         DevCtx->CachedRateValid[s] = 0U;
@@ -707,6 +871,7 @@ NuddcStorePpmCacheLocked(
 #pragma optimize("", on)
 
 /* Feed one deduplicated 62.5 Hz feedback sample, handle seed reject & PPM cache flush */
+#pragma code_seg(".text$03hot")
 static __declspec(noinline) void
 NuddcCommitFeedbackSampleLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -749,6 +914,7 @@ NuddcCommitFeedbackSampleLocked(
         }
     }
 }
+#pragma code_seg()
 
 /* Compact pool metadata transfer block between PAGE alloc/free and non-paged SpinLock helper */
 typedef struct _NUDDC_POOL_META {
@@ -773,7 +939,6 @@ typedef struct _NUDDC_POOL_META {
  * Single non-paged SpinLock helper for PAGE-resident pool publish & clear.
  * Keeps every KeAcquireSpinLock strictly in .text (never inside PAGE code).
  */
-#pragma optimize("s", on)
 static __declspec(noinline) void
 NuddcStreamSetPoolMetaLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -806,11 +971,253 @@ NuddcStreamSetPoolMetaLocked(
     eng->PoolAllocated         = Meta->PoolAllocated;
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
-#pragma optimize("", on)
 
 /* =========================================================================
  * Pre-allocated Isoch OUT & Feedback IN URB Pools (PASSIVE_LEVEL only)
  * ========================================================================= */
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static PVOID
+NuddcAllocContigPreferredBuf(
+    _In_  SIZE_T Bytes,
+    _In_  LONGLONG BoundaryBytes,
+    _Out_ uint8_t* OutIsContig,
+    _Out_ uint8_t* OutIsBelow4GB
+)
+{
+    PHYSICAL_ADDRESS lowAddr;
+    PHYSICAL_ADDRESS highAddr;
+    PHYSICAL_ADDRESS boundary;
+    PVOID            buf;
+
+    PAGED_CODE();
+
+    lowAddr.QuadPart  = 0LL;
+    boundary.QuadPart = BoundaryBytes;
+
+    highAddr.QuadPart = 0xFFFFFFFFLL; /* 32-bit xHCI < 4 GB physical preference */
+    buf = MmAllocateContiguousNodeMemory(Bytes, lowAddr, highAddr, boundary, PAGE_READWRITE, MM_ANY_NODE_OK);
+    if (buf != NULL) {
+        *OutIsContig   = 1U;
+        *OutIsBelow4GB = 1U;
+        RtlZeroMemory(buf, Bytes);
+        return buf;
+    }
+
+    highAddr.QuadPart = -1LL;
+    buf = MmAllocateContiguousNodeMemory(Bytes, lowAddr, highAddr, boundary, PAGE_READWRITE, MM_ANY_NODE_OK);
+    if (buf != NULL) {
+        *OutIsContig   = 1U;
+        *OutIsBelow4GB = 0U;
+        RtlZeroMemory(buf, Bytes);
+        return buf;
+    }
+
+    *OutIsContig   = 0U;
+    *OutIsBelow4GB = 0U;
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED, Bytes, NUDDC_POOL_TAG_DMA);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+_Success_(return >= 0)
+static NTSTATUS
+NuddcCreateIsochUrb(
+    _In_                          PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_                          ULONG NumPackets,
+    _Outptr_result_nullonfailure_ WDFMEMORY* OutMem,
+    _Outptr_result_nullonfailure_ PURB* OutUrb
+)
+{
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDFMEMORY             mem = NULL;
+    PURB                  urb = NULL;
+    NTSTATUS              status;
+
+    PAGED_CODE();
+
+    *OutMem = NULL;
+    *OutUrb = NULL;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = DevCtx->Device;
+    status = WdfUsbTargetDeviceCreateIsochUrb(
+        DevCtx->UsbDevice,
+        &attrs,
+        NumPackets,
+        &mem,
+        &urb
+    );
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (urb == NULL) {
+        if (mem != NULL) {
+            WdfObjectDelete(mem);
+        }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *OutMem = mem;
+    *OutUrb = urb;
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcInitOutSlotUrbs(
+    _Inout_ PNUDDC_OUT_URB_SLOT Slot,
+    _In_    uint32_t OutVarCount,
+    _In_    USBD_PIPE_HANDLE OutPipeHandle,
+    _In_    BOOLEAN InitStaticFields
+)
+{
+    uint32_t v;
+
+    PAGED_CODE();
+
+    Slot->ActiveUrbMem    = NULL;
+    Slot->ActiveUrbPtr    = NULL;
+    Slot->ActiveUrbValid  = 0U;
+    Slot->PoolIdxInFlight = 0U;
+
+    for (v = 0U; v < OutVarCount; ++v) {
+        PURB  u     = Slot->Urb[v].Ptr;
+        ULONG nPkts = kOutPacketsPerVariant[v];
+
+        if (InitStaticFields) {
+            u->UrbHeader.Length                       = (USHORT)GET_ISO_URB_SIZE(nPkts);
+            u->UrbIsochronousTransfer.NumberOfPackets = nPkts;
+        }
+        u->UrbHeader.Function                    = URB_FUNCTION_ISOCH_TRANSFER;
+        u->UrbHeader.Status                      = 0;
+        u->UrbIsochronousTransfer.PipeHandle     = OutPipeHandle;
+        u->UrbIsochronousTransfer.TransferBuffer = NULL;
+        u->UrbIsochronousTransfer.UrbLink        = NULL;
+        u->UrbIsochronousTransfer.ErrorCount     = 0;
+    }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcInitFbSlotUrbs(
+    _Inout_ PNUDDC_FB_URB_SLOT Slot,
+    _In_    uint32_t FbVarCount,
+    _In_    USBD_PIPE_HANDLE FbPipeHandle,
+    _In_    uint32_t FbPktStride,
+    _In_    BOOLEAN InitStaticFields
+)
+{
+    uint32_t v;
+    PURB     u;
+
+    PAGED_CODE();
+
+    for (v = 0U; v < FbVarCount; ++v) {
+        ULONG nPkts = kFbPacketsPerVariant[v];
+        ULONG pIdx;
+
+        u = Slot->UrbPtr[v];
+        if (InitStaticFields) {
+            u->UrbHeader.Length                       = (USHORT)GET_ISO_URB_SIZE(nPkts);
+            u->UrbIsochronousTransfer.NumberOfPackets = nPkts;
+        }
+        u->UrbHeader.Function                          = URB_FUNCTION_ISOCH_TRANSFER;
+        u->UrbHeader.Status                            = 0;
+        u->UrbIsochronousTransfer.PipeHandle           = FbPipeHandle;
+        u->UrbIsochronousTransfer.TransferBufferLength = nPkts * FbPktStride;
+        u->UrbIsochronousTransfer.TransferBuffer       = NULL;
+        u->UrbIsochronousTransfer.TransferBufferMDL    = Slot->DmaMdl;
+        u->UrbIsochronousTransfer.UrbLink              = NULL;
+        u->UrbIsochronousTransfer.ErrorCount           = 0;
+        for (pIdx = 0UL; pIdx < nPkts; ++pIdx) {
+            u->UrbIsochronousTransfer.IsoPacket[pIdx].Offset = pIdx * FbPktStride;
+            u->UrbIsochronousTransfer.IsoPacket[pIdx].Length = 0;
+            u->UrbIsochronousTransfer.IsoPacket[pIdx].Status = 0;
+        }
+    }
+
+    u = Slot->SparseUrbPtr;
+    if (InitStaticFields) {
+        u->UrbHeader.Length                       = (USHORT)GET_ISO_URB_SIZE(1UL);
+        u->UrbIsochronousTransfer.NumberOfPackets = 1UL;
+    }
+    u->UrbHeader.Function                          = URB_FUNCTION_ISOCH_TRANSFER;
+    u->UrbHeader.Status                            = 0;
+    u->UrbIsochronousTransfer.PipeHandle           = FbPipeHandle;
+    u->UrbIsochronousTransfer.TransferBufferLength = FbPktStride;
+    u->UrbIsochronousTransfer.TransferBuffer       = NULL;
+    u->UrbIsochronousTransfer.TransferBufferMDL    = Slot->DmaMdl;
+    u->UrbIsochronousTransfer.UrbLink              = NULL;
+    u->UrbIsochronousTransfer.ErrorCount           = 0;
+    u->UrbIsochronousTransfer.IsoPacket[0].Offset  = 0UL;
+    u->UrbIsochronousTransfer.IsoPacket[0].Length  = 0UL;
+    u->UrbIsochronousTransfer.IsoPacket[0].Status  = 0;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+NuddcAllocMdlAndBuild(
+    _In_  PVOID Buf,
+    _In_  ULONG Bytes,
+    _Out_ PMDL* OutMdl
+)
+{
+    PMDL mdl;
+
+    PAGED_CODE();
+
+    mdl = IoAllocateMdl(Buf, Bytes, FALSE, FALSE, NULL);
+    if (mdl == NULL) {
+        *OutMdl = NULL;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    MmBuildMdlForNonPagedPool(mdl);
+    *OutMdl = mdl;
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcResetOutSlotState(
+    _In_ PNUDDC_HOT_RUNTIME Hot,
+    _In_ uint32_t SlotIdx
+)
+{
+    PNUDDC_OUT_URB_SLOT slot = &Hot->OutSlots[SlotIdx];
+
+    PAGED_CODE();
+
+    Hot->ZcLine.ZcStartFrames[SlotIdx] = ~0ULL;
+    slot->ActiveUrbMem                 = NULL;
+    slot->ActiveUrbPtr                 = NULL;
+    slot->ActiveUrbValid               = 0U;
+    slot->SubmittedFrames              = 0U;
+    slot->SubmittedPackets             = 0U;
+    slot->UrbMsInFlight                = 0U;
+    slot->InUse                        = 0U;
+    slot->UsedZeroCopy                 = 0U;
+    slot->UsedChainedMdl               = 0U;
+    slot->UsedPreroll                  = 0U;
+    slot->UsedPostroll                 = 0U;
+    slot->PoolIdxInFlight              = 0U;
+    slot->UsedExplicitFrame            = 0U;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcResetFbSlotState(
+    _Inout_ PNUDDC_FB_URB_SLOT Slot
+)
+{
+    PAGED_CODE();
+
+    Slot->FbMsInFlight       = 0U;
+    Slot->SubmittedPackets   = 0U;
+    Slot->StartFrameInFlight = 0U;
+    Slot->InUse              = 0U;
+    Slot->UsedExplicitFrame  = 0U;
+    Slot->UsedSparse1Pkt     = 0U;
+    Slot->PoolIdxInFlight    = 0U;
+}
 
 _IRQL_requires_(PASSIVE_LEVEL)
 void
@@ -836,29 +1243,23 @@ NuddcStreamFreePools(
     for (s = 0U; s < NUDDC_OUT_URB_SLOTS; ++s) {
         PNUDDC_OUT_URB_SLOT slot = &hot->OutSlots[s];
 
-        hot->ZcLine.ZcStartFrames[s] = ~0ULL;
-
         for (v = 0U; v < NUDDC_URB_SIZE_VARIANTS; ++v) {
-            if (slot->UrbMem[v] != NULL) {
-                WdfObjectDelete(slot->UrbMem[v]);
-                slot->UrbMem[v] = NULL;
+            if (slot->Urb[v].Mem != NULL) {
+                WdfObjectDelete(slot->Urb[v].Mem);
+                slot->Urb[v].Mem = NULL;
             }
-            slot->UrbPtr[v] = NULL;
+            slot->Urb[v].Ptr = NULL;
         }
         if (slot->Request != NULL) {
             WdfObjectDelete(slot->Request);
             slot->Request = NULL;
         }
+        NuddcCleanupPartialMdls(slot, TRUE);
         if (slot->PartialMdl != NULL) {
-            /* Always unlink Next before MmPrepareMdlForReuse */
-            slot->PartialMdl->Next = NULL;
-            MmPrepareMdlForReuse(slot->PartialMdl);
             IoFreeMdl(slot->PartialMdl);
             slot->PartialMdl = NULL;
         }
         if (slot->PartialMdl2 != NULL) {
-            slot->PartialMdl2->Next = NULL;
-            MmPrepareMdlForReuse(slot->PartialMdl2);
             IoFreeMdl(slot->PartialMdl2);
             slot->PartialMdl2 = NULL;
         }
@@ -874,16 +1275,9 @@ NuddcStreamFreePools(
             }
             slot->DmaBuf = NULL;
         }
-        slot->DmaBufBytes        = 0U;
-        slot->InUse              = 0U;
-        slot->UsedZeroCopy       = 0U;
-        slot->UsedChainedMdl     = 0U;
-        slot->UsedPreroll        = 0U;
-        slot->UsedPostroll       = 0U;
-        slot->PoolIdxInFlight    = 0U;
         slot->DmaBufIsContiguous = 0U;
-        slot->DmaBufIsBelow4GB   = 0U;
-        slot->UsedExplicitFrame  = 0U;
+        slot->DmaBufPages        = 0U;
+        NuddcResetOutSlotState(hot, s);
     }
 
     for (s = 0U; s < NUDDC_FB_URB_SLOTS; ++s) {
@@ -911,13 +1305,9 @@ NuddcStreamFreePools(
             slot->DmaMdl = NULL;
         }
         /* DmaBuf points into shared FbDmaPage freed below */
-        slot->DmaBuf             = NULL;
-        slot->DmaBufBytes        = 0U;
-        slot->StartFrameInFlight = 0U;
-        slot->InUse              = 0U;
-        slot->UsedExplicitFrame  = 0U;
-        slot->UsedSparse1Pkt     = 0U;
-        slot->PoolIdxInFlight    = 0U;
+        slot->DmaBuf      = NULL;
+        slot->DmaBufBytes = 0U;
+        NuddcResetFbSlotState(slot);
     }
 
     if (eng->FbDmaPage != NULL) {
@@ -946,7 +1336,6 @@ NuddcStreamResetPoolsForIdleReuse(
     PNUDDC_STREAM_ENGINE     eng = &hot->Engine;
     WDF_REQUEST_REUSE_PARAMS reuseParams;
     uint32_t                 s;
-    NTSTATUS                 status;
 
     PAGED_CODE();
 
@@ -959,51 +1348,22 @@ NuddcStreamResetPoolsForIdleReuse(
     for (s = 0U; s < (uint32_t)eng->PoolOutSlots && s < NUDDC_OUT_URB_SLOTS; ++s) {
         PNUDDC_OUT_URB_SLOT slot = &hot->OutSlots[s];
 
-        hot->ZcLine.ZcStartFrames[s] = ~0ULL;
         NuddcCleanupPartialMdls(slot, TRUE);
-
-        if (slot->Request == NULL) {
+        if (slot->Request == NULL || !NT_SUCCESS(WdfRequestReuse(slot->Request, &reuseParams))) {
             NuddcStreamFreePools(DevCtx);
             return;
         }
-        status = WdfRequestReuse(slot->Request, &reuseParams);
-        if (!NT_SUCCESS(status)) {
-            NuddcStreamFreePools(DevCtx);
-            return;
-        }
-
-        slot->SubmittedFrames    = 0U;
-        slot->SubmittedPackets   = 0U;
-        slot->UrbMsInFlight      = 0U;
-        slot->InUse              = 0U;
-        slot->UsedZeroCopy       = 0U;
-        slot->UsedChainedMdl     = 0U;
-        slot->UsedPreroll        = 0U;
-        slot->UsedPostroll       = 0U;
-        slot->PoolIdxInFlight    = 0U;
-        slot->UsedExplicitFrame  = 0U;
+        NuddcResetOutSlotState(hot, s);
     }
 
     for (s = 0U; s < NUDDC_FB_URB_SLOTS; ++s) {
         PNUDDC_FB_URB_SLOT slot = &hot->FbSlots[s];
 
-        if (slot->Request == NULL) {
+        if (slot->Request == NULL || !NT_SUCCESS(WdfRequestReuse(slot->Request, &reuseParams))) {
             NuddcStreamFreePools(DevCtx);
             return;
         }
-        status = WdfRequestReuse(slot->Request, &reuseParams);
-        if (!NT_SUCCESS(status)) {
-            NuddcStreamFreePools(DevCtx);
-            return;
-        }
-
-        slot->FbMsInFlight       = 0U;
-        slot->SubmittedPackets   = 0U;
-        slot->StartFrameInFlight = 0U;
-        slot->InUse              = 0U;
-        slot->UsedExplicitFrame  = 0U;
-        slot->UsedSparse1Pkt     = 0U;
-        slot->PoolIdxInFlight    = 0U;
+        NuddcResetFbSlotState(slot);
     }
 }
 
@@ -1068,18 +1428,16 @@ NuddcCalcPoolGeometry(
         uint32_t periodFrames  = (notifCount >= 2U)
                                ? (DevCtx->Ks.BufferFrames / notifCount)
                                : (DevCtx->Ks.BufferFrames / 2U);
-        uint32_t effPacketMode = (uint32_t)NuddcKsIsPacketModeLocked(DevCtx);
+        uint32_t effPacketMode = NuddcKernelResolveWasapiEffPacketMode(
+            sampleRateHz,
+            DevCtx->Ks.BufferFrames,
+            notifCount,
+            (uint32_t)NuddcKsIsPacketModeLocked(DevCtx)
+        );
         uint32_t safeMaxUrbMs  = maxUrbMs;
         uint32_t safeMaxSlots  = maxSlots;
         uint32_t unusedQ       = 0U;
         uint32_t unusedU       = 0U;
-
-        if (effPacketMode == 0U && notifCount >= 2U && periodFrames > 0U) {
-            uint32_t periodMsRound = NuddcCalcWasapiPeriodMsRound(sampleRateHz, periodFrames);
-            if (periodMsRound == 10U) {
-                effPacketMode = 1U;
-            }
-        }
 
         /* Dual query: (maxUrbMs, Q2) for OutMaxUrbMs and (1 ms, maxSlots) for OutSlots cap */
         NuddcCalcWasapiSafeUrbQueue(
@@ -1168,11 +1526,7 @@ NuddcStreamAllocPools(
     uint8_t               fbBelow4GB     = 0U;
     NTSTATUS              status;
     WDF_OBJECT_ATTRIBUTES attrs;
-    PHYSICAL_ADDRESS      lowAddr;
-    PHYSICAL_ADDRESS      highAddr4GB;
-    PHYSICAL_ADDRESS      highAddrAny;
-    PHYSICAL_ADDRESS      outBoundary;
-    PHYSICAL_ADDRESS      fbBoundary;
+    LONGLONG              outBoundary;
     PDEVICE_OBJECT        outTargetDev;
     PDEVICE_OBJECT        fbTargetDev;
     CCHAR                 outStackSize;
@@ -1192,19 +1546,6 @@ NuddcStreamAllocPools(
         &fbPktStride
     );
 
-    /* Cache pipe handles & I/O targets once per pool init (eliminates hot-path fallback checks) */
-    if (DevCtx->OutPipeHandle == NULL && DevCtx->OutIsochPipe != NULL) {
-        DevCtx->OutPipeHandle = WdfUsbTargetPipeWdmGetPipeHandle(DevCtx->OutIsochPipe);
-    }
-    if (DevCtx->OutIoTarget == NULL && DevCtx->OutIsochPipe != NULL) {
-        DevCtx->OutIoTarget = WdfUsbTargetPipeGetIoTarget(DevCtx->OutIsochPipe);
-    }
-    if (DevCtx->FbPipeHandle == NULL && DevCtx->FbIsochPipe != NULL) {
-        DevCtx->FbPipeHandle = WdfUsbTargetPipeWdmGetPipeHandle(DevCtx->FbIsochPipe);
-    }
-    if (DevCtx->FbIoTarget == NULL && DevCtx->FbIsochPipe != NULL) {
-        DevCtx->FbIoTarget = WdfUsbTargetPipeGetIoTarget(DevCtx->FbIsochPipe);
-    }
     outPipeHandle = DevCtx->OutPipeHandle;
     outIoTarget   = DevCtx->OutIoTarget;
     fbPipeHandle  = DevCtx->FbPipeHandle;
@@ -1253,71 +1594,17 @@ NuddcStreamAllocPools(
                 if (slot->DmaBuf != NULL) {
                     RtlZeroMemory(slot->DmaBuf, outBufBytes);
                 }
-                slot->SubmittedFrames    = 0U;
-                slot->SubmittedPackets   = 0U;
-                slot->UrbMsInFlight      = 0U;
-                slot->InUse              = 0U;
-                slot->UsedZeroCopy       = 0U;
-                slot->UsedChainedMdl     = 0U;
-                slot->UsedPreroll        = 0U;
-                slot->UsedPostroll       = 0U;
-                slot->PoolIdxInFlight    = 0U;
-                slot->UsedExplicitFrame  = 0U;
-
-                for (v = 0U; v < (uint32_t)outVarCount; ++v) {
-                    PURB u = slot->UrbPtr[v];
-                    u->UrbHeader.Function                    = URB_FUNCTION_ISOCH_TRANSFER;
-                    u->UrbHeader.Status                      = 0;
-                    u->UrbIsochronousTransfer.PipeHandle     = outPipeHandle;
-                    u->UrbIsochronousTransfer.TransferBuffer = NULL;
-                    u->UrbIsochronousTransfer.UrbLink        = NULL;
-                    u->UrbIsochronousTransfer.ErrorCount     = 0;
-                }
+                NT_ASSERT((outBufBytes & 511U) == 0U && (outBufBytes >> 9) <= 255U);
+                slot->DmaBufPages = ((outBufBytes >> 9) <= 255U) ? (uint8_t)(outBufBytes >> 9) : 255U;
+                NuddcResetOutSlotState(hot, s);
+                NuddcInitOutSlotUrbs(slot, outVarCount, outPipeHandle, FALSE);
             }
 
             RtlZeroMemory(eng->FbDmaPage, PAGE_SIZE);
             for (s = 0U; s < NUDDC_FB_URB_SLOTS; ++s) {
                 PNUDDC_FB_URB_SLOT slot = &hot->FbSlots[s];
-                slot->FbMsInFlight       = 0U;
-                slot->SubmittedPackets   = 0U;
-                slot->StartFrameInFlight = 0U;
-                slot->InUse              = 0U;
-                slot->UsedExplicitFrame  = 0U;
-                slot->UsedSparse1Pkt     = 0U;
-                slot->PoolIdxInFlight    = 0U;
-
-                for (v = 0U; v < (uint32_t)fbVarCount; ++v) {
-                    PURB  u     = slot->UrbPtr[v];
-                    ULONG nPkts = kFbPacketsPerVariant[v];
-                    ULONG pIdx;
-                    u->UrbHeader.Function                           = URB_FUNCTION_ISOCH_TRANSFER;
-                    u->UrbHeader.Status                             = 0;
-                    u->UrbIsochronousTransfer.PipeHandle            = fbPipeHandle;
-                    u->UrbIsochronousTransfer.TransferBufferLength  = nPkts * fbPktStride;
-                    u->UrbIsochronousTransfer.TransferBuffer        = NULL;
-                    u->UrbIsochronousTransfer.TransferBufferMDL     = slot->DmaMdl;
-                    u->UrbIsochronousTransfer.UrbLink               = NULL;
-                    u->UrbIsochronousTransfer.ErrorCount            = 0;
-                    for (pIdx = 0UL; pIdx < nPkts; ++pIdx) {
-                        u->UrbIsochronousTransfer.IsoPacket[pIdx].Offset = pIdx * fbPktStride;
-                        u->UrbIsochronousTransfer.IsoPacket[pIdx].Length = 0;
-                        u->UrbIsochronousTransfer.IsoPacket[pIdx].Status = 0;
-                    }
-                }
-                {
-                    PURB u = slot->SparseUrbPtr;
-                    u->UrbHeader.Function                          = URB_FUNCTION_ISOCH_TRANSFER;
-                    u->UrbHeader.Status                            = 0;
-                    u->UrbIsochronousTransfer.PipeHandle           = fbPipeHandle;
-                    u->UrbIsochronousTransfer.TransferBufferLength = fbPktStride;
-                    u->UrbIsochronousTransfer.TransferBuffer       = NULL;
-                    u->UrbIsochronousTransfer.TransferBufferMDL    = slot->DmaMdl;
-                    u->UrbIsochronousTransfer.UrbLink              = NULL;
-                    u->UrbIsochronousTransfer.ErrorCount           = 0;
-                    u->UrbIsochronousTransfer.IsoPacket[0].Offset  = 0UL;
-                    u->UrbIsochronousTransfer.IsoPacket[0].Length  = 0UL;
-                    u->UrbIsochronousTransfer.IsoPacket[0].Status  = 0;
-                }
+                NuddcResetFbSlotState(slot);
+                NuddcInitFbSlotUrbs(slot, fbVarCount, fbPipeHandle, fbPktStride, FALSE);
             }
 
             NUDDC_LOG_INFO("Pools REUSED: rate=%u Hz, OutSlots=%u x %uB (%u vars, max=%ums), FbVars=%u, OutContig=%u(<4G=%u), Fb<4G=%u",
@@ -1337,12 +1624,8 @@ NuddcStreamAllocPools(
         NuddcStreamFreePools(DevCtx);
     }
 
-    lowAddr.QuadPart     = 0LL;
-    highAddr4GB.QuadPart = 0xFFFFFFFFLL; /* 32-bit xHCI < 4 GB physical preference */
-    highAddrAny.QuadPart = -1LL;
     /* Keep <=64KB fallback DMA buffers strictly inside a single 64KB xHCI TRB boundary (0% splits) */
-    outBoundary.QuadPart = (outBufBytes <= 0x10000U) ? 0x10000LL : 0LL;
-    fbBoundary.QuadPart  = 0x10000LL;
+    outBoundary = (outBufBytes <= 0x10000U) ? 0x10000LL : 0LL;
 
     /* Clear all OUT slots and ZcStartFrames so unallocated upper slots remain clean */
     RtlZeroMemory(hot->OutSlots, sizeof(hot->OutSlots));
@@ -1353,83 +1636,56 @@ NuddcStreamAllocPools(
     /* Allocate rate/session-adaptive OUT slots: <4GB contiguous DmaBuf + PartialMdl/2 + URBs */
     for (s = 0U; s < (uint32_t)outSlotCount; ++s) {
         PNUDDC_OUT_URB_SLOT slot = &hot->OutSlots[s];
+        uint8_t             slotBelow4GB = 0U;
 
-        slot->DevCtx      = DevCtx;
-        slot->SlotIndex   = s;
-        slot->DmaBufBytes = outBufBytes;
+        slot->DevCtx    = DevCtx;
+        slot->SlotIndex = (uint8_t)s;
 
-        slot->DmaBuf = MmAllocateContiguousNodeMemory(
+        slot->DmaBuf = NuddcAllocContigPreferredBuf(
             outBufBytes,
-            lowAddr,
-            highAddr4GB,
             outBoundary,
-            PAGE_READWRITE,
-            MM_ANY_NODE_OK
+            &slot->DmaBufIsContiguous,
+            &slotBelow4GB
         );
-        if (slot->DmaBuf != NULL) {
-            slot->DmaBufIsContiguous = 1U;
-            slot->DmaBufIsBelow4GB   = 1U;
-            RtlZeroMemory(slot->DmaBuf, outBufBytes);
-        } else {
-            allOutBelow4GB = 0U;
-            slot->DmaBuf = MmAllocateContiguousNodeMemory(
-                outBufBytes,
-                lowAddr,
-                highAddrAny,
-                outBoundary,
-                PAGE_READWRITE,
-                MM_ANY_NODE_OK
-            );
-            if (slot->DmaBuf != NULL) {
-                slot->DmaBufIsContiguous = 1U;
-                slot->DmaBufIsBelow4GB   = 0U;
-                RtlZeroMemory(slot->DmaBuf, outBufBytes);
-            } else {
-                slot->DmaBufIsContiguous = 0U;
-                slot->DmaBufIsBelow4GB   = 0U;
-                allOutContig             = 0U;
-                slot->DmaBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, outBufBytes, NUDDC_POOL_TAG_DMA);
-            }
-        }
         if (slot->DmaBuf == NULL) {
             status = STATUS_INSUFFICIENT_RESOURCES;
             goto Fail;
         }
+        NT_ASSERT((outBufBytes & 511U) == 0U && (outBufBytes >> 9) <= 255U);
+        slot->DmaBufPages = ((outBufBytes >> 9) <= 255U) ? (uint8_t)(outBufBytes >> 9) : 255U;
+        if (slot->DmaBufIsContiguous == 0U) {
+            allOutContig = 0U;
+        }
+        if (slotBelow4GB == 0U) {
+            allOutBelow4GB = 0U;
+        }
 
-        slot->DmaMdl = IoAllocateMdl(slot->DmaBuf, outBufBytes, FALSE, FALSE, NULL);
-        if (slot->DmaMdl == NULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
+        status = NuddcAllocMdlAndBuild(slot->DmaBuf, outBufBytes, &slot->DmaMdl);
+        if (!NT_SUCCESS(status)) {
             goto Fail;
         }
-        MmBuildMdlForNonPagedPool(slot->DmaMdl);
 
         /*
          * Pre-allocate both PartialMdl and PartialMdl2 sized for worst-case sub-page
          * alignment (PAGE_SIZE - 1) covering outBufBytes so IoBuildPartialMdl can NEVER
          * trigger Bug Check 0x40 (TARGET_MDL_TOO_SMALL) on direct or chained-MDL wraps.
          */
-        slot->PartialMdl = IoAllocateMdl(
-            (PVOID)(ULONG_PTR)(PAGE_SIZE - 1),
-            outBufBytes,
-            FALSE,
-            FALSE,
-            NULL
-        );
-        if (slot->PartialMdl == NULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            goto Fail;
-        }
-
-        slot->PartialMdl2 = IoAllocateMdl(
-            (PVOID)(ULONG_PTR)(PAGE_SIZE - 1),
-            outBufBytes,
-            FALSE,
-            FALSE,
-            NULL
-        );
-        if (slot->PartialMdl2 == NULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            goto Fail;
+        {
+            PMDL* pmdls[2] = { &slot->PartialMdl, &slot->PartialMdl2 };
+            uint32_t m;
+            for (m = 0U; m < 2U; ++m) {
+                *pmdls[m] = IoAllocateMdl(
+                    (PVOID)(ULONG_PTR)(PAGE_SIZE - 1),
+                    outBufBytes,
+                    FALSE,
+                    FALSE,
+                    NULL
+                );
+                if (*pmdls[m] == NULL) {
+                    status = STATUS_INSUFFICIENT_RESOURCES;
+                    goto Fail;
+                }
+            }
         }
 
         WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
@@ -1444,71 +1700,24 @@ NuddcStreamAllocPools(
         }
 
         for (v = 0U; v < (uint32_t)outVarCount; ++v) {
-            PURB  u;
-            ULONG nPkts = kOutPacketsPerVariant[v];
-
-            WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
-            attrs.ParentObject = DevCtx->Device;
-            status = WdfUsbTargetDeviceCreateIsochUrb(
-                DevCtx->UsbDevice,
-                &attrs,
-                nPkts,
-                &slot->UrbMem[v],
-                &slot->UrbPtr[v]
+            status = NuddcCreateIsochUrb(
+                DevCtx,
+                kOutPacketsPerVariant[v],
+                &slot->Urb[v].Mem,
+                &slot->Urb[v].Ptr
             );
-            if (!NT_SUCCESS(status) || slot->UrbPtr[v] == NULL) {
-                status = NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
+            if (!NT_SUCCESS(status)) {
                 goto Fail;
             }
-
-            /* Pre-init invariant OUT URB fields once (preserving USBD hca) */
-            u                                          = slot->UrbPtr[v];
-            u->UrbHeader.Length                        = (USHORT)GET_ISO_URB_SIZE(nPkts);
-            u->UrbHeader.Function                      = URB_FUNCTION_ISOCH_TRANSFER;
-            u->UrbHeader.Status                        = 0;
-            u->UrbIsochronousTransfer.PipeHandle       = outPipeHandle;
-            u->UrbIsochronousTransfer.TransferBuffer   = NULL;
-            u->UrbIsochronousTransfer.UrbLink          = NULL;
-            u->UrbIsochronousTransfer.NumberOfPackets  = nPkts;
-            u->UrbIsochronousTransfer.ErrorCount       = 0;
         }
+        NuddcInitOutSlotUrbs(slot, outVarCount, outPipeHandle, TRUE);
     }
 
     /*
      * Allocate a single <4 GB-preferred 4 KB page shared by FbSlots[0..1].DmaBuf
      * (+0x00 and +0x40 on 4B stride; 64B-aligned, 0 page straddles, 0 false sharing).
      */
-    eng->FbDmaPage = MmAllocateContiguousNodeMemory(
-        PAGE_SIZE,
-        lowAddr,
-        highAddr4GB,
-        fbBoundary,
-        PAGE_READWRITE,
-        MM_ANY_NODE_OK
-    );
-    if (eng->FbDmaPage != NULL) {
-        fbContig   = 1U;
-        fbBelow4GB = 1U;
-        RtlZeroMemory(eng->FbDmaPage, PAGE_SIZE);
-    } else {
-        eng->FbDmaPage = MmAllocateContiguousNodeMemory(
-            PAGE_SIZE,
-            lowAddr,
-            highAddrAny,
-            fbBoundary,
-            PAGE_READWRITE,
-            MM_ANY_NODE_OK
-        );
-        if (eng->FbDmaPage != NULL) {
-            fbContig   = 1U;
-            fbBelow4GB = 0U;
-            RtlZeroMemory(eng->FbDmaPage, PAGE_SIZE);
-        } else {
-            fbContig   = 0U;
-            fbBelow4GB = 0U;
-            eng->FbDmaPage = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, NUDDC_POOL_TAG_DMA);
-        }
-    }
+    eng->FbDmaPage = NuddcAllocContigPreferredBuf(PAGE_SIZE, 0x10000LL, &fbContig, &fbBelow4GB);
     if (eng->FbDmaPage == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto Fail;
@@ -1529,12 +1738,10 @@ NuddcStreamAllocPools(
         slot->DmaBufBytes       = (uint16_t)fbBufBytes;
         slot->DmaBuf            = ((uint8_t*)eng->FbDmaPage) + ((SIZE_T)s * fbSlotStride);
 
-        slot->DmaMdl = IoAllocateMdl(slot->DmaBuf, fbBufBytes, FALSE, FALSE, NULL);
-        if (slot->DmaMdl == NULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
+        status = NuddcAllocMdlAndBuild(slot->DmaBuf, fbBufBytes, &slot->DmaMdl);
+        if (!NT_SUCCESS(status)) {
             goto Fail;
         }
-        MmBuildMdlForNonPagedPool(slot->DmaMdl);
 
         WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
         attrs.ParentObject = DevCtx->Device;
@@ -1548,73 +1755,23 @@ NuddcStreamAllocPools(
         }
 
         for (v = 0U; v < (uint32_t)fbVarCount; ++v) {
-            PURB  u;
-            ULONG nPkts = kFbPacketsPerVariant[v];
-            ULONG pIdx;
-
-            WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
-            attrs.ParentObject = DevCtx->Device;
-            status = WdfUsbTargetDeviceCreateIsochUrb(
-                DevCtx->UsbDevice,
-                &attrs,
-                nPkts,
+            status = NuddcCreateIsochUrb(
+                DevCtx,
+                kFbPacketsPerVariant[v],
                 &slot->UrbMem[v],
                 &slot->UrbPtr[v]
             );
-            if (!NT_SUCCESS(status) || slot->UrbPtr[v] == NULL) {
-                status = NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
+            if (!NT_SUCCESS(status)) {
                 goto Fail;
-            }
-
-            /* Pre-init invariant FB URB fields & static IsoPacket[].Offset */
-            u                                               = slot->UrbPtr[v];
-            u->UrbHeader.Length                             = (USHORT)GET_ISO_URB_SIZE(nPkts);
-            u->UrbHeader.Function                           = URB_FUNCTION_ISOCH_TRANSFER;
-            u->UrbHeader.Status                             = 0;
-            u->UrbIsochronousTransfer.PipeHandle            = fbPipeHandle;
-            u->UrbIsochronousTransfer.TransferBufferLength  = nPkts * fbPktStride;
-            u->UrbIsochronousTransfer.TransferBuffer        = NULL;
-            u->UrbIsochronousTransfer.TransferBufferMDL     = slot->DmaMdl;
-            u->UrbIsochronousTransfer.UrbLink               = NULL;
-            u->UrbIsochronousTransfer.NumberOfPackets       = nPkts;
-            u->UrbIsochronousTransfer.ErrorCount            = 0;
-            for (pIdx = 0UL; pIdx < nPkts; ++pIdx) {
-                u->UrbIsochronousTransfer.IsoPacket[pIdx].Offset = pIdx * fbPktStride;
-                u->UrbIsochronousTransfer.IsoPacket[pIdx].Length = 0;
-                u->UrbIsochronousTransfer.IsoPacket[pIdx].Status = 0;
             }
         }
 
         /* 1-packet Isoch URB for Sparse 16 ms Explicit-StartFrame FB IN */
-        WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
-        attrs.ParentObject = DevCtx->Device;
-        status = WdfUsbTargetDeviceCreateIsochUrb(
-            DevCtx->UsbDevice,
-            &attrs,
-            1UL,
-            &slot->SparseUrbMem,
-            &slot->SparseUrbPtr
-        );
-        if (!NT_SUCCESS(status) || slot->SparseUrbPtr == NULL) {
-            status = NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
+        status = NuddcCreateIsochUrb(DevCtx, 1UL, &slot->SparseUrbMem, &slot->SparseUrbPtr);
+        if (!NT_SUCCESS(status)) {
             goto Fail;
         }
-        {
-            PURB u = slot->SparseUrbPtr;
-            u->UrbHeader.Length                            = (USHORT)GET_ISO_URB_SIZE(1UL);
-            u->UrbHeader.Function                          = URB_FUNCTION_ISOCH_TRANSFER;
-            u->UrbHeader.Status                            = 0;
-            u->UrbIsochronousTransfer.PipeHandle           = fbPipeHandle;
-            u->UrbIsochronousTransfer.TransferBufferLength = fbPktStride;
-            u->UrbIsochronousTransfer.TransferBuffer       = NULL;
-            u->UrbIsochronousTransfer.TransferBufferMDL    = slot->DmaMdl;
-            u->UrbIsochronousTransfer.UrbLink              = NULL;
-            u->UrbIsochronousTransfer.NumberOfPackets      = 1UL;
-            u->UrbIsochronousTransfer.ErrorCount           = 0;
-            u->UrbIsochronousTransfer.IsoPacket[0].Offset  = 0UL;
-            u->UrbIsochronousTransfer.IsoPacket[0].Length  = 0UL;
-            u->UrbIsochronousTransfer.IsoPacket[0].Status  = 0;
-        }
+        NuddcInitFbSlotUrbs(slot, fbVarCount, fbPipeHandle, fbPktStride, TRUE);
     }
 
     /* Publish Pool* & PoolAllocated atomically under SpinLock (non-paged helper) */
@@ -1668,13 +1825,14 @@ NuddcRetryChainedOutFallback(
 );
 
 static __declspec(noinline) void
-NuddcHandleOutDispatchFailCold(
+NuddcRecoverOutDispatchFailCold(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
-    _In_ const NUDDC_OUT_SUBMIT_PLAN* Plan,
+    _Inout_ NUDDC_OUT_SUBMIT_PLAN* Plan,
     _In_ BOOLEAN ChainedInvalid,
     _In_ LARGE_INTEGER QpcStart,
     _Inout_ PKEVENT* InOutAsioNotifyEvent,
-    _Inout_ PBOOLEAN InOutWakeWaveRtAfterFail
+    _Inout_ PBOOLEAN InOutWakeWaveRtAfterFail,
+    _Inout_ uint32_t* InOutRefsToRelease
 );
 
 static __declspec(noinline) void
@@ -1682,6 +1840,24 @@ NuddcRecordOutTelemFullCold(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_ LARGE_INTEGER QpcStart
 );
+
+/* Shared cold helper: check whether ASIO ring holds >= 2x UrbMs of unsubmitted audio frames */
+static __declspec(noinline) BOOLEAN
+NuddcHasAsioRingHeadroomLockedCold(
+    _In_ const NUDDC_STREAM_ENGINE* Eng,
+    _In_ const NUDDC_SHM_HEADER* Hdr,
+    _In_ uint32_t UrbMs
+)
+{
+    uint64_t rSub       = Eng->SubmittedFrameIndex;
+    uint64_t rWr        = (uint64_t)ReadAcquire64((volatile LONG64*)&Hdr->Producer.WriteFrameIndex);
+    uint64_t rFill      = (rWr >= rSub && (rWr - rSub) <= (uint64_t)Eng->ActiveRingCapFrames)
+                        ? (rWr - rSub)
+                        : 0ULL;
+    uint32_t needFrames = (uint32_t)((Eng->Pacing.Rate32_32 * (uint64_t)(UrbMs * 8U)) >> 32) + 8U;
+
+    return (rFill >= (uint64_t)needFrames * 2ULL) ? TRUE : FALSE;
+}
 
 static __declspec(noinline) void
 NuddcApplyAsioUrbRampLockedCold(
@@ -1693,17 +1869,8 @@ NuddcApplyAsioUrbRampLockedCold(
 )
 {
     uint32_t urbMs = *InOutUrbMs;
-    uint64_t rSub  = Eng->SubmittedFrameIndex;
-    uint64_t rWr   = (uint64_t)ReadAcquire64((volatile LONG64*)&Hdr->Producer.WriteFrameIndex);
-    uint64_t rFill = (rWr >= rSub && (rWr - rSub) <= (uint64_t)Eng->ActiveRingCapFrames)
-                   ? (rWr - rSub)
-                   : 0ULL;
 
-    while (urbMs > 1U) {
-        uint32_t needFrames = (uint32_t)((Eng->Pacing.Rate32_32 * (uint64_t)(urbMs * 8U)) >> 32) + 8U;
-        if (rFill >= (uint64_t)needFrames * 2ULL) {
-            break;
-        }
+    while (urbMs > 1U && !NuddcHasAsioRingHeadroomLockedCold(Eng, Hdr, urbMs)) {
         urbMs >>= 1;
     }
 
@@ -1818,7 +1985,7 @@ NuddcCopyRingFramesToDmaCold(
             chunk = rem;
         }
         if (SrcStrideBytes == NUDDC_FRAME_STRIDE_BYTES) {
-            RtlCopyMemory(dstPtr, srcPtr, (SIZE_T)chunk * NUDDC_FRAME_STRIDE_BYTES);
+            NuddcCopyStructCold(dstPtr, srcPtr, (SIZE_T)chunk * NUDDC_FRAME_STRIDE_BYTES);
         } else {
             NuddcExpandPcmFramesToS32((int32_t*)dstPtr, srcPtr, chunk, SrcStrideBytes);
         }
@@ -1828,232 +1995,204 @@ NuddcCopyRingFramesToDmaCold(
     }
 }
 
+/* Unified ASIO/WASAPI copy-fallback & underrun-silence filler under SpinLock */
 static __declspec(noinline) void
-NuddcPrepareAsioCopyFallbackLockedCold(
-    _In_ PNUDDC_HOT_RUNTIME Hot,
-    _In_ NUDDC_SHM_HEADER* Hdr,
-    _In_ PNUDDC_OUT_URB_SLOT Slot,
-    _In_ const uint8_t* RingBase,
-    _In_ uint64_t SubIdx,
-    _In_ uint32_t StartPos,
-    _In_ uint32_t CopyFrames,
-    _In_ uint32_t TotalFrames,
-    _In_ uint32_t ProdFlags
+NuddcPrepareCopyFallbackLockedCold(
+    _In_     PNUDDC_HOT_RUNTIME Hot,
+    _In_opt_ NUDDC_SHM_HEADER* Hdr,
+    _In_     PNUDDC_OUT_URB_SLOT Slot,
+    _In_     const uint8_t* RingBase,
+    _In_     uint32_t RingCapFrames,
+    _In_     uint64_t SubIdx,
+    _In_     uint32_t StartPos,
+    _In_     uint32_t CopyFrames,
+    _In_     uint32_t TotalFrames,
+    _In_     uint8_t FrameStrideBytes,
+    _In_     BOOLEAN MuteAll,
+    _In_     BOOLEAN SuppressUnderrun
 )
 {
-    PNUDDC_STREAM_ENGINE eng = &Hot->Engine;
+    PNUDDC_STREAM_ENGINE eng        = &Hot->Engine;
+    uint32_t             readFrames = MuteAll ? 0U : CopyFrames;
 
-    Slot->UsedZeroCopy                         = 0U;
-    Slot->UsedChainedMdl                       = 0U;
-    Slot->UsedPostroll                         = 0U;
-    Hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = ~0ULL;
-
-    if ((ProdFlags & NUDDC_PROD_FLAG_MUTE_REQUEST) != 0U) {
-        NuddcFillSilenceFrames(Slot->DmaBuf, TotalFrames, eng->SilenceWord);
-        eng->LastOutEndedWithSilence = 1U;
-    } else {
-        if (CopyFrames > 0U) {
-            NuddcCopyRingFramesToDmaCold(
-                Slot->DmaBuf,
-                RingBase,
-                eng->ActiveRingCapFrames,
-                StartPos,
-                CopyFrames,
-                NUDDC_FRAME_STRIDE_BYTES
-            );
-        }
-
-        if (CopyFrames < TotalFrames) {
-            NuddcFillSilenceFrames(
-                ((uint8_t*)Slot->DmaBuf) + ((SIZE_T)CopyFrames * NUDDC_FRAME_STRIDE_BYTES),
-                TotalFrames - CopyFrames,
-                eng->SilenceWord
-            );
-            eng->RingUnderrunCount++;
-            WriteNoFence((volatile LONG*)&Hdr->Consumer.XrunCount, (LONG)eng->RingUnderrunCount);
-            eng->LastOutEndedWithSilence = 1U;
-        } else {
-            eng->LastOutEndedWithSilence = (TotalFrames > 0U) ? 0U : 1U;
-        }
+    Slot->UsedZeroCopy   = 0U;
+    Slot->UsedChainedMdl = 0U;
+    Slot->UsedPostroll   = 0U;
+    if (Hdr != NULL) {
+        Hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = ~0ULL;
     }
 
-    eng->SubmittedFrameIndex = SubIdx + (uint64_t)CopyFrames;
-    eng->CopyFallbackUrbCount++;
-}
-
-static __declspec(noinline) void
-NuddcPrepareWasapiCopyFallbackLockedCold(
-    _In_ PNUDDC_HOT_RUNTIME Hot,
-    _In_ PNUDDC_OUT_URB_SLOT Slot,
-    _In_ const uint8_t* RingBase,
-    _In_ uint32_t BufFrames,
-    _In_ uint32_t StartPos,
-    _In_ uint32_t CopyFrames,
-    _In_ uint32_t TotalFrames,
-    _In_ uint8_t EosRecvd,
-    _In_ uint8_t FrameStrideBytes
-)
-{
-    PNUDDC_STREAM_ENGINE eng = &Hot->Engine;
-
-    Slot->UsedZeroCopy       = 0U;
-    Slot->UsedChainedMdl     = 0U;
-    Slot->UsedPostroll       = 0U;
-
-    if (CopyFrames > 0U) {
+    if (readFrames > 0U) {
         NuddcCopyRingFramesToDmaCold(
             Slot->DmaBuf,
             RingBase,
-            BufFrames,
+            RingCapFrames,
             StartPos,
-            CopyFrames,
+            readFrames,
             FrameStrideBytes
         );
     }
 
-    if (CopyFrames < TotalFrames) {
+    if (readFrames < TotalFrames) {
         NuddcFillSilenceFrames(
-            ((uint8_t*)Slot->DmaBuf) + ((SIZE_T)CopyFrames * NUDDC_FRAME_STRIDE_BYTES),
-            TotalFrames - CopyFrames,
+            ((uint8_t*)Slot->DmaBuf) + ((SIZE_T)readFrames * NUDDC_FRAME_STRIDE_BYTES),
+            TotalFrames - readFrames,
             eng->SilenceWord
         );
-        if (EosRecvd == 0U) {
+        if (!MuteAll && !SuppressUnderrun) {
             eng->RingUnderrunCount++;
+            if (Hdr != NULL) {
+                WriteNoFence((volatile LONG*)&Hdr->Consumer.XrunCount, (LONG)eng->RingUnderrunCount);
+            }
         }
         eng->LastOutEndedWithSilence = 1U;
     } else {
-        eng->LastOutEndedWithSilence = (TotalFrames > 0U) ? 0U : 1U;
+        eng->LastOutEndedWithSilence = (!MuteAll && TotalFrames > 0U) ? 0U : 1U;
     }
 
+    if (Hdr != NULL) {
+        eng->SubmittedFrameIndex = SubIdx + (uint64_t)CopyFrames;
+    }
     eng->CopyFallbackUrbCount++;
 }
 
 /*
- * Prepare one graceful click-free stop post-roll URB into Slot->DmaBuf.
+ * Graceful click-free stop post-roll step or post-roll retire under SpinLock.
  * - PCM: ~2 ms 0-DIV pure-integer Q30 C1 cubic smoothstep fade from
  *        (PostrollLastL, PostrollLastR) to (0, 0) followed by pure 0x00000000
  *        silence for remaining 14-22 ms.
- * - DSD: pure 0x69696969 silence (never ramped).
+ * - DSD: pure 0x69696969 silence (never ramped; fadeRem==0 pre-gated in PAGE).
  * - Never advances SubmittedFrameIndex, ReadFrameIndex, PresentedFrames, CompletedFrames,
  *   CopyFallbackUrbCount, or RingUnderrunCount, and never signals user events.
  */
-static __declspec(noinline) BOOLEAN
-NuddcPrepareOutPostrollLockedCold(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
-    _In_ PNUDDC_OUT_URB_SLOT Slot,
-    _Out_ NUDDC_OUT_SUBMIT_PLAN* Plan
+_Success_(*OutSubmitPostroll != FALSE)
+static __declspec(noinline) void
+NuddcStepOutPostrollLockedCold(
+    _In_    PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_    PNUDDC_OUT_URB_SLOT Slot,
+    _In_    BOOLEAN AbortPostroll,
+    _Out_   NUDDC_OUT_SUBMIT_PLAN* Plan0,
+    _Inout_ uint32_t* InOutPlanCount,
+    _Inout_ uint32_t* InOutRefsToRelease,
+    _Out_   PBOOLEAN OutSubmitPostroll
 )
 {
     PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
     PNUDDC_STREAM_ENGINE eng = &hot->Engine;
-    uint32_t             urbMs;
-    uint32_t             poolIdx;
-    uint32_t             numPackets;
-    uint32_t             totalFrames;
-    uint32_t             totalBytes;
-    uint32_t             startFrame = 0U;
-    ULONG                transferFlags;
-    uint32_t             fadeRem;
-    uint32_t             fadeStep;
 
-    /* Explicit scalar init avoids transitive call memset (XMM0) */
-    Plan->Slot          = Slot;
-    Plan->UseZeroCopy   = 0U;
-    Plan->UseChainedMdl = 0U;
-    Plan->IsPreroll     = 0U;
-    Plan->IsPostroll    = 0U;
-    Plan->Valid         = 0U;
+    *OutSubmitPostroll = FALSE;
+    if (!AbortPostroll &&
+        eng->PostrollUrbsRemaining > 0U &&
+        ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
+        ReadAcquire(&DevCtx->DeviceInD0) != 0) {
+        uint32_t urbMs;
+        uint32_t poolIdx;
+        uint32_t numPackets;
+        uint32_t totalFrames;
+        uint32_t totalBytes;
+        uint32_t startFrame = 0U;
+        ULONG    transferFlags;
+        uint32_t fadeRem;
+        uint32_t fadeStep;
+        uint32_t rampCount  = 0U;
+        PURB     urb;
 
-    if (DevCtx->OutIsochPipe == NULL || eng->PoolOutVariants == 0U || Slot->DmaBuf == NULL) {
-        return FALSE;
-    }
+        NuddcZeroStructCold(Plan0, sizeof(*Plan0));
+        Plan0->Slot        = Slot;
+        *OutSubmitPostroll = TRUE;
 
-    urbMs   = eng->ActiveTuning.EffectiveUrbMs;
-    poolIdx = NuddcUrbMsToPoolIndex(urbMs);
-    if (poolIdx >= (uint32_t)eng->PoolOutVariants) {
-        poolIdx = (uint32_t)eng->PoolOutVariants - 1U;
-        urbMs   = 1U << poolIdx;
-    }
-    if (Slot->UrbMem[poolIdx] == NULL || Slot->UrbPtr[poolIdx] == NULL) {
-        return FALSE;
-    }
-
-    numPackets  = kOutPacketsPerVariant[poolIdx];
-    totalFrames = NuddcPacingFillIsochUrbPackets(
-        &eng->Pacing,
-        eng->ActiveTuning.PacingMode,
-        numPackets,
-        Slot->UrbPtr[poolIdx]->UrbIsochronousTransfer.IsoPacket
-    );
-    totalBytes = totalFrames * NUDDC_FRAME_STRIDE_BYTES;
-    if (totalFrames == 0U || totalBytes > Slot->DmaBufBytes) {
-        return FALSE;
-    }
-
-    if (eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME &&
-        eng->ExplicitFrameSeeded != 0U) {
-        transferFlags           = USBD_TRANSFER_DIRECTION_OUT;
-        startFrame              = eng->NextOutStartFrame;
-        eng->NextOutStartFrame += urbMs;
-        Slot->UsedExplicitFrame = 1U;
-    } else {
-        transferFlags           = USBD_TRANSFER_DIRECTION_OUT | USBD_START_ISO_TRANSFER_ASAP;
-        startFrame              = 0U;
-        Slot->UsedExplicitFrame = 0U;
-    }
-
-    fadeRem  = eng->PostrollFadeRemainingFrames;
-    fadeStep = eng->PostrollFadeStepQ30;
-    if (fadeRem > 0U && fadeStep > 0U &&
-        eng->FormatTag != NUDDC_FMT_DSD_U32_BE &&
-        eng->FormatTag != NUDDC_FMT_DSD_U32_LE) {
-        uint32_t rampCount = (fadeRem < totalFrames) ? fadeRem : totalFrames;
-        int32_t* dst       = (int32_t*)Slot->DmaBuf;
-        int32_t  l0        = eng->PostrollLastL;
-        int32_t  r0        = eng->PostrollLastR;
-        uint32_t uQ30      = eng->PostrollFadeUQ30;
-        uint32_t f;
-
-        for (f = rampCount; f > 0U; --f) {
-            uint32_t gainQ30;
-            uQ30    += fadeStep;
-            gainQ30  = NuddcSmoothstepFadeDownQ30(uQ30);
-            dst[0]   = NuddcScaleS32ByQ30(l0, gainQ30);
-            dst[1]   = NuddcScaleS32ByQ30(r0, gainQ30);
-            dst     += 2;
+        if (DevCtx->OutIsochPipe == NULL || eng->PoolOutVariants == 0U || Slot->DmaBuf == NULL) {
+            goto Abort;
         }
-        eng->PostrollFadeUQ30            = uQ30;
-        eng->PostrollFadeRemainingFrames = fadeRem - rampCount;
 
-        if (rampCount < totalFrames) {
-            NuddcFillSilenceFrames(
-                ((uint8_t*)Slot->DmaBuf) + ((SIZE_T)rampCount * NUDDC_FRAME_STRIDE_BYTES),
-                totalFrames - rampCount,
-                eng->SilenceWord
-            );
+        urbMs   = eng->ActiveTuning.EffectiveUrbMs;
+        poolIdx = NuddcUrbMsToPoolIndex(urbMs);
+        if (poolIdx >= (uint32_t)eng->PoolOutVariants) {
+            poolIdx = (uint32_t)eng->PoolOutVariants - 1U;
+            urbMs   = 1U << poolIdx;
         }
-    } else {
-        NuddcFillSilenceFrames(Slot->DmaBuf, totalFrames, eng->SilenceWord);
+        urb = NuddcOutSlotRefreshActiveUrbCold(Slot, poolIdx);
+        if (urb == NULL) {
+            goto Abort;
+        }
+
+        numPackets  = kOutPacketsPerVariant[poolIdx];
+        totalFrames = NuddcPacingFillIsochUrbPackets(
+            &eng->Pacing,
+            eng->ActiveTuning.PacingMode,
+            numPackets,
+            urb->UrbIsochronousTransfer.IsoPacket
+        );
+        totalBytes = totalFrames * NUDDC_FRAME_STRIDE_BYTES;
+        if (totalFrames == 0U || totalBytes > (((uint32_t)Slot->DmaBufPages) << 9)) {
+            goto Abort;
+        }
+
+        if (eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME &&
+            eng->ExplicitFrameSeeded != 0U) {
+            transferFlags           = USBD_TRANSFER_DIRECTION_OUT;
+            startFrame              = eng->NextOutStartFrame;
+            eng->NextOutStartFrame += urbMs;
+            Slot->UsedExplicitFrame = 1U;
+        } else {
+            transferFlags           = USBD_TRANSFER_DIRECTION_OUT | USBD_START_ISO_TRANSFER_ASAP;
+            Slot->UsedExplicitFrame = 0U;
+        }
+
+        fadeRem  = eng->PostrollFadeRemainingFrames;
+        fadeStep = eng->PostrollFadeStepQ30;
+        if (fadeRem > 0U && fadeStep > 0U) {
+            int32_t* dst  = (int32_t*)Slot->DmaBuf;
+            int32_t  l0   = eng->PostrollLastL;
+            int32_t  r0   = eng->PostrollLastR;
+            uint32_t uQ30 = eng->PostrollFadeUQ30;
+            uint32_t f;
+
+            rampCount = (fadeRem < totalFrames) ? fadeRem : totalFrames;
+            for (f = rampCount; f > 0U; --f) {
+                uint32_t gainQ30;
+                uQ30   += fadeStep;
+                gainQ30 = NuddcSmoothstepFadeDownQ30(uQ30);
+                dst[0]  = NuddcScaleS32ByQ30(l0, gainQ30);
+                dst[1]  = NuddcScaleS32ByQ30(r0, gainQ30);
+                dst    += 2;
+            }
+            eng->PostrollFadeUQ30            = uQ30;
+            eng->PostrollFadeRemainingFrames = fadeRem - rampCount;
+        }
+        NuddcFillSilenceFrames(
+            ((uint8_t*)Slot->DmaBuf) + ((SIZE_T)rampCount * NUDDC_FRAME_STRIDE_BYTES),
+            totalFrames - rampCount,
+            eng->SilenceWord
+        );
+
+        NT_ASSERT(Slot->UsedZeroCopy == 0U && Slot->UsedChainedMdl == 0U && Slot->UsedPreroll == 0U);
+        Slot->UsedPostroll = 1U;
+        if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_ASIO) {
+            hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = ~0ULL;
+        }
+
+        Plan0->UrbMs         = urbMs;
+        Plan0->NumPackets    = numPackets;
+        Plan0->PoolIdx       = poolIdx;
+        Plan0->TotalFrames   = totalFrames;
+        Plan0->TotalBytes    = totalBytes;
+        Plan0->StartFrame    = startFrame;
+        Plan0->TransferFlags = transferFlags;
+        Plan0->IsPostroll    = 1U;
+        Plan0->Valid         = 1U;
+
+        eng->PostrollUrbsRemaining--;
+        *InOutPlanCount = 1U;
+        return;
+
+    Abort:
+        eng->PostrollUrbsRemaining = 0U;
+        eng->DrainingPostroll      = 0U;
     }
 
-    Slot->UsedZeroCopy       = 0U;
-    Slot->UsedChainedMdl     = 0U;
-    Slot->UsedPreroll        = 0U;
-    Slot->UsedPostroll       = 1U;
-    if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_ASIO) {
-        hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = ~0ULL;
-    }
-
-    Plan->UrbMs         = urbMs;
-    Plan->NumPackets    = numPackets;
-    Plan->PoolIdx       = poolIdx;
-    Plan->TotalFrames   = totalFrames;
-    Plan->TotalBytes    = totalBytes;
-    Plan->StartFrame    = startFrame;
-    Plan->TransferFlags = transferFlags;
-    Plan->IsPostroll    = 1U;
-    Plan->Valid         = 1U;
-    return TRUE;
+    NuddcResetOutSlotLocked(hot, Slot);
+    (*InOutRefsToRelease)++;
 }
 
 /*
@@ -2198,13 +2337,13 @@ NuddcSeedExplicitOutFrameLockedCold(
 }
 
 /* Shared ASIO/WASAPI Direct Zero-Copy + Chained Partial-MDL plan builder under SpinLock */
+#pragma code_seg(".text$01hot")
 static __declspec(noinline) BOOLEAN
 NuddcTrySetupZeroCopyOutLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_ LONG Owner,
     _In_ PNUDDC_OUT_URB_SLOT Slot,
     _In_opt_ PMDL SourceDmaMdl,
-    _In_ uint8_t* RingBase,
     _In_ uint64_t SubIdx,
     _In_ uint32_t StartPos,
     _In_ uint32_t RingCap,
@@ -2227,21 +2366,9 @@ NuddcTrySetupZeroCopyOutLocked(
     }
 
     if ((StartPos + TotalFrames) <= RingCap) {
-        Slot->UsedZeroCopy       = 1U;
-        Slot->UsedChainedMdl     = 0U;
-        if (Owner == NUDDC_OWNER_ASIO) {
-            hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = SubIdx;
-            eng->SubmittedFrameIndex = SubIdx + (uint64_t)TotalFrames;
-        }
-
-        Plan->UseZeroCopy        = 1U;
-        Plan->ShmDmaMdl          = SourceDmaMdl;
-        Plan->ZeroCopyByteOffset = StartPos * NUDDC_FRAME_STRIDE_BYTES;
-        Plan->ZeroCopyVa         = RingBase + ((SIZE_T)StartPos * NUDDC_FRAME_STRIDE_BYTES);
-
-        eng->LastOutEndedWithSilence = 0U;
-        eng->ZeroCopyUrbCount++;
-        return TRUE;
+        Slot->UsedChainedMdl = 0U;
+        Plan->UseChainedMdl  = 0U;
+        goto CommitZc;
     }
 
     {
@@ -2257,29 +2384,28 @@ NuddcTrySetupZeroCopyOutLocked(
             (TotalFrames <= RingCap) &&
             (firstBytes > 0U) &&
             (secondBytes > 0U)) {
-            Slot->UsedZeroCopy       = 1U;
-            Slot->UsedChainedMdl     = 1U;
-            if (Owner == NUDDC_OWNER_ASIO) {
-                hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = SubIdx;
-                eng->SubmittedFrameIndex = SubIdx + (uint64_t)TotalFrames;
-            }
-
-            Plan->UseZeroCopy        = 1U;
-            Plan->UseChainedMdl      = 1U;
-            Plan->ShmDmaMdl          = SourceDmaMdl;
-            Plan->ZeroCopyByteOffset = StartPos * NUDDC_FRAME_STRIDE_BYTES;
-            Plan->ZeroCopyVa         = RingBase + ((SIZE_T)StartPos * NUDDC_FRAME_STRIDE_BYTES);
-            Plan->ZeroCopyVa2        = RingBase;
-            Plan->FirstBytes         = firstBytes;
-            Plan->SecondBytes        = secondBytes;
-
-            eng->LastOutEndedWithSilence = 0U;
-            eng->ZeroCopyUrbCount++;
-            return TRUE;
+            Slot->UsedChainedMdl = 1U;
+            Plan->UseChainedMdl  = 1U;
+            Plan->FirstBytes     = firstBytes;
+            Plan->SecondBytes    = secondBytes;
+            goto CommitZc;
         }
     }
 
     return FALSE;
+
+CommitZc:
+    Slot->UsedZeroCopy = 1U;
+    if (Owner == NUDDC_OWNER_ASIO) {
+        hot->ZcLine.ZcStartFrames[Slot->SlotIndex] = SubIdx;
+        eng->SubmittedFrameIndex = SubIdx + (uint64_t)TotalFrames;
+    }
+    Plan->UseZeroCopy        = 1U;
+    Plan->ShmDmaMdl          = SourceDmaMdl;
+    Plan->ZeroCopyByteOffset = StartPos * NUDDC_FRAME_STRIDE_BYTES;
+    eng->LastOutEndedWithSilence = 0U;
+    eng->ZeroCopyUrbCount++;
+    return TRUE;
 }
 
 static BOOLEAN
@@ -2315,6 +2441,7 @@ NuddcPrepareOutSlotLocked(
     uint32_t             prodFlagsAfter;
     uint32_t             ringFill;
     uint32_t             lowWaterMark;
+    PURB                 urb;
 
     /* Explicit scalar init avoids transitive call memset (XMM0) in Hot-6 DPC */
     Plan->Slot          = Slot;
@@ -2350,15 +2477,15 @@ NuddcPrepareOutSlotLocked(
     }
     urbMs = targetUrbMs;
 
-    /* Smooth live URB-growth ramp for ASIO (outlined cold helper) */
+    /* Smooth live URB-growth ramp for ASIO (outlined cold helper; Hdr guaranteed non-NULL) */
     if (Owner == NUDDC_OWNER_ASIO &&
         eng->PrerollFramesRemaining == 0U &&
-        eng->AsioUrbRampHoldCount > 0U &&
-        Hdr != NULL) {
+        eng->AsioUrbRampHoldCount > 0U) {
         NuddcApplyAsioUrbRampLockedCold(eng, Hdr, targetUrbMs, &urbMs, &poolIdx);
     }
 
-    if (Slot->UrbMem[poolIdx] == NULL || Slot->UrbPtr[poolIdx] == NULL) {
+    urb = NuddcOutSlotSelectUrbLocked(Slot, poolIdx);
+    if (urb == NULL) {
         return FALSE;
     }
     numPackets = kOutPacketsPerVariant[poolIdx];
@@ -2367,12 +2494,13 @@ NuddcPrepareOutSlotLocked(
         &eng->Pacing,
         eng->ActiveTuning.PacingMode,
         numPackets,
-        Slot->UrbPtr[poolIdx]->UrbIsochronousTransfer.IsoPacket
+        urb->UrbIsochronousTransfer.IsoPacket
     );
 
     {
-        uint32_t maxFrames = (Owner == NUDDC_OWNER_ASIO) ? eng->ActiveRingCapFrames : 0xFFFFFFFFU;
-        uint32_t validMask = NuddcOutBoundsSpectreMask64(totalFrames, Slot->DmaBufBytes, maxFrames);
+        uint32_t maxFrames   = (Owner == NUDDC_OWNER_ASIO) ? eng->ActiveRingCapFrames : 0xFFFFFFFFU;
+        uint32_t dmaBufBytes = ((uint32_t)Slot->DmaBufPages) << 9;
+        uint32_t validMask   = NuddcOutBoundsSpectreMask64(totalFrames, dmaBufBytes, maxFrames);
         totalFrames &= validMask;
         if (validMask == 0U) {
             return FALSE;
@@ -2402,20 +2530,20 @@ NuddcPrepareOutSlotLocked(
     }
     Slot->UsedExplicitFrame = ((transferFlags & USBD_START_ISO_TRANSFER_ASAP) != 0UL) ? 0U : 1U;
 
-    /* If a packet-based WaveRT client sends SetWritePacket after KSSTATE_RUN while
-     * preroll is still active, cancel remaining preroll immediately to avoid notification stall. */
-    if (Owner == NUDDC_OWNER_WASAPI &&
-        eng->PrerollFramesRemaining > 0U &&
-        NuddcKsIsPacketModeLocked(DevCtx) != 0U) {
-        eng->PrerollFramesRemaining = 0U;
+    /* Rate-Change-Only Digital-Zero Pre-Roll (outlined cold helper; 1 check in steady state) */
+    if (eng->PrerollFramesRemaining > 0U) {
+        /* If a packet-based WaveRT client sends SetWritePacket after KSSTATE_RUN while
+         * preroll is still active, cancel remaining preroll immediately to avoid notification stall. */
+        if (Owner == NUDDC_OWNER_WASAPI && NuddcKsIsPacketModeLocked(DevCtx) != 0U) {
+            eng->PrerollFramesRemaining = 0U;
+        } else {
+            NuddcPrepareOutPrerollLockedCold(hot, Owner, Hdr, Slot, targetUrbMs, totalFrames, Plan);
+            goto Prepared;
+        }
     }
 
-    /* Rate-Change-Only Digital-Zero Pre-Roll (outlined cold helper) */
-    if (eng->PrerollFramesRemaining > 0U) {
-        NuddcPrepareOutPrerollLockedCold(hot, Owner, Hdr, Slot, targetUrbMs, totalFrames, Plan);
-    } else if (Owner == NUDDC_OWNER_ASIO) {
+    if (Owner == NUDDC_OWNER_ASIO) {
         /* Consume ASIO SPSC ring slice from SubmittedFrameIndex */
-        uint8_t* ringBase = NUDDC_SHM_RING_BYTES(Hdr);
         uint32_t ringCap  = eng->ActiveRingCapFrames;
         uint32_t ringMask = eng->ActiveRingMask;
 
@@ -2440,7 +2568,6 @@ NuddcPrepareOutSlotLocked(
                 Owner,
                 Slot,
                 DevCtx->Shm.ShmDmaMdl,
-                ringBase,
                 subIdx,
                 startPos,
                 ringCap,
@@ -2448,16 +2575,19 @@ NuddcPrepareOutSlotLocked(
                 totalFrames,
                 ((prodFlags & NUDDC_PROD_FLAG_MUTE_REQUEST) == 0U) ? TRUE : FALSE,
                 Plan)) {
-            NuddcPrepareAsioCopyFallbackLockedCold(
+            NuddcPrepareCopyFallbackLockedCold(
                 hot,
                 Hdr,
                 Slot,
-                ringBase,
+                NUDDC_SHM_RING_BYTES(Hdr),
+                ringCap,
                 subIdx,
                 startPos,
                 copyFrames,
                 totalFrames,
-                prodFlags
+                NUDDC_FRAME_STRIDE_BYTES,
+                ((prodFlags & NUDDC_PROD_FLAG_MUTE_REQUEST) != 0U) ? TRUE : FALSE,
+                FALSE
             );
         }
 
@@ -2466,7 +2596,6 @@ NuddcPrepareOutSlotLocked(
         NuddcUpdateSafeReadLocked(hot, Hdr);
 
         if ((uint32_t)ReadNoFence((volatile LONG*)&Hdr->Consumer.ActiveUrbMs) != targetUrbMs ||
-            (uint32_t)ReadNoFence((volatile LONG*)&Hdr->Consumer.ActiveQueueCount) != eng->ActiveTuning.EffectiveQueueCount ||
             (uint32_t)ReadNoFence((volatile LONG*)&Hdr->Consumer.ActiveTuningGen) != eng->ActiveTuning.TuningGeneration) {
             NuddcSyncAsioShmUrbMetaLockedCold(eng, Hdr, targetUrbMs);
         }
@@ -2527,7 +2656,6 @@ NuddcPrepareOutSlotLocked(
          */
         PNUDDC_KS_STATE ks        = &DevCtx->Ks;
         uint32_t        bufFrames = ks->BufferFrames;
-        uint8_t*        ringBase  = (uint8_t*)ks->WaveRtKernelVa;
         uint64_t        wstate    = (uint64_t)ReadAcquire64(&hot->ProdLine.WriteStatePacked);
         uint16_t        wEpoch    = (uint16_t)(wstate >> NUDDC_KS_WSTATE_EPOCH_SHIFT);
         uint8_t         eosRecvd  = 0U;
@@ -2554,7 +2682,6 @@ NuddcPrepareOutSlotLocked(
                 Owner,
                 Slot,
                 ks->WaveRtDmaMdl,
-                ringBase,
                 subIdx,
                 startPos,
                 bufFrames,
@@ -2562,16 +2689,19 @@ NuddcPrepareOutSlotLocked(
                 totalFrames,
                 (ks->FrameStrideBytes == NUDDC_FRAME_STRIDE_BYTES) ? TRUE : FALSE,
                 Plan)) {
-            NuddcPrepareWasapiCopyFallbackLockedCold(
+            NuddcPrepareCopyFallbackLockedCold(
                 hot,
+                NULL,
                 Slot,
-                ringBase,
+                (const uint8_t*)ks->WaveRtKernelVa,
                 bufFrames,
+                subIdx,
                 startPos,
                 copyFrames,
                 totalFrames,
-                eosRecvd,
-                ks->FrameStrideBytes
+                ks->FrameStrideBytes,
+                FALSE,
+                (eosRecvd != 0U) ? TRUE : FALSE
             );
         }
 
@@ -2585,6 +2715,7 @@ NuddcPrepareOutSlotLocked(
         NT_ASSERT(ks->SubmitRingCursorFrames == (uint32_t)(eng->SubmittedFrameIndex % (uint64_t)bufFrames));
     }
 
+Prepared:
     Plan->UrbMs         = urbMs;
     Plan->NumPackets    = numPackets;
     Plan->PoolIdx       = poolIdx;
@@ -2610,6 +2741,7 @@ NuddcDispatchPreparedOutSlot(
 {
     PNUDDC_OUT_URB_SLOT      slot         = Plan->Slot;
     PNUDDC_DEVICE_CONTEXT    devCtx       = slot->DevCtx;
+    WDFMEMORY                urbMem;
     PURB                     urb;
     PMDL                     xferMdl;
     USHORT                   urbFunction;
@@ -2629,8 +2761,11 @@ NuddcDispatchPreparedOutSlot(
         return FALSE;
     }
 
-    urb      = slot->UrbPtr[Plan->PoolIdx];
+    NT_ASSERT(slot->ActiveUrbValid != 0U && slot->PoolIdxInFlight == (uint8_t)Plan->PoolIdx);
+    urbMem   = slot->ActiveUrbMem;
+    urb      = slot->ActiveUrbPtr;
     ioTarget = devCtx->OutIoTarget;
+    NT_ASSERT(urb == NULL || urbMem != NULL);
     if (urb == NULL || ioTarget == NULL) {
         return FALSE;
     }
@@ -2694,10 +2829,12 @@ NuddcDispatchPreparedOutSlot(
     urb->UrbIsochronousTransfer.StartFrame           = Plan->StartFrame;
     urb->UrbIsochronousTransfer.ErrorCount           = 0;
 
-    slot->SubmittedFrames  = Plan->TotalFrames;
-    slot->SubmittedPackets = numPackets;
-    slot->UrbMsInFlight    = Plan->UrbMs;
-    slot->PoolIdxInFlight  = (uint8_t)Plan->PoolIdx;
+    NT_ASSERT(Plan->TotalFrames <= 0xFFFFU);
+    NT_ASSERT(numPackets <= 255U);
+    NT_ASSERT(Plan->UrbMs <= 255U);
+    slot->SubmittedFrames  = (uint16_t)Plan->TotalFrames;
+    slot->SubmittedPackets = (uint8_t)numPackets;
+    slot->UrbMsInFlight    = (uint8_t)Plan->UrbMs;
     slot->UsedPreroll      = Plan->IsPreroll;
     slot->UsedPostroll     = Plan->IsPostroll;
 
@@ -2713,7 +2850,7 @@ NuddcDispatchPreparedOutSlot(
     status = WdfUsbTargetPipeFormatRequestForUrb(
         devCtx->OutIsochPipe,
         slot->Request,
-        slot->UrbMem[Plan->PoolIdx],
+        urbMem,
         NULL
     );
     if (!NT_SUCCESS(status)) {
@@ -2758,6 +2895,7 @@ NuddcDispatchPreparedOutSlot(
     }
     return sent;
 }
+#pragma code_seg()
 
 /* =========================================================================
  * Feedback IN URB Preparation (Inside SpinLock), Dispatch & Completion
@@ -2822,6 +2960,7 @@ NuddcSeedExplicitFbFrameLockedCold(
     eng->FbFrameSeeded    = 1U;
 }
 
+#pragma code_seg(".text$02hot")
 static BOOLEAN
 NuddcPrepareFbSlotLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -3018,6 +3157,36 @@ NuddcDispatchPreparedFbSlot(
     );
     return sent;
 }
+#pragma code_seg()
+
+/* Compact stack carrier for cold FB completion fault & recovery helpers (cuts 13-arg stack marshaling) */
+typedef struct _NUDDC_FB_ERR_OUT {
+    PKEVENT AsioErrEvent;
+    LONG    StreamState;
+    LONG    OwnerOnErr;
+    BOOLEAN WakeUserOnErr;
+    BOOLEAN ForceAsap;
+} NUDDC_FB_ERR_OUT;
+
+/* Outlined cold helper: transition OUT stream cleanly into NUDDC_STATE_ERROR under SpinLock */
+static __declspec(noinline) void
+NuddcFailOutStreamLockedCold(
+    _In_        PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_        LONG Owner,
+    _In_opt_    NUDDC_SHM_HEADER* Hdr,
+    _Inout_     LONG* InOutStreamState,
+    _Inout_opt_ NUDDC_WAVERT_EVENT_PACK* WaveRtPack
+)
+{
+    WriteRelease(&DevCtx->StreamState, NUDDC_STATE_ERROR);
+    *InOutStreamState = NUDDC_STATE_ERROR;
+    if (Hdr != NULL) {
+        WriteRelease((volatile LONG*)&Hdr->Consumer.StreamState, NUDDC_STATE_ERROR);
+    }
+    if (Owner == NUDDC_OWNER_WASAPI && WaveRtPack != NULL && WaveRtPack->Count == 0U) {
+        NuddcCaptureWaveRtEventsLocked(&DevCtx->Ks, WaveRtPack);
+    }
+}
 
 /*
  * Outlined cold fault handler for Feedback IN loss (fatal I/O, low stack, or
@@ -3028,35 +3197,92 @@ static __declspec(noinline) void
 NuddcFailStreamOnFbLossLockedCold(
     _In_     PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_opt_ NUDDC_SHM_HEADER*     Hdr,
-    _Inout_  LONG*                 InOutStreamState,
-    _Inout_  PBOOLEAN              InOutWakeUserOnErr,
-    _Inout_  PKEVENT*              InOutAsioErrEvent,
-    _Inout_  LONG*                 InOutOwnerOnErr
+    _Inout_  NUDDC_FB_ERR_OUT*     ErrOut
 )
 {
     PNUDDC_STREAM_ENGINE eng = &DevCtx->Hot->Engine;
 
     NuddcPacingClearCrystalLock(&eng->Pacing);
-    if (*InOutStreamState == NUDDC_STATE_RUNNING) {
-        WriteRelease(&DevCtx->StreamState, NUDDC_STATE_ERROR);
-        *InOutStreamState = NUDDC_STATE_ERROR;
-        if (Hdr != NULL) {
-            WriteRelease((volatile LONG*)&Hdr->Consumer.StreamState, NUDDC_STATE_ERROR);
-        }
-        *InOutOwnerOnErr = ReadAcquire(&DevCtx->ActiveStreamOwner);
-        if (*InOutOwnerOnErr == NUDDC_OWNER_WASAPI) {
+    if (ErrOut->StreamState == NUDDC_STATE_RUNNING) {
+        ErrOut->OwnerOnErr = ReadAcquire(&DevCtx->ActiveStreamOwner);
+        NuddcFailOutStreamLockedCold(DevCtx, ErrOut->OwnerOnErr, Hdr, &ErrOut->StreamState, NULL);
+        if (ErrOut->OwnerOnErr == NUDDC_OWNER_WASAPI) {
             NuddcKsPublishPosSnapLocked(DevCtx, FALSE);
-        } else if (*InOutOwnerOnErr == NUDDC_OWNER_ASIO &&
-                   *InOutAsioErrEvent == NULL &&
+        } else if (ErrOut->OwnerOnErr == NUDDC_OWNER_ASIO &&
+                   ErrOut->AsioErrEvent == NULL &&
                    DevCtx->Shm.NotifyEvent != NULL) {
             /* Safe without ObRef: NuddcFbUrbCompletion holds +1 TotalActiveUrbCount execution pin
              * past KeSetEvent, and NuddcEvtFileCleanup drains AllUrbsDrainedEvent before ObDeref. */
-            *InOutAsioErrEvent = DevCtx->Shm.NotifyEvent;
+            ErrOut->AsioErrEvent = DevCtx->Shm.NotifyEvent;
         }
-        *InOutWakeUserOnErr = TRUE;
+        ErrOut->WakeUserOnErr = TRUE;
     }
 }
 
+/* Outlined cold FB completion error & sparse-fallback classifier under SpinLock */
+static __declspec(noinline) void
+NuddcHandleFbErrorLockedCold(
+    _In_     PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_opt_ NUDDC_SHM_HEADER*     Hdr,
+    _In_     NTSTATUS              IoStatus,
+    _In_     USBD_STATUS           UrbStatus,
+    _In_     BOOLEAN               WasSparse,
+    _In_     BOOLEAN               LowStack,
+    _Inout_  NUDDC_FB_ERR_OUT*     ErrOut
+)
+{
+    PNUDDC_STREAM_ENGINE eng        = &DevCtx->Hot->Engine;
+    BOOLEAN              isBadStart = (UrbStatus == USBD_STATUS_BAD_START_FRAME) ? TRUE : FALSE;
+    BOOLEAN              isFatalIo  = (!NT_SUCCESS(IoStatus) && NuddcIsFatalUsbIoStatus(IoStatus)) ? TRUE : FALSE;
+
+    if (ErrOut->StreamState != NUDDC_STATE_RUNNING &&
+        (IoStatus == STATUS_CANCELLED || UrbStatus == USBD_STATUS_CANCELED)) {
+        /* Intentional stop-drain URB cancellation after ERROR: do not pollute FeedbackInvalidCount */
+        return;
+    }
+
+    if (WasSparse && ErrOut->StreamState == NUDDC_STATE_RUNNING && !isFatalIo) {
+        NuddcLatchOffSparseFbLocked(eng, isBadStart ? FALSE : TRUE);
+    }
+    eng->ConsecutiveFbErrors++;
+    eng->Pacing.FeedbackInvalidCount++;
+
+    if (isBadStart) {
+        eng->FbFrameSeeded = 0U;
+        if (eng->ConsecutiveFbErrors >= 2U || !DevCtx->HasBusInterface) {
+            ErrOut->ForceAsap = TRUE;
+        }
+    } else if (isFatalIo || LowStack) {
+        NuddcFailStreamOnFbLossLockedCold(DevCtx, Hdr, ErrOut);
+    }
+}
+
+/* Outlined cold FB dispatch-fail recovery (removes 2nd SpinLock pair from hot NuddcFbUrbCompletion) */
+static __declspec(noinline) void
+NuddcHandleFbDispatchFailCold(
+    _In_    PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_    PNUDDC_FB_URB_SLOT    Slot,
+    _Inout_ NUDDC_FB_ERR_OUT*     ErrOut
+)
+{
+    PNUDDC_HOT_RUNTIME hot = DevCtx->Hot;
+    BOOLEAN            atDpc;
+    KIRQL              oldIrql;
+
+    atDpc = NuddcAcquireEngineLock(&hot->LockLine.SpinLock, &oldIrql);
+    Slot->InUse             = 0U;
+    Slot->UsedExplicitFrame = 0U;
+    Slot->UsedSparse1Pkt    = 0U;
+    ErrOut->StreamState     = ReadAcquire(&DevCtx->StreamState);
+    if (ErrOut->StreamState == NUDDC_STATE_RUNNING &&
+        hot->FbSlots[0].InUse == 0U &&
+        hot->FbSlots[1].InUse == 0U) {
+        NuddcFailStreamOnFbLossLockedCold(DevCtx, NuddcGetActiveAsioHdrLocked(DevCtx), ErrOut);
+    }
+    NuddcReleaseEngineLock(&hot->LockLine.SpinLock, atDpc, oldIrql);
+}
+
+#pragma code_seg(".text$02hot")
 _Use_decl_annotations_
 static __declspec(safebuffers) VOID
 NuddcFbUrbCompletion(
@@ -3078,21 +3304,21 @@ NuddcFbUrbCompletion(
     BOOLEAN               wasSparse      = (slot->UsedSparse1Pkt != 0U) ? TRUE : FALSE;
     PURB                  urb            = wasSparse ? slot->SparseUrbPtr : slot->UrbPtr[slot->PoolIdxInFlight];
     USBD_STATUS           urbStatus      = (urb != NULL) ? urb->UrbHeader.Status : USBD_STATUS_SUCCESS;
-    BOOLEAN               isBadStart     = (urbStatus == USBD_STATUS_BAD_START_FRAME) ? TRUE : FALSE;
     NUDDC_SHM_HEADER*     hdr            = NULL;
     NUDDC_FB_SUBMIT_PLAN  fbPlan;
-    LONG                  streamState;
-    BOOLEAN               forceAsap      = FALSE;
+    NUDDC_FB_ERR_OUT      errOut;
     BOOLEAN               shouldResubmit = FALSE;
-    BOOLEAN               wakeUserOnErr  = FALSE;
-    PKEVENT               asioErrEvent   = NULL;
-    LONG                  ownerOnErr     = NUDDC_OWNER_NONE;
     uint32_t              refsToRelease  = 1U; /* Dedicated +1 completion execution pin */
     BOOLEAN               atDpc;
     KIRQL                 oldIrql;
 
     UNREFERENCED_PARAMETER(Request);
     UNREFERENCED_PARAMETER(Target);
+
+    errOut.AsioErrEvent  = NULL;
+    errOut.OwnerOnErr    = NUDDC_OWNER_NONE;
+    errOut.WakeUserOnErr = FALSE;
+    errOut.ForceAsap     = FALSE;
 
     /*
      * Hold a dedicated +1 execution pin on TotalActiveUrbCount from entry
@@ -3114,17 +3340,17 @@ NuddcFbUrbCompletion(
     fbPlan.Valid = 0U;
 
     /* --- SINGLE MERGED SPINLOCK HOLD (completion + dedup/fallback + next FB plan prep) --- */
-    atDpc       = NuddcAcquireEngineLock(&hot->LockLine.SpinLock, &oldIrql);
-    hdr         = NuddcGetActiveAsioHdrLocked(devCtx);
-    streamState = ReadAcquire(&devCtx->StreamState);
+    atDpc              = NuddcAcquireEngineLock(&hot->LockLine.SpinLock, &oldIrql);
+    hdr                = NuddcGetActiveAsioHdrLocked(devCtx);
+    errOut.StreamState = ReadAcquire(&devCtx->StreamState);
 
-    if (streamState == NUDDC_STATE_STOPPING) {
+    if (errOut.StreamState == NUDDC_STATE_STOPPING) {
         /* Intentional stop-drain completion/cancellation: never inflate FeedbackInvalidCount or latch off sparse FB */
-    } else if (NT_SUCCESS(ioStatus) && !isBadStart && USBD_SUCCESS(urbStatus)) {
+    } else if (NT_SUCCESS(ioStatus) && USBD_SUCCESS(urbStatus)) {
         BOOLEAN telemFull = (eng->EffectiveTelemFull != 0U) ? TRUE : FALSE;
 
         eng->ConsecutiveFbErrors = 0U;
-        if (streamState == NUDDC_STATE_RUNNING && urb != NULL) {
+        if (errOut.StreamState == NUDDC_STATE_RUNNING && urb != NULL) {
             uint32_t filterMode = eng->ActiveTuning.FeedbackFilterMode;
             uint32_t effK       = eng->ActiveTuning.EffectiveIirShiftK;
 
@@ -3139,8 +3365,8 @@ NuddcFbUrbCompletion(
                     eng->Pacing.FeedbackInvalidCount++;
                     NuddcLatchOffSparseFbLocked(eng, TRUE);
                 } else if (pktLen == 4UL) {
-                    if (pktOff == 0UL && slot->DmaBufBytes >= 4U) {
-                        /* Direct 4B LE load at 64B-aligned base (0 Spectre lfence in steady state) */
+                    if (pktOff == 0UL) {
+                        /* Direct 4B LE load at 64B-aligned base (DmaBufBytes >= 64 invariant; 0 Spectre lfence) */
                         uint32_t rawFb = *(const uint32_t*)slot->DmaBuf;
                         eng->FbSparseConsecZeroLen = 0U;
                         NuddcCommitFeedbackSampleLocked(devCtx, hdr, rawFb, effK, filterMode, telemFull);
@@ -3172,49 +3398,25 @@ NuddcFbUrbCompletion(
                 NuddcProcessContiguousFbLockedCold(devCtx, hdr, slot, urb, effK, filterMode, telemFull);
             }
         }
-    } else if (streamState != NUDDC_STATE_RUNNING &&
-               (ioStatus == STATUS_CANCELLED || urbStatus == USBD_STATUS_CANCELED)) {
-        /* Intentional stop-drain URB cancellation after ERROR: do not pollute FeedbackInvalidCount */
-    } else if (isBadStart) {
-        /* Fallback trigger (a): Sparse FB hit BAD_START_FRAME -> latch off sparse seamlessly */
-        if (wasSparse && streamState == NUDDC_STATE_RUNNING && !isFatalIo) {
-            NuddcLatchOffSparseFbLocked(eng, FALSE);
-        }
-        eng->FbFrameSeeded = 0U;
-        eng->ConsecutiveFbErrors++;
-        eng->Pacing.FeedbackInvalidCount++;
-        if (eng->ConsecutiveFbErrors >= 2U || !devCtx->HasBusInterface) {
-            forceAsap = TRUE;
-        }
     } else {
-        /* Fallback trigger (a): Sparse FB URB error while running -> latch off sparse */
-        if (wasSparse && streamState == NUDDC_STATE_RUNNING && !isFatalIo) {
-            NuddcLatchOffSparseFbLocked(eng, TRUE);
-        }
-        eng->ConsecutiveFbErrors++;
-        eng->Pacing.FeedbackInvalidCount++;
-        if (isFatalIo || lowStack) {
-            NuddcFailStreamOnFbLossLockedCold(
-                devCtx, hdr, &streamState, &wakeUserOnErr, &asioErrEvent, &ownerOnErr);
-        }
+        NuddcHandleFbErrorLockedCold(devCtx, hdr, ioStatus, urbStatus, wasSparse, lowStack, &errOut);
     }
 
-    if (streamState == NUDDC_STATE_RUNNING &&
+    if (errOut.StreamState == NUDDC_STATE_RUNNING &&
         ReadAcquire(&devCtx->HardwarePresent) != 0 &&
         !isFatalIo &&
         !lowStack &&
         eng->ConsecutiveFbErrors < NUDDC_MAX_CONSEC_URB_ERRS &&
-        NuddcPrepareFbSlotLocked(devCtx, slot, forceAsap, &fbPlan)) {
+        NuddcPrepareFbSlotLocked(devCtx, slot, errOut.ForceAsap, &fbPlan)) {
         shouldResubmit = TRUE;
     } else {
         slot->InUse             = 0U;
         slot->UsedExplicitFrame = 0U;
         slot->UsedSparse1Pkt    = 0U;
-        if (streamState == NUDDC_STATE_RUNNING &&
+        if (errOut.StreamState == NUDDC_STATE_RUNNING &&
             hot->FbSlots[0].InUse == 0U &&
             hot->FbSlots[1].InUse == 0U) {
-            NuddcFailStreamOnFbLossLockedCold(
-                devCtx, hdr, &streamState, &wakeUserOnErr, &asioErrEvent, &ownerOnErr);
+            NuddcFailStreamOnFbLossLockedCold(devCtx, hdr, &errOut);
         }
     }
 
@@ -3222,19 +3424,7 @@ NuddcFbUrbCompletion(
 
     if (shouldResubmit) {
         if (!NuddcDispatchPreparedFbSlot(&fbPlan, syncDepth)) {
-            atDpc = NuddcAcquireEngineLock(&hot->LockLine.SpinLock, &oldIrql);
-            slot->InUse             = 0U;
-            slot->UsedExplicitFrame = 0U;
-            slot->UsedSparse1Pkt    = 0U;
-            streamState = ReadAcquire(&devCtx->StreamState);
-            if (streamState == NUDDC_STATE_RUNNING &&
-                hot->FbSlots[0].InUse == 0U &&
-                hot->FbSlots[1].InUse == 0U) {
-                hdr = NuddcGetActiveAsioHdrLocked(devCtx);
-                NuddcFailStreamOnFbLossLockedCold(
-                    devCtx, hdr, &streamState, &wakeUserOnErr, &asioErrEvent, &ownerOnErr);
-            }
-            NuddcReleaseEngineLock(&hot->LockLine.SpinLock, atDpc, oldIrql);
+            NuddcHandleFbDispatchFailCold(devCtx, slot, &errOut);
             refsToRelease++; /* Failed resubmit: release slot ref as well as execution pin */
         }
         /* On dispatch success, slot's 1 ref transferred to resubmitted FB URB;
@@ -3243,10 +3433,10 @@ NuddcFbUrbCompletion(
         refsToRelease++; /* Retired slot: release slot ref as well as execution pin */
     }
 
-    if (wakeUserOnErr) {
-        if (asioErrEvent != NULL) {
-            KeSetEvent(asioErrEvent, IO_NO_INCREMENT, FALSE);
-        } else if (ownerOnErr == NUDDC_OWNER_WASAPI) {
+    if (errOut.WakeUserOnErr) {
+        if (errOut.AsioErrEvent != NULL) {
+            KeSetEvent(errOut.AsioErrEvent, IO_NO_INCREMENT, FALSE);
+        } else if (errOut.OwnerOnErr == NUDDC_OWNER_WASAPI) {
             NuddcKsSignalAllNotifyEvents(devCtx);
         }
     }
@@ -3254,71 +3444,13 @@ NuddcFbUrbCompletion(
     /* Batch release retired slot ref (if any) + execution pin in 1 LOCK XADD */
     NuddcReleaseActiveUrbRefs(hot, refsToRelease);
 }
+#pragma code_seg()
 
 /* =========================================================================
  * Isoch OUT URB Completion (DISPATCH_LEVEL, Single Merged SpinLock, Zero FPU)
  * ========================================================================= */
 
-C_ASSERT(NUDDC_KS_MAX_NOTIFY_EVENTS == 8);
-
-/* Zero-array scalar 8-slot PKEVENT pack (eliminates /GS stack buffer in NuddcOutUrbCompletion) */
-typedef struct _NUDDC_WAVERT_EVENT_PACK {
-    PKEVENT E0;
-    PKEVENT E1;
-    PKEVENT E2;
-    PKEVENT E3;
-    PKEVENT E4;
-    PKEVENT E5;
-    PKEVENT E6;
-    PKEVENT E7;
-    uint32_t Count;
-} NUDDC_WAVERT_EVENT_PACK;
-
-C_ASSERT(FIELD_OFFSET(NUDDC_WAVERT_EVENT_PACK, E7) == (7U * sizeof(PKEVENT)));
-
-static __declspec(noinline) void
-NuddcCaptureWaveRtEventsLocked(
-    _In_    PNUDDC_KS_STATE Ks,
-    _Inout_ NUDDC_WAVERT_EVENT_PACK* Pack
-)
-{
-    PKEVENT* dst   = &Pack->E0;
-    uint32_t limit = Ks->NotifyEventCount;
-    uint32_t i;
-
-    if (limit > NUDDC_KS_MAX_NOTIFY_EVENTS) {
-        limit = NUDDC_KS_MAX_NOTIFY_EVENTS;
-    }
-    for (i = 0U; i < limit; ++i) {
-        PKEVENT ev = Ks->NotifyEvents[i];
-        if (ev != NULL && Pack->Count < NUDDC_KS_MAX_NOTIFY_EVENTS) {
-            ObReferenceObject(ev);
-            dst[Pack->Count++] = ev;
-        }
-    }
-}
-
-static __declspec(noinline) void
-NuddcSignalWaveRtEventPack(
-    _In_ const NUDDC_WAVERT_EVENT_PACK* Pack
-)
-{
-    const PKEVENT* src = &Pack->E0;
-    uint32_t       cnt = Pack->Count;
-    uint32_t       i;
-
-    if (cnt > NUDDC_KS_MAX_NOTIFY_EVENTS) {
-        cnt = NUDDC_KS_MAX_NOTIFY_EVENTS;
-    }
-    for (i = 0U; i < cnt; ++i) {
-        if (src[i] != NULL) {
-            KeSetEvent(src[i], IO_NO_INCREMENT, FALSE);
-            ObDereferenceObjectDeferDelete(src[i]);
-        }
-    }
-}
-
-/* Outlined cold helper: rare live Queue expansion (0.00% of steady-state DPCs) */
+/* Outlined cold helper: rare live Queue expansion (0.00% of steady-state DPCs; owns CL8 PoolOutSlots) */
 static __declspec(noinline) void
 NuddcTryExpandOutSlotLockedCold(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -3326,7 +3458,6 @@ NuddcTryExpandOutSlotLockedCold(
     _In_opt_ NUDDC_SHM_HEADER* Hdr,
     _In_ BOOLEAN HasCurBusFrame,
     _In_ ULONG CurBusFrame,
-    _In_ uint32_t MaxOutSlots,
     _Inout_ NUDDC_OUT_SUBMIT_PLAN* Plan0,
     _Inout_ NUDDC_OUT_SUBMIT_PLAN* Plan1,
     _Inout_ uint32_t* InOutPlanCount,
@@ -3335,23 +3466,24 @@ NuddcTryExpandOutSlotLockedCold(
 {
     PNUDDC_HOT_RUNTIME   hot         = DevCtx->Hot;
     PNUDDC_STREAM_ENGINE eng         = &hot->Engine;
+    uint32_t             maxOutSlots = (eng->PoolOutSlots > 0U && eng->PoolOutSlots <= NUDDC_OUT_URB_SLOTS)
+                                     ? (uint32_t)eng->PoolOutSlots
+                                     : NUDDC_OUT_URB_SLOTS;
     BOOLEAN              allowExpand = TRUE;
     PNUDDC_OUT_URB_SLOT  freeSlot    = NULL;
     uint32_t             i;
 
+    if (*InOutPlanCount >= 2U || eng->ActiveOutCount >= maxOutSlots) {
+        return;
+    }
+
     if (Owner == NUDDC_OWNER_ASIO && Hdr != NULL && eng->PrerollFramesRemaining == 0U) {
         uint32_t nextUrbMs = eng->ActiveTuning.EffectiveUrbMs;
-        uint32_t nextUrbFrames;
-        uint64_t wIdx = (uint64_t)ReadAcquire64((volatile LONG64*)&Hdr->Producer.WriteFrameIndex);
-        uint64_t rFill = (wIdx >= eng->SubmittedFrameIndex &&
-                          (wIdx - eng->SubmittedFrameIndex) <= (uint64_t)eng->ActiveRingCapFrames)
-                       ? (wIdx - eng->SubmittedFrameIndex)
-                       : 0ULL;
         if (eng->PoolMaxUrbMs > 0U && nextUrbMs > (uint32_t)eng->PoolMaxUrbMs) {
             nextUrbMs = (uint32_t)eng->PoolMaxUrbMs;
         }
-        nextUrbFrames = (uint32_t)((eng->Pacing.Rate32_32 * (uint64_t)(nextUrbMs * 8U)) >> 32) + 8U;
-        if (eng->AsioUrbRampHoldCount > 0U || rFill < (uint64_t)nextUrbFrames * 2ULL) {
+        if (eng->AsioUrbRampHoldCount > 0U ||
+            !NuddcHasAsioRingHeadroomLockedCold(eng, Hdr, nextUrbMs)) {
             allowExpand = FALSE;
             if (DevCtx->Shm.NotifyEvent != NULL &&
                 ((uint32_t)ReadAcquire((volatile LONG*)&Hdr->Producer.ProducerFlags) &
@@ -3365,7 +3497,7 @@ NuddcTryExpandOutSlotLockedCold(
         return;
     }
 
-    for (i = 0U; i < MaxOutSlots; ++i) {
+    for (i = 0U; i < maxOutSlots; ++i) {
         if (hot->OutSlots[i].InUse == 0U) {
             freeSlot = &hot->OutSlots[i];
             break;
@@ -3396,6 +3528,17 @@ NuddcTryExpandOutSlotLockedCold(
             NuddcUpdateSafeReadLocked(hot, Hdr);
         }
     }
+}
+
+/* Outlined cold helper: rare xHCI QueryBusTime MMIO read on Explicit StartFrame re-seed */
+static __declspec(noinline) BOOLEAN
+NuddcQueryBusTimeCold(
+    _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
+    _Out_ PULONG OutBusFrame
+)
+{
+    return NT_SUCCESS(DevCtx->BusInterface.QueryBusTime(
+        DevCtx->BusInterface.BusContext, OutBusFrame)) ? TRUE : FALSE;
 }
 
 /* Outlined cold helper: rare OUT URB error classification inside SpinLock */
@@ -3436,6 +3579,7 @@ NuddcClassifyOutErrorLockedCold(
     return (eng->ConsecutiveOutErrors >= NUDDC_MAX_CONSEC_URB_ERRS) ? TRUE : FALSE;
 }
 
+#pragma code_seg(".text$01hot")
 _Use_decl_annotations_
 static __declspec(safebuffers) VOID
 NuddcOutUrbCompletion(
@@ -3456,12 +3600,11 @@ NuddcOutUrbCompletion(
     uint8_t                 syncDepth           = 0U;
     BOOLEAN                 lowStack            = FALSE;
     BOOLEAN                 wasChained          = (slot->UsedChainedMdl != 0U) ? TRUE : FALSE;
-    PURB                    urb                 = slot->UrbPtr[slot->PoolIdxInFlight];
+    PURB                    urb                 = slot->ActiveUrbPtr;
     uint32_t                dropped             = 0U;
     USBD_STATUS             urbStatus           = USBD_STATUS_SUCCESS;
     BOOLEAN                 isBadStart          = FALSE;
     BOOLEAN                 stopOnErr           = FALSE;
-    BOOLEAN                 retireSlot          = FALSE;
     BOOLEAN                 forceAsap           = FALSE;
     BOOLEAN                 shouldSignal        = FALSE;
     BOOLEAN                 telemFull           = FALSE;
@@ -3531,10 +3674,7 @@ NuddcOutUrbCompletion(
     if (devCtx->HasBusInterface &&
         eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME &&
         (isBadStart || eng->ExplicitFrameSeeded == 0U)) {
-        if (NT_SUCCESS(devCtx->BusInterface.QueryBusTime(
-                devCtx->BusInterface.BusContext, &curBusFrame))) {
-            hasCurBusFrame = TRUE;
-        }
+        hasCurBusFrame = NuddcQueryBusTimeCold(devCtx, &curBusFrame);
     }
 
     /* --- SINGLE MERGED SPINLOCK HOLD (completion + reclaim + resubmit/expand prep) --- */
@@ -3546,7 +3686,6 @@ NuddcOutUrbCompletion(
         BOOLEAN           submitPostroll = FALSE;
         NUDDC_SHM_HEADER* hdr;
         BOOLEAN           dataSourceValid;
-        uint32_t          maxOutSlots;
         BOOLEAN           isStopCancel;
 
         owner       = ReadAcquire(&devCtx->ActiveStreamOwner);
@@ -3594,10 +3733,7 @@ NuddcOutUrbCompletion(
             if (dropped > 0U) {
                 eng->DroppedPacketCount += dropped;
             }
-        }
-
-        if (!isStopCancel && !wasPostroll) {
-            if (isFatalIo || lowStack || isBadStart || !NT_SUCCESS(ioStatus) || !USBD_SUCCESS(urbStatus)) {
+            if (lowStack || !NT_SUCCESS(ioStatus) || !USBD_SUCCESS(urbStatus)) {
                 stopOnErr = NuddcClassifyOutErrorLockedCold(
                     devCtx,
                     isFatalIo,
@@ -3666,11 +3802,7 @@ NuddcOutUrbCompletion(
         }
 
         if (stopOnErr && streamState == NUDDC_STATE_RUNNING) {
-            WriteRelease(&devCtx->StreamState, NUDDC_STATE_ERROR);
-            streamState = NUDDC_STATE_ERROR;
-            if (hdr != NULL) {
-                WriteRelease((volatile LONG*)&hdr->Consumer.StreamState, NUDDC_STATE_ERROR);
-            }
+            NuddcFailOutStreamLockedCold(devCtx, owner, hdr, &streamState, NULL);
         }
 
         dataSourceValid = (owner == NUDDC_OWNER_ASIO)
@@ -3680,41 +3812,22 @@ NuddcOutUrbCompletion(
                            devCtx->Ks.WaveRtKernelVa != NULL &&
                            devCtx->Ks.BufferFrames > 0U);
 
-        /* Graceful click-free stop post-roll submits 16 ms fade+silence while STOPPING */
-        if (!stopOnErr &&
-            !isStopCancel &&
-            !isFatalIo &&
-            !lowStack &&
-            streamState == NUDDC_STATE_STOPPING &&
-            eng->DrainingPostroll != 0U &&
-            eng->PostrollUrbsRemaining > 0U &&
-            ReadAcquire(&devCtx->HardwarePresent) != 0 &&
-            ReadAcquire(&devCtx->DeviceInD0) != 0) {
-            submitPostroll = TRUE;
+        /* Graceful click-free stop post-roll (outlined cold) vs retire vs steady resubmit */
+        if (eng->DrainingPostroll != 0U && streamState == NUDDC_STATE_STOPPING) {
+            NuddcStepOutPostrollLockedCold(
+                devCtx,
+                slot,
+                (stopOnErr || isStopCancel || isFatalIo || lowStack) ? TRUE : FALSE,
+                &plan0,
+                &planCount,
+                &refsToRelease,
+                &submitPostroll
+            );
         } else if (stopOnErr ||
                    streamState != NUDDC_STATE_RUNNING ||
                    ReadAcquire(&devCtx->HardwarePresent) == 0 ||
-                   !dataSourceValid) {
-            retireSlot = TRUE;
-        } else if (eng->ActiveOutCount > eng->ActiveTuning.EffectiveQueueCount) {
-            /* Live tuning queue contraction on URB boundary */
-            retireSlot = TRUE;
-        }
-
-        if (submitPostroll) {
-            if (NuddcPrepareOutPostrollLockedCold(devCtx, slot, &plan0)) {
-                eng->PostrollUrbsRemaining--;
-                planCount = 1U;
-            } else {
-                eng->PostrollUrbsRemaining = 0U;
-                eng->DrainingPostroll      = 0U;
-                slot->InUse                = 0U;
-                if (eng->ActiveOutCount > 0U) {
-                    eng->ActiveOutCount--;
-                }
-                refsToRelease++;
-            }
-        } else if (retireSlot) {
+                   !dataSourceValid ||
+                   eng->ActiveOutCount > eng->ActiveTuning.EffectiveQueueCount) {
             slot->InUse = 0U;
             if (eng->ActiveOutCount > 0U) {
                 eng->ActiveOutCount--;
@@ -3742,20 +3855,14 @@ NuddcOutUrbCompletion(
                 refsToRelease++;
             }
 
-            /* Live queue expansion (outlined cold helper: keeps steady-state DPC L1I compact) */
-            maxOutSlots = (eng->PoolOutSlots > 0U && eng->PoolOutSlots <= NUDDC_OUT_URB_SLOTS)
-                        ? (uint32_t)eng->PoolOutSlots
-                        : NUDDC_OUT_URB_SLOTS;
-            if (eng->ActiveOutCount < eng->ActiveTuning.EffectiveQueueCount &&
-                eng->ActiveOutCount < maxOutSlots &&
-                planCount < 2U) {
+            /* Live queue expansion (outlined cold helper: keeps steady-state DPC 0 lfence & 0 CL8 reads) */
+            if (eng->ActiveOutCount < eng->ActiveTuning.EffectiveQueueCount) {
                 NuddcTryExpandOutSlotLockedCold(
                     devCtx,
                     owner,
                     hdr,
                     hasCurBusFrame,
                     curBusFrame,
-                    maxOutSlots,
                     &plan0,
                     &plan1,
                     &planCount,
@@ -3767,15 +3874,8 @@ NuddcOutUrbCompletion(
 
         /* If prepare failure left 0 active OUT URBs while RUNNING, fail cleanly into ERROR */
         if (eng->ActiveOutCount == 0U && streamState == NUDDC_STATE_RUNNING) {
-            WriteRelease(&devCtx->StreamState, NUDDC_STATE_ERROR);
-            streamState = NUDDC_STATE_ERROR;
-            stopOnErr   = TRUE;
-            if (hdr != NULL) {
-                WriteRelease((volatile LONG*)&hdr->Consumer.StreamState, NUDDC_STATE_ERROR);
-            }
-            if (owner == NUDDC_OWNER_WASAPI && waveRtPack.Count == 0U) {
-                NuddcCaptureWaveRtEventsLocked(&devCtx->Ks, &waveRtPack);
-            }
+            stopOnErr = TRUE;
+            NuddcFailOutStreamLockedCold(devCtx, owner, hdr, &streamState, &waveRtPack);
         }
 
         /* Capture ASIO NotifyEvent under SpinLock when signaling is required.
@@ -3814,25 +3914,21 @@ NuddcOutUrbCompletion(
     /*
      * Dispatch ALL prepared OUT URBs BEFORE KeSetEvent so cross-core IPIs
      * never add latency to the USB xHCI Isoch submission path. Cold failure recovery
-     * is outlined into NuddcHandleOutDispatchFailCold.
+     * is outlined into NuddcRecoverOutDispatchFailCold.
      */
     for (i = 0U; i < planCount; ++i) {
         NUDDC_OUT_SUBMIT_PLAN* pCur = (i == 0U) ? &plan0 : &plan1;
         BOOLEAN                chainedInvalid = FALSE;
         if (!NuddcDispatchPreparedOutSlot(pCur, &chainedInvalid, syncDepth)) {
-            if (chainedInvalid && pCur->UseChainedMdl != 0U &&
-                NuddcRetryChainedOutFallback(devCtx, pCur)) {
-                continue;
-            }
-            NuddcHandleOutDispatchFailCold(
+            NuddcRecoverOutDispatchFailCold(
                 devCtx,
                 pCur,
                 chainedInvalid,
                 qpcStart,
                 &asioNotifyEvent,
-                &wakeWaveRtAfterFail
+                &wakeWaveRtAfterFail,
+                &refsToRelease
             );
-            refsToRelease++;
         }
     }
 
@@ -3855,6 +3951,7 @@ NuddcOutUrbCompletion(
     /* Batch release retired slot ref(s) + execution pin in 1 LOCK XADD */
     NuddcReleaseActiveUrbRefs(hot, refsToRelease);
 }
+#pragma code_seg()
 
 /* =========================================================================
  * Post-Hot-Block Outlined Cold DPC Recovery & Telemetry Helpers
@@ -3870,40 +3967,61 @@ NuddcRetryChainedOutFallback(
     PNUDDC_HOT_RUNTIME   hot  = DevCtx->Hot;
     PNUDDC_STREAM_ENGINE eng  = &hot->Engine;
     PNUDDC_OUT_URB_SLOT  slot = Plan->Slot;
+    LONG                 owner;
+    const uint8_t*       ringBase = NULL;
+    uint32_t             ringCapBytes = 0U;
     KIRQL                oldIrql;
 
-    if (Plan->UseChainedMdl == 0U ||
-        slot == NULL ||
-        slot->DmaBuf == NULL ||
-        Plan->ZeroCopyVa == NULL ||
-        Plan->ZeroCopyVa2 == NULL ||
-        Plan->FirstBytes > slot->DmaBufBytes ||
-        Plan->SecondBytes > (slot->DmaBufBytes - Plan->FirstBytes)) {
+    if (Plan->UseChainedMdl == 0U || slot == NULL || slot->DmaBuf == NULL) {
         return FALSE;
     }
 
-    RtlCopyMemory(slot->DmaBuf, Plan->ZeroCopyVa, Plan->FirstBytes);
-    RtlCopyMemory(((uint8_t*)slot->DmaBuf) + Plan->FirstBytes, Plan->ZeroCopyVa2, Plan->SecondBytes);
-
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
+    owner = ReadAcquire(&DevCtx->ActiveStreamOwner);
+    if (owner == NUDDC_OWNER_ASIO) {
+        if (DevCtx->Shm.ShmKernelVa != NULL) {
+            ringBase     = NUDDC_SHM_RING_BYTES(DevCtx->Shm.ShmKernelVa);
+            ringCapBytes = eng->ActiveRingCapFrames * NUDDC_FRAME_STRIDE_BYTES;
+        }
+    } else if (owner == NUDDC_OWNER_WASAPI) {
+        if (DevCtx->Ks.BufferAttached != 0U && DevCtx->Ks.WaveRtKernelVa != NULL) {
+            ringBase     = (const uint8_t*)DevCtx->Ks.WaveRtKernelVa;
+            ringCapBytes = DevCtx->Ks.BufferFrames * NUDDC_FRAME_STRIDE_BYTES;
+        }
+    }
+
+    if (ringBase == NULL ||
+        ((uint64_t)Plan->ZeroCopyByteOffset + (uint64_t)Plan->FirstBytes) > (uint64_t)ringCapBytes ||
+        Plan->SecondBytes > ringCapBytes ||
+        ((uint64_t)Plan->FirstBytes + (uint64_t)Plan->SecondBytes) > (uint64_t)(((uint32_t)slot->DmaBufPages) << 9)) {
+        KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
+        return FALSE;
+    }
+
+    NuddcCopyStructCold(slot->DmaBuf, ringBase + Plan->ZeroCopyByteOffset, Plan->FirstBytes);
+    NuddcCopyStructCold(((uint8_t*)slot->DmaBuf) + Plan->FirstBytes, ringBase, Plan->SecondBytes);
+
     eng->ChainedMdlFallbackLatched = 1U;
     slot->UsedZeroCopy             = 0U;
     slot->UsedChainedMdl           = 0U;
-    if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_ASIO) {
+    if (owner == NUDDC_OWNER_ASIO) {
         hot->ZcLine.ZcStartFrames[slot->SlotIndex] = ~0ULL;
     }
     if (eng->ZeroCopyUrbCount > 0ULL) {
         eng->ZeroCopyUrbCount--;
     }
     eng->CopyFallbackUrbCount++;
-    NuddcUpdateSafeReadLocked(hot, NuddcGetActiveAsioHdrLocked(DevCtx));
+    NuddcUpdateSafeReadLocked(
+        hot,
+        (owner == NUDDC_OWNER_ASIO) ? (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa : NULL
+    );
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 
     Plan->UseZeroCopy   = 0U;
     Plan->UseChainedMdl = 0U;
     Plan->ShmDmaMdl     = NULL;
     {
-        PURB urb = slot->UrbPtr[Plan->PoolIdx];
+        PURB urb = slot->ActiveUrbPtr;
         if (urb != NULL) {
             uint32_t pktIdx;
             for (pktIdx = 0U; pktIdx < Plan->NumPackets; ++pktIdx) {
@@ -3916,13 +4034,14 @@ NuddcRetryChainedOutFallback(
 }
 
 static __declspec(noinline) void
-NuddcHandleOutDispatchFailCold(
+NuddcRecoverOutDispatchFailCold(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
-    _In_ const NUDDC_OUT_SUBMIT_PLAN* Plan,
+    _Inout_ NUDDC_OUT_SUBMIT_PLAN* Plan,
     _In_ BOOLEAN ChainedInvalid,
     _In_ LARGE_INTEGER QpcStart,
     _Inout_ PKEVENT* InOutAsioNotifyEvent,
-    _Inout_ PBOOLEAN InOutWakeWaveRtAfterFail
+    _Inout_ PBOOLEAN InOutWakeWaveRtAfterFail,
+    _Inout_ uint32_t* InOutRefsToRelease
 )
 {
     PNUDDC_HOT_RUNTIME   hot        = DevCtx->Hot;
@@ -3932,6 +4051,13 @@ NuddcHandleOutDispatchFailCold(
     LONG                 curState;
     NUDDC_SHM_HEADER*    curHdr;
     KIRQL                oldIrql;
+
+    if (ChainedInvalid && Plan->UseChainedMdl != 0U &&
+        NuddcRetryChainedOutFallback(DevCtx, Plan)) {
+        return;
+    }
+
+    (*InOutRefsToRelease)++;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
     curOwner = ReadAcquire(&DevCtx->ActiveStreamOwner);
@@ -3975,11 +4101,7 @@ NuddcHandleOutDispatchFailCold(
 
     /* Never leave StreamState == RUNNING with 0 active OUT URBs */
     if (eng->ActiveOutCount == 0U && curState == NUDDC_STATE_RUNNING) {
-        WriteRelease(&DevCtx->StreamState, NUDDC_STATE_ERROR);
-        curState = NUDDC_STATE_ERROR;
-        if (curHdr != NULL) {
-            WriteRelease((volatile LONG*)&curHdr->Consumer.StreamState, NUDDC_STATE_ERROR);
-        }
+        NuddcFailOutStreamLockedCold(DevCtx, curOwner, curHdr, &curState, NULL);
         if (curOwner == NUDDC_OWNER_ASIO && *InOutAsioNotifyEvent == NULL &&
             DevCtx->Shm.NotifyEvent != NULL) {
             /* Safe without ObRef: caller NuddcOutUrbCompletion holds +1 execution pin past KeSetEvent. */
@@ -4009,25 +4131,36 @@ NuddcCaptureFirstDpcCoreLockedCold(
     Eng->HasLastDpcCpu  = 1U;
 }
 
+#define NUDDC_LEASE_MODE_RELEASE 0U
+#define NUDDC_LEASE_MODE_ACQUIRE 1U
+#define NUDDC_LEASE_MODE_CLEANUP 2U
+
 static __declspec(noinline) NTSTATUS
-NuddcStreamSetTelemetryLeaseLocked(
+NuddcStreamUpdateFileLeaseLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_ WDFFILEOBJECT FileObject,
-    _In_ BOOLEAN Enable
+    _In_ uint8_t Mode
 )
 {
-    PNUDDC_HOT_RUNTIME   hot    = DevCtx->Hot;
-    PNUDDC_STREAM_ENGINE eng    = &hot->Engine;
-    PNUDDC_FILE_CONTEXT  fctx   = NuddcGetFileContext(FileObject);
+    PNUDDC_HOT_RUNTIME   hot;
+    PNUDDC_STREAM_ENGINE eng;
+    PNUDDC_FILE_CONTEXT  fctx;
     NTSTATUS             status = STATUS_SUCCESS;
     KIRQL                oldIrql;
 
+    if (DevCtx == NULL || DevCtx->Hot == NULL || FileObject == NULL) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    hot  = DevCtx->Hot;
+    eng  = &hot->Engine;
+    fctx = NuddcGetFileContext(FileObject);
     if (fctx == NULL) {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    if (Enable) {
+    if (Mode == NUDDC_LEASE_MODE_ACQUIRE) {
         if (fctx->CleanedUp != FALSE) {
             status = STATUS_FILE_CLOSED;
         } else if (!fctx->HoldsTelemetryLease) {
@@ -4035,6 +4168,9 @@ NuddcStreamSetTelemetryLeaseLocked(
             eng->TelemetryLeaseCount++;
         }
     } else {
+        if (Mode == NUDDC_LEASE_MODE_CLEANUP) {
+            fctx->CleanedUp = TRUE;
+        }
         if (fctx->HoldsTelemetryLease) {
             fctx->HoldsTelemetryLease = FALSE;
             if (eng->TelemetryLeaseCount > 0U) {
@@ -4053,32 +4189,7 @@ NuddcStreamCleanupFileLocked(
     _In_ WDFFILEOBJECT FileObject
 )
 {
-    PNUDDC_HOT_RUNTIME   hot;
-    PNUDDC_STREAM_ENGINE eng;
-    PNUDDC_FILE_CONTEXT  fctx;
-    KIRQL                oldIrql;
-
-    if (DevCtx == NULL || DevCtx->Hot == NULL || FileObject == NULL) {
-        return;
-    }
-
-    hot  = DevCtx->Hot;
-    eng  = &hot->Engine;
-    fctx = NuddcGetFileContext(FileObject);
-    if (fctx == NULL) {
-        return;
-    }
-
-    KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    fctx->CleanedUp = TRUE;
-    if (fctx->HoldsTelemetryLease) {
-        fctx->HoldsTelemetryLease = FALSE;
-        if (eng->TelemetryLeaseCount > 0U) {
-            eng->TelemetryLeaseCount--;
-        }
-        NuddcRefreshEffectiveTelemLocked(eng);
-    }
-    KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
+    (void)NuddcStreamUpdateFileLeaseLocked(DevCtx, FileObject, NUDDC_LEASE_MODE_CLEANUP);
 }
 
 static __declspec(noinline) void
@@ -4132,6 +4243,37 @@ NuddcRecordOutTelemFullCold(
  * (Guarantees 0 KeAcquireSpinLock calls inside PAGE code)
  * ========================================================================= */
 
+/* Shared locked CAS-metadata filler (used by LiveTuningSnapshotLocked & LiveTuningCommitLocked) */
+static __declspec(noinline) void
+NuddcFillLiveTuningCasLocked(
+    _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
+    _Out_ NUDDC_LIVE_TUNING_CAS_META* Cas
+)
+{
+    PNUDDC_STREAM_ENGINE eng = &DevCtx->Hot->Engine;
+
+    NuddcZeroStructCold(Cas, sizeof(*Cas));
+    Cas->RateHz              = (eng->SampleRateHz != 0U) ? eng->SampleRateHz : 44100U;
+    Cas->IsWasapiWithBuf     = (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_WASAPI &&
+                                DevCtx->Ks.BufferAttached != 0U &&
+                                DevCtx->Ks.BufferFrames > 0U) ? 1U : 0U;
+    Cas->KsPacketMode        = (DevCtx->Ks.BufferAttached != 0U)
+                             ? NuddcKsIsPacketModeLocked(DevCtx)
+                             : 0U;
+    Cas->KsFrameStrideBytes  = (DevCtx->Ks.BufferAttached != 0U &&
+                                DevCtx->Ks.FrameStrideBytes != 0U)
+                             ? DevCtx->Ks.FrameStrideBytes
+                             : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
+    Cas->KsBufferFrames      = DevCtx->Ks.BufferFrames;
+    Cas->KsNotificationCount = DevCtx->Ks.NotificationCount;
+    Cas->StreamState         = ReadAcquire(&DevCtx->StreamState);
+    Cas->RequestedPrerollMs  = eng->RequestedPrerollMs;
+    Cas->PoolAllocated       = eng->PoolAllocated;
+    Cas->PoolMaxUrbMs        = eng->PoolMaxUrbMs;
+    Cas->PoolOutSlots        = eng->PoolOutSlots;
+    Cas->PoolMaxFbUrbMs      = eng->PoolMaxFbUrbMs;
+}
+
 /* Shared snapshot & format commit helpers (used by stream_engine, ks_bus, ioctl) */
 __declspec(noinline) void
 NuddcStreamLiveTuningSnapshotLocked(
@@ -4144,28 +4286,26 @@ NuddcStreamLiveTuningSnapshotLocked(
     KIRQL                oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    Snap->ActiveTuning              = eng->ActiveTuning;
-    Snap->RateHz                    = (eng->SampleRateHz != 0U) ? eng->SampleRateHz : 44100U;
-    Snap->IsWasapiWithBuf           = (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_WASAPI &&
-                                       DevCtx->Ks.BufferAttached != 0U &&
-                                       DevCtx->Ks.BufferFrames > 0U) ? 1U : 0U;
-    Snap->KsPacketMode              = (DevCtx->Ks.BufferAttached != 0U)
-                                    ? NuddcKsIsPacketModeLocked(DevCtx)
-                                    : 0U;
-    Snap->KsFrameStrideBytes        = (DevCtx->Ks.BufferAttached != 0U &&
-                                       DevCtx->Ks.FrameStrideBytes != 0U)
-                                    ? DevCtx->Ks.FrameStrideBytes
-                                    : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
+    NuddcCopyStructCold(&Snap->ActiveTuning, &eng->ActiveTuning, sizeof(eng->ActiveTuning));
+    NuddcFillLiveTuningCasLocked(DevCtx, &Snap->Cas);
     Snap->ChainedMdlFallbackLatched = eng->ChainedMdlFallbackLatched;
-    Snap->KsBufferFrames            = DevCtx->Ks.BufferFrames;
-    Snap->KsNotificationCount       = DevCtx->Ks.NotificationCount;
-    Snap->StreamState               = ReadAcquire(&DevCtx->StreamState);
-    Snap->RequestedPrerollMs        = eng->RequestedPrerollMs;
-    Snap->PoolAllocated             = eng->PoolAllocated;
-    Snap->PoolMaxUrbMs              = eng->PoolMaxUrbMs;
-    Snap->PoolOutSlots              = eng->PoolOutSlots;
-    Snap->PoolMaxFbUrbMs            = eng->PoolMaxFbUrbMs;
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
+}
+
+/* Shared CAS check + ActiveTuning copy + telemetry refresh under SpinLock */
+static __declspec(noinline) BOOLEAN
+NuddcTryCommitTuningLocked(
+    _Inout_ PNUDDC_STREAM_ENGINE Eng,
+    _In_    uint32_t ExpectedGen,
+    _In_    const NUDDC_TUNING_PARAMS* NewTuning
+)
+{
+    if (Eng->ActiveTuning.TuningGeneration != ExpectedGen) {
+        return FALSE;
+    }
+    NuddcCopyStructCold(&Eng->ActiveTuning, NewTuning, sizeof(*NewTuning));
+    NuddcRefreshEffectiveTelemLocked(Eng);
+    return TRUE;
 }
 
 __declspec(noinline) BOOLEAN
@@ -4189,7 +4329,7 @@ NuddcStreamCommitFormatLocked(
     KIRQL                oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    if (eng->ActiveTuning.TuningGeneration != ExpectedTuningGen) {
+    if (!NuddcTryCommitTuningLocked(eng, ExpectedTuningGen, ClampedTuning)) {
         KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
         return FALSE;
     }
@@ -4198,10 +4338,8 @@ NuddcStreamCommitFormatLocked(
     eng->FormatTag          = FormatTag;
     eng->SilenceWord        = SilenceWord;
     eng->ActiveRateSlot     = RateSlot;
-    eng->ActiveAltCap       = *AltCap;
-    eng->ActiveTuning       = *ClampedTuning;
+    NuddcCopyStructCold(&eng->ActiveAltCap, AltCap, sizeof(*AltCap));
     eng->RequestedPrerollMs = NewRequestedPrerollMs;
-    NuddcRefreshEffectiveTelemLocked(eng);
 
     if (IsAsio) {
         eng->AsioBufferFrames    = BufferFrames;
@@ -4230,18 +4368,15 @@ NuddcStreamStartInitStateLocked(
 {
     PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
     PNUDDC_STREAM_ENGINE eng = &hot->Engine;
-    uint32_t             i;
     KIRQL                oldIrql;
 
     *OutTargetQueue = 0U;
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    if (eng->ActiveTuning.TuningGeneration != ClampedTuning->TuningGeneration) {
+    if (!NuddcTryCommitTuningLocked(eng, ClampedTuning->TuningGeneration, ClampedTuning)) {
         KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
         return FALSE;
     }
-    eng->ActiveTuning           = *ClampedTuning;
-    NuddcRefreshEffectiveTelemLocked(eng);
-    eng->Pacing                 = *InitPacing;
+    NuddcCopyStructCold(&eng->Pacing, InitPacing, sizeof(*InitPacing));
     eng->ActiveRateSlot         = RateSlot;
     eng->PpmCacheHit            = PpmCacheHit;
     eng->PrerollFramesRemaining = PrecomputedPrerollFrames;
@@ -4250,19 +4385,18 @@ NuddcStreamStartInitStateLocked(
      * For WASAPI PAUSE->RUN, resume seamlessly at CompletedFrames (0 on fresh STOP->RUN)
      * and explicitly clear stale LastCompletedQpcTicks (synced to PosSnap via seqlock) so
      * GetOutputStreamPresentationPosition pairs CompletedFrames with fresh QPC until the
-     * first post-resume URB completes.
+     * first post-resume URB completes. PlayRingCursorFrames & PacketFrameAccum are already
+     * maintained incrementally with 0 DIV across all completions and resets.
      */
     if (Owner == NUDDC_OWNER_WASAPI) {
         PNUDDC_KS_STATE ks = &DevCtx->Ks;
         eng->SubmittedFrameIndex   = ks->CompletedFrames;
         ks->LastCompletedQpcTicks  = 0ULL;
-        ks->PlayRingCursorFrames   = (ks->BufferFrames > 0U)
-                                   ? (uint32_t)(ks->CompletedFrames % (uint64_t)ks->BufferFrames)
-                                   : 0U;
         ks->SubmitRingCursorFrames = ks->PlayRingCursorFrames;
-        ks->PacketFrameAccum       = (ks->NotificationCount > 0U && ks->PacketFrames > 0U)
-                                   ? (uint32_t)(ks->CompletedFrames % (uint64_t)ks->PacketFrames)
-                                   : 0U;
+        NT_ASSERT(ks->BufferFrames == 0U ||
+                  ks->PlayRingCursorFrames == (uint32_t)(ks->CompletedFrames % (uint64_t)ks->BufferFrames));
+        NT_ASSERT(ks->NotificationCount == 0U || ks->PacketFrames == 0U ||
+                  ks->PacketFrameAccum == (uint32_t)(ks->CompletedFrames % (uint64_t)ks->PacketFrames));
         NuddcKsPublishPosSnapLocked(DevCtx, FALSE);
     } else {
         eng->ActiveRingCapFrames = PrecomputedAsioRingCap;
@@ -4270,20 +4404,18 @@ NuddcStreamStartInitStateLocked(
         eng->SubmittedFrameIndex = 0ULL;
     }
 
-    for (i = 0U; i < NUDDC_OUT_URB_SLOTS; ++i) {
-        hot->ZcLine.ZcStartFrames[i] = ~0ULL;
-    }
+    __stosq((unsigned __int64*)hot->ZcLine.ZcStartFrames, ~0ULL, NUDDC_OUT_URB_SLOTS);
 
     eng->SafeReadFrameIndex      = eng->SubmittedFrameIndex;
     eng->LastNotifiedWriteIdx    = ~0ULL;
     eng->LastOutEndedWithSilence = 1U;
 
-    /* Zero contiguous hot (124B) & cold per-session reset blocks in 2 compact RtlZeroMemory calls */
-    RtlZeroMemory(
+    /* Zero contiguous hot (124B) & cold per-session reset blocks with 0 XMM */
+    NuddcZeroStructCold(
         &eng->TotalFramesSent,
         FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining) - FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent)
     );
-    RtlZeroMemory(
+    NuddcZeroStructCold(
         &eng->DpcIntervalCount,
         sizeof(NUDDC_STREAM_ENGINE) - FIELD_OFFSET(NUDDC_STREAM_ENGINE, DpcIntervalCount)
     );
@@ -4307,23 +4439,25 @@ NuddcStreamStartSeedFramesLocked(
     KIRQL                oldIrql;
     uint32_t             baseFrame;
     uint32_t             initUrbMs;
+    BOOLEAN              isExplicit;
+    BOOLEAN              isFbAligned;
     BOOLEAN              initSparse;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    baseFrame  = CurFrame + eng->ActiveTuning.StartMarginFrames;
-    initUrbMs  = eng->ActiveTuning.EffectiveUrbMs;
-    initSparse = ((eng->ActiveTuning.ExtFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U &&
-                  eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME &&
-                  eng->ActiveTuning.FbPhaseAlign != 0U &&
-                  eng->FbSparseFallbackLatched == 0U) ? TRUE : FALSE;
+    baseFrame   = CurFrame + eng->ActiveTuning.StartMarginFrames;
+    initUrbMs   = eng->ActiveTuning.EffectiveUrbMs;
+    isExplicit  = (eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME) ? TRUE : FALSE;
+    isFbAligned = (isExplicit && eng->ActiveTuning.FbPhaseAlign != 0U) ? TRUE : FALSE;
+    initSparse  = (isFbAligned &&
+                   (eng->ActiveTuning.ExtFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U &&
+                   eng->FbSparseFallbackLatched == 0U) ? TRUE : FALSE;
 
     if (initUrbMs == 0U) {
         initUrbMs = 1U;
     }
     eng->NextOutStartFrame   = baseFrame;
     eng->ExplicitFrameSeeded = 1U;
-    eng->OutFrameEverSeeded  = (eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME)
-                             ? 1U : 0U;
+    eng->OutFrameEverSeeded  = isExplicit ? 1U : 0U;
     /*
      * Sparse 1-pkt FB IN (bInterval=4, ESIT at uFrame 0) aligns to
      * (baseFrame + initUrbMs, uFrame 0) -- ~50-125 us AFTER OUT URB #0 ends at
@@ -4331,60 +4465,51 @@ NuddcStreamStartSeedFramesLocked(
      * contiguous FB aligns to baseFrame.
      */
     eng->NextFbStartFrame    = initSparse ? (baseFrame + initUrbMs) : baseFrame;
-    eng->FbFrameSeeded       = (eng->ActiveTuning.FbPhaseAlign != 0U &&
-                                eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME)
-                             ? 1U : 0U;
+    eng->FbFrameSeeded       = isFbAligned ? 1U : 0U;
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
+/* Unified START FB slot prepare (OutPlan!=NULL) & rollback (OutPlan==NULL) under SpinLock */
 static __declspec(noinline) BOOLEAN
-NuddcStreamStartPrepFbSlotLocked(
-    _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
-    _In_  uint32_t SlotIndex,
-    _Out_ NUDDC_FB_SUBMIT_PLAN* OutPlan
+NuddcStreamStartFbSlotLocked(
+    _In_      PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_      uint32_t SlotIndex,
+    _Out_opt_ NUDDC_FB_SUBMIT_PLAN* OutPlan
 )
 {
-    PNUDDC_HOT_RUNTIME hot = DevCtx->Hot;
-    BOOLEAN            fbPrepared;
+    PNUDDC_HOT_RUNTIME hot        = DevCtx->Hot;
+    PNUDDC_FB_URB_SLOT slot       = &hot->FbSlots[SlotIndex];
+    BOOLEAN            fbPrepared = FALSE;
     KIRQL              oldIrql;
 
-    OutPlan->Valid = 0U;
+    if (OutPlan != NULL) {
+        OutPlan->Valid = 0U;
+    }
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    hot->FbSlots[SlotIndex].InUse             = 1U;
-    hot->FbSlots[SlotIndex].UsedExplicitFrame = 0U;
-    hot->FbSlots[SlotIndex].UsedSparse1Pkt    = 0U;
-    fbPrepared = NuddcPrepareFbSlotLocked(DevCtx, &hot->FbSlots[SlotIndex], FALSE, OutPlan);
-    if (!fbPrepared) {
-        hot->FbSlots[SlotIndex].InUse             = 0U;
-        hot->FbSlots[SlotIndex].UsedExplicitFrame = 0U;
-        hot->FbSlots[SlotIndex].UsedSparse1Pkt    = 0U;
+    slot->UsedExplicitFrame = 0U;
+    slot->UsedSparse1Pkt    = 0U;
+    if (OutPlan != NULL) {
+        slot->InUse = 1U;
+        fbPrepared  = NuddcPrepareFbSlotLocked(DevCtx, slot, FALSE, OutPlan);
+        if (!fbPrepared) {
+            slot->InUse             = 0U;
+            slot->UsedExplicitFrame = 0U;
+            slot->UsedSparse1Pkt    = 0U;
+        }
+    } else {
+        slot->InUse = 0U;
     }
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
     return fbPrepared;
 }
 
-static __declspec(noinline) void
-NuddcStreamStartRollbackFbSlotLocked(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
-    _In_ uint32_t SlotIndex
-)
-{
-    PNUDDC_HOT_RUNTIME hot = DevCtx->Hot;
-    KIRQL              oldIrql;
-
-    KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    hot->FbSlots[SlotIndex].InUse             = 0U;
-    hot->FbSlots[SlotIndex].UsedExplicitFrame = 0U;
-    hot->FbSlots[SlotIndex].UsedSparse1Pkt    = 0U;
-    KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
-}
-
+_Success_(return != FALSE)
 static __declspec(noinline) BOOLEAN
 NuddcStreamStartPrepOutBatchLocked(
     _In_    PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_    LONG Owner,
     _In_opt_ NUDDC_SHM_HEADER* Hdr,
-    _Out_writes_(NUDDC_OUT_URB_SLOTS) NUDDC_OUT_SUBMIT_PLAN* Plans,
+    _Out_writes_to_(NUDDC_OUT_URB_SLOTS, *OutPlanCount) NUDDC_OUT_SUBMIT_PLAN* Plans,
     _Out_   uint32_t* OutPlanCount,
     _Out_   uint32_t* OutRefsToRelease,
     _Out_   PBOOLEAN OutShouldSignal,
@@ -4433,15 +4558,13 @@ NuddcStreamStartPrepOutBatchLocked(
         }
     }
 
-    if (prepFailed && planCount > 0U) {
+    if (prepFailed) {
         uint32_t k;
         for (k = 0U; k < planCount; ++k) {
             NuddcResetOutSlotLocked(hot, Plans[k].Slot);
-            refsToRelease++;
         }
-        NuddcUpdateSafeReadLocked(hot, Hdr);
-        planCount = 0U;
-    } else if (prepFailed) {
+        refsToRelease = planCount;
+        planCount     = 0U;
         NuddcUpdateSafeReadLocked(hot, Hdr);
     } else if (Owner == NUDDC_OWNER_WASAPI) {
         /* Publish PosSnap with IsRunning=1 and initial SubmitRingCursorFrames */
@@ -4486,9 +4609,7 @@ static __declspec(noinline) BOOLEAN
 NuddcStreamStopBeginLocked(
     _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_  LONG PrevOwner,
-    _In_  BOOLEAN ReturnToAlt0,
-    _In_  BOOLEAN MarkErrorState,
-    _In_  BOOLEAN GracefulPostroll,
+    _In_  BOOLEAN AllowGraceful,
     _In_  BOOLEAN ForSuspend,
     _In_  uint32_t PrecomputedFadeFrames,
     _In_  uint32_t PrecomputedFadeStepQ30,
@@ -4511,9 +4632,7 @@ NuddcStreamStopBeginLocked(
      * Graceful click-free stop post-roll (16 ms fade+silence) runs ONLY on clean
      * user STOP / WASAPI STOP/PAUSE while hardware is attached and OUT URBs are in flight.
      */
-    doGraceful = (GracefulPostroll &&
-                  ReturnToAlt0 &&
-                  !MarkErrorState &&
+    doGraceful = (AllowGraceful &&
                   prevState == NUDDC_STATE_RUNNING &&
                   eng->RunningBiasActive != 0U &&
                   eng->ActiveOutCount > 0U &&
@@ -4528,10 +4647,10 @@ NuddcStreamStopBeginLocked(
     if (doGraceful) {
         uint32_t effUrbMs     = eng->ActiveTuning.EffectiveUrbMs;
         uint32_t postrollUrbs;
-        BOOLEAN  isPcm        = (eng->FormatTag != NUDDC_FMT_DSD_U32_BE &&
-                                 eng->FormatTag != NUDDC_FMT_DSD_U32_LE) ? TRUE : FALSE;
-        int32_t  lastL        = 0;
-        int32_t  lastR        = 0;
+        int32_t  lastPair[2];
+
+        lastPair[0] = 0;
+        lastPair[1] = 0;
 
         if (effUrbMs == 0U) {
             effUrbMs = 1U;
@@ -4553,44 +4672,42 @@ NuddcStreamStopBeginLocked(
             drainMsOut = inFlightMs + (postrollUrbs * effUrbMs);
         }
 
-        /* Read last transmitted PCM frame ONCE at stop (0 cost on steady-state DPC hot path) */
-        if (isPcm &&
+        /* Read last transmitted PCM frame ONCE at stop (PrecomputedFadeFrames==0 for DSD) */
+        if (PrecomputedFadeFrames > 0U &&
             eng->LastOutEndedWithSilence == 0U &&
             eng->PrerollFramesRemaining == 0U &&
             eng->SubmittedFrameIndex > 0ULL) {
+            const uint8_t* ringBase = NULL;
+            uint32_t       ringCap  = 0U;
+            uint32_t       ringPos  = 0U;
+            uint8_t        stride   = NUDDC_FRAME_STRIDE_BYTES;
+
             if (PrevOwner == NUDDC_OWNER_ASIO && hdr != NULL) {
                 uint32_t prodFlags = (uint32_t)ReadAcquire((volatile LONG*)&hdr->Producer.ProducerFlags);
                 if ((prodFlags & NUDDC_PROD_FLAG_MUTE_REQUEST) == 0U) {
-                    uint32_t       ringIdx = (uint32_t)((eng->SubmittedFrameIndex - 1ULL) & (uint64_t)eng->ActiveRingMask);
-                    const int32_t* ringS32 = NUDDC_SHM_RING_FRAMES_S32(hdr);
-                    lastL = ringS32[ringIdx * 2U];
-                    lastR = ringS32[ringIdx * 2U + 1U];
+                    ringBase = NUDDC_SHM_RING_BYTES(hdr);
+                    ringCap  = eng->ActiveRingCapFrames;
+                    ringPos  = (uint32_t)((eng->SubmittedFrameIndex - 1ULL) & (uint64_t)eng->ActiveRingMask);
                 }
             } else if (PrevOwner == NUDDC_OWNER_WASAPI &&
                        DevCtx->Ks.BufferAttached != 0U &&
                        DevCtx->Ks.WaveRtKernelVa != NULL &&
                        DevCtx->Ks.BufferFrames > 0U) {
-                uint32_t prevCur     = (DevCtx->Ks.SubmitRingCursorFrames > 0U)
-                                     ? (DevCtx->Ks.SubmitRingCursorFrames - 1U)
-                                     : (DevCtx->Ks.BufferFrames - 1U);
-                int32_t  lastPair[2] = { 0, 0 };
-                NuddcCopyRingFramesToDmaCold(
-                    lastPair,
-                    (const uint8_t*)DevCtx->Ks.WaveRtKernelVa,
-                    DevCtx->Ks.BufferFrames,
-                    prevCur,
-                    1U,
-                    DevCtx->Ks.FrameStrideBytes
-                );
-                lastL = lastPair[0];
-                lastR = lastPair[1];
+                ringBase = (const uint8_t*)DevCtx->Ks.WaveRtKernelVa;
+                ringCap  = DevCtx->Ks.BufferFrames;
+                ringPos  = (DevCtx->Ks.SubmitRingCursorFrames > 0U)
+                         ? (DevCtx->Ks.SubmitRingCursorFrames - 1U)
+                         : (DevCtx->Ks.BufferFrames - 1U);
+                stride   = DevCtx->Ks.FrameStrideBytes;
+            }
+            if (ringBase != NULL && ringCap > 0U) {
+                NuddcCopyRingFramesToDmaCold(lastPair, ringBase, ringCap, ringPos, 1U, stride);
             }
         }
 
-        eng->PostrollLastL = lastL;
-        eng->PostrollLastR = lastR;
-        if (isPcm && (lastL != 0 || lastR != 0) &&
-            PrecomputedFadeFrames > 0U && PrecomputedFadeStepQ30 > 0U) {
+        eng->PostrollLastL = lastPair[0];
+        eng->PostrollLastR = lastPair[1];
+        if (lastPair[0] != 0 || lastPair[1] != 0) {
             eng->PostrollFadeStepQ30         = PrecomputedFadeStepQ30;
             eng->PostrollFadeRemainingFrames = PrecomputedFadeFrames;
         }
@@ -4626,9 +4743,14 @@ NuddcStreamStopBeginLocked(
     return doGraceful;
 }
 
+#define NUDDC_STOP_ACTION_CLEAR_POSTROLL     0U
+#define NUDDC_STOP_ACTION_FLUSH_PPM          1U
+#define NUDDC_STOP_ACTION_RESTORE_WASAPI     2U
+
 static __declspec(noinline) void
-NuddcStreamStopClearPostrollLocked(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+NuddcStreamStopActionLocked(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ uint8_t Action
 )
 {
     PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
@@ -4636,44 +4758,22 @@ NuddcStreamStopClearPostrollLocked(
     KIRQL                oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    eng->DrainingPostroll            = 0U;
-    eng->PostrollUrbsRemaining       = 0U;
-    eng->PostrollFadeRemainingFrames = 0U;
-    KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
-}
-
-static __declspec(noinline) void
-NuddcStreamStopFlushPpmCacheLocked(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
-)
-{
-    PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
-    PNUDDC_STREAM_ENGINE eng = &hot->Engine;
-    KIRQL                oldIrql;
-
-    KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    if (eng->Pacing.CaptureRemaining == 0U &&
-        eng->Pacing.SeedVerifyPending == 0U &&
-        eng->Pacing.FeedbackValidCount >= 64ULL) {
-        NuddcStorePpmCacheLocked(DevCtx, eng->ActiveRateSlot, eng->Pacing.Rate16_48, FALSE);
+    if (Action == NUDDC_STOP_ACTION_CLEAR_POSTROLL) {
+        eng->DrainingPostroll            = 0U;
+        eng->PostrollUrbsRemaining       = 0U;
+        eng->PostrollFadeRemainingFrames = 0U;
+    } else if (Action == NUDDC_STOP_ACTION_FLUSH_PPM) {
+        if (eng->Pacing.CaptureRemaining == 0U &&
+            eng->Pacing.SeedVerifyPending == 0U &&
+            eng->Pacing.FeedbackValidCount >= 64ULL) {
+            NuddcStorePpmCacheLocked(DevCtx, eng->ActiveRateSlot, eng->Pacing.Rate16_48, FALSE);
+        }
+    } else {
+        eng->SubmittedFrameIndex          = DevCtx->Ks.CompletedFrames;
+        eng->SafeReadFrameIndex           = DevCtx->Ks.CompletedFrames;
+        DevCtx->Ks.SubmitRingCursorFrames = DevCtx->Ks.PlayRingCursorFrames;
+        NuddcKsPublishPosSnapLocked(DevCtx, FALSE);
     }
-    KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
-}
-
-static __declspec(noinline) void
-NuddcStreamStopRestoreWasapiIdleLocked(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
-)
-{
-    PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
-    PNUDDC_STREAM_ENGINE eng = &hot->Engine;
-    KIRQL                oldIrql;
-
-    KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    eng->SubmittedFrameIndex          = DevCtx->Ks.CompletedFrames;
-    eng->SafeReadFrameIndex           = DevCtx->Ks.CompletedFrames;
-    DevCtx->Ks.SubmitRingCursorFrames = DevCtx->Ks.PlayRingCursorFrames;
-    NuddcKsPublishPosSnapLocked(DevCtx, FALSE);
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
@@ -4691,12 +4791,10 @@ NuddcStreamReclampIdleTuningCommitLocked(
     KIRQL                oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    if (eng->ActiveTuning.TuningGeneration != Clamped->TuningGeneration) {
+    if (!NuddcTryCommitTuningLocked(eng, Clamped->TuningGeneration, Clamped)) {
         KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
         return FALSE;
     }
-    eng->ActiveTuning = *Clamped;
-    NuddcRefreshEffectiveTelemLocked(eng);
     if (PublishToAsioShm) {
         NuddcPublishTuningToShmLocked(DevCtx, FALSE);
         if (AsioShmUrbOverride != 0U && DevCtx->Shm.ShmKernelVa != NULL) {
@@ -4760,63 +4858,22 @@ NuddcStreamStart(
         return STATUS_INVALID_DEVICE_STATE;
     }
 
-    /*
-     * Clock & active Alt selection:
-     *   - Reprogram Clock Source 41 + IF 1 Alt 1 on resume or rate change.
-     *   - On same-rate start, run fast CS_CLOCK_VALID check before selecting Alt 1
-     *     (reprogramming cleanly if hardware clock unlocked, e.g. external input switch).
-     */
-    if (DevCtx->NeedsClockReprogramAfterResume ||
-        DevCtx->HardwareClockRateHz != eng->SampleRateHz) {
-        status = NuddcCtrlSetSampleRateAndSelectAlt(
-            DevCtx,
-            eng->SampleRateHz,
-            &eng->ActiveAltCap,
-            TRUE
-        );
-        if (!NT_SUCCESS(status)) {
-            return status;
-        }
-        DevCtx->HardwareClockRateHz            = eng->SampleRateHz;
-        DevCtx->NeedsClockReprogramAfterResume = FALSE;
-        DevCtx->RateChangedSinceLastPlay       = 1U;
-    } else {
-        BOOLEAN clockValid = FALSE;
-        status = NuddcCtrlVerifyClockValid(DevCtx, eng->SampleRateHz, &clockValid);
-        if (!NT_SUCCESS(status) || !clockValid) {
-            status = NuddcCtrlSetSampleRateAndSelectAlt(
-                DevCtx,
-                eng->SampleRateHz,
-                &eng->ActiveAltCap,
-                TRUE
-            );
-            if (!NT_SUCCESS(status)) {
-                return status;
-            }
-            DevCtx->HardwareClockRateHz            = eng->SampleRateHz;
-            DevCtx->NeedsClockReprogramAfterResume = FALSE;
-            DevCtx->RateChangedSinceLastPlay       = 1U;
-        } else if (DevCtx->CurrentAsAltSetting != eng->ActiveAltCap.AltSetting ||
-                   DevCtx->OutIsochPipe == NULL ||
-                   DevCtx->FbIsochPipe == NULL) {
-            /* If STOP or SET_FORMAT left IF 1 in Zero-BW Alt 0, select active Alt 1 */
-            status = NuddcCtrlSelectAsAltSetting(
-                DevCtx,
-                eng->ActiveAltCap.AltSetting,
-                &eng->ActiveAltCap
-            );
-            if (!NT_SUCCESS(status)) {
-                return status;
-            }
-        }
+    /* Verify/reprogram Clock Source 41 as needed and ensure IF 1 active Alt & pipes */
+    status = NuddcCtrlEnsureClockAndAlt(DevCtx, eng->SampleRateHz, &eng->ActiveAltCap, TRUE);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     /* Ensure both USB pipe I/O targets are in Started state (return to Alt 0 on failure) */
-    status = WdfIoTargetStart(WdfUsbTargetPipeGetIoTarget(DevCtx->OutIsochPipe));
+    if (DevCtx->OutIoTarget == NULL || DevCtx->FbIoTarget == NULL) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto FailReturnAlt0;
+    }
+    status = WdfIoTargetStart(DevCtx->OutIoTarget);
     if (!NT_SUCCESS(status)) {
         goto FailReturnAlt0;
     }
-    status = WdfIoTargetStart(WdfUsbTargetPipeGetIoTarget(DevCtx->FbIsochPipe));
+    status = WdfIoTargetStart(DevCtx->FbIoTarget);
     if (!NT_SUCCESS(status)) {
         goto FailReturnAlt0;
     }
@@ -4846,30 +4903,16 @@ NuddcStreamStart(
 
             NuddcStreamLiveTuningSnapshotLocked(DevCtx, &snap);
             clamped = snap.ActiveTuning;
-            clamped.RateChangePrerollMs = snap.RequestedPrerollMs;
-            if (owner == NUDDC_OWNER_WASAPI) {
-                uint32_t effPacketMode = (uint32_t)snap.KsPacketMode;
-                if (effPacketMode == 0U &&
-                    snap.KsNotificationCount >= 2U &&
-                    eng->SampleRateHz > 0U &&
-                    snap.KsBufferFrames > 0U) {
-                    uint32_t periodFrames  = snap.KsBufferFrames / snap.KsNotificationCount;
-                    uint32_t periodMsRound = NuddcCalcWasapiPeriodMsRound(eng->SampleRateHz, periodFrames);
-                    if (periodMsRound == 10U) {
-                        effPacketMode = 1U;
-                    }
-                }
-                NuddcKernelTuningApplyClampForWasapi(
-                    &clamped,
-                    eng->SampleRateHz,
-                    snap.KsBufferFrames,
-                    snap.KsNotificationCount,
-                    effPacketMode
-                );
-                NuddcKernelTuningApplyZeroCopyStrideClamp(&clamped, snap.KsFrameStrideBytes);
-            } else {
-                NuddcKernelTuningApplyClamp(&clamped, eng->SampleRateHz);
-            }
+            clamped.RateChangePrerollMs = snap.Cas.RequestedPrerollMs;
+            NuddcKernelClampTuningForSession(
+                &clamped,
+                eng->SampleRateHz,
+                (owner == NUDDC_OWNER_WASAPI) ? TRUE : FALSE,
+                snap.Cas.KsBufferFrames,
+                snap.Cas.KsNotificationCount,
+                snap.Cas.KsPacketMode,
+                snap.Cas.KsFrameStrideBytes
+            );
 
             NuddcPacingInit(
                 &initPacing,
@@ -4962,6 +5005,7 @@ NuddcStreamStart(
     InterlockedExchange(&hot->DrainLine.TotalActiveUrbCount, 1);
     eng->RunningBiasActive = 1U;
 
+    WriteRelease(&DevCtx->StreamingEp0ControlCount, 0L);
     WriteRelease(&DevCtx->StreamState, NUDDC_STATE_RUNNING);
     if (hdr != NULL) {
         WriteRelease((volatile LONG*)&hdr->Consumer.StreamState, NUDDC_STATE_RUNNING);
@@ -4970,34 +5014,19 @@ NuddcStreamStart(
     /* Launch 2 rotating Feedback IN URBs (EP 0x81, Sparse 1-pkt or contiguous phase-aligned) */
     for (i = 0U; i < NUDDC_FB_URB_SLOTS; ++i) {
         NUDDC_FB_SUBMIT_PLAN fbPlan;
-        BOOLEAN              fbPrepared;
 
-        if (ReadAcquire(&DevCtx->StreamState) != NUDDC_STATE_RUNNING) {
-            BOOLEAN canTalk = (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
-                               ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
-            NuddcStreamStopAndDrain(DevCtx, canTalk, FALSE, FALSE, FALSE);
-            return STATUS_IO_DEVICE_ERROR;
-        }
-
-        fbPrepared = NuddcStreamStartPrepFbSlotLocked(DevCtx, i, &fbPlan);
-        if (!fbPrepared) {
-            BOOLEAN canTalk = (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
-                               ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
-            NUDDC_LOG_ERR("Initial Feedback URB %u prepare failed", i);
-            NuddcStreamStopAndDrain(DevCtx, canTalk, FALSE, FALSE, FALSE);
-            return STATUS_IO_DEVICE_ERROR;
+        if (ReadAcquire(&DevCtx->StreamState) != NUDDC_STATE_RUNNING ||
+            !NuddcStreamStartFbSlotLocked(DevCtx, i, &fbPlan)) {
+            NUDDC_LOG_ERR("Initial Feedback URB %u prepare/state failed", i);
+            goto FailStopAndDrain;
         }
 
         InterlockedIncrement(&hot->DrainLine.TotalActiveUrbCount);
         if (!NuddcDispatchPreparedFbSlot(&fbPlan, 0U)) {
-            BOOLEAN canTalk;
-            NuddcStreamStartRollbackFbSlotLocked(DevCtx, i);
+            (void)NuddcStreamStartFbSlotLocked(DevCtx, i, NULL);
             NuddcReleaseActiveUrbRef(hot);
             NUDDC_LOG_ERR("Initial Feedback URB %u submit failed", i);
-            canTalk = (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
-                       ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
-            NuddcStreamStopAndDrain(DevCtx, canTalk, FALSE, FALSE, FALSE);
-            return STATUS_IO_DEVICE_ERROR;
+            goto FailStopAndDrain;
         }
     }
 
@@ -5026,11 +5055,8 @@ NuddcStreamStart(
         NuddcReleaseActiveUrbRefs(hot, refsToRelease);
 
         if (!prepOk) {
-            BOOLEAN canTalk = (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
-                               ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
             NUDDC_LOG_ERR("Initial OUT URB batch prepare failed");
-            NuddcStreamStopAndDrain(DevCtx, canTalk, FALSE, FALSE, FALSE);
-            return STATUS_IO_DEVICE_ERROR;
+            goto FailStopAndDrain;
         }
 
         /* Dispatch all reserved OUT slots FIRST outside SpinLock; roll back ALL remaining on fail */
@@ -5044,16 +5070,12 @@ NuddcStreamStart(
             }
 
             if (aborted || !sent) {
-                BOOLEAN canTalk;
                 NuddcStreamStartRollbackOutBatchLocked(DevCtx, hdr, plans, i, planCount, chainedInvalid);
                 NuddcReleaseActiveUrbRefs(hot, planCount - i);
 
                 NUDDC_LOG_ERR("Initial OUT URB %u dispatch failed/aborted (aborted=%u)",
                     i, (unsigned)aborted);
-                canTalk = (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
-                           ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
-                NuddcStreamStopAndDrain(DevCtx, canTalk, FALSE, FALSE, FALSE);
-                return STATUS_IO_DEVICE_ERROR;
+                goto FailStopAndDrain;
             }
         }
 
@@ -5078,6 +5100,14 @@ NuddcStreamStart(
 
     return STATUS_SUCCESS;
 
+FailStopAndDrain:
+    {
+        BOOLEAN canTalk = (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
+                           ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
+        NuddcStreamStopAndDrain(DevCtx, canTalk, FALSE, FALSE, FALSE);
+    }
+    return STATUS_IO_DEVICE_ERROR;
+
 FailReturnAlt0:
     if (eng->PoolAllocated != 0U) {
         NuddcStreamFreePools(DevCtx);
@@ -5100,11 +5130,11 @@ NuddcStreamSetTelemetryLease(
 )
 {
     PAGED_CODE();
-
-    if (DevCtx == NULL || DevCtx->Hot == NULL || FileObject == NULL) {
-        return STATUS_INVALID_DEVICE_REQUEST;
-    }
-    return NuddcStreamSetTelemetryLeaseLocked(DevCtx, FileObject, Enable);
+    return NuddcStreamUpdateFileLeaseLocked(
+        DevCtx,
+        FileObject,
+        Enable ? NUDDC_LEASE_MODE_ACQUIRE : NUDDC_LEASE_MODE_RELEASE
+    );
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -5128,9 +5158,13 @@ NuddcStreamStopAndDrainInternal(
 
     PAGED_CODE();
 
-    /* 1. Pre-compute ~2 ms PCM C1 smoothstep fade length & Q30 step in PAGE, then transition to STOPPING under SpinLock */
+    /* 1. Pre-compute ~2 ms PCM C1 smoothstep fade length & Q30 step in PAGE (0 for DSD), then enter STOPPING */
     {
-        uint32_t fadeFrames  = (eng->SampleRateHz > 0U) ? ((eng->SampleRateHz * 2U) / 1000U) : 0U;
+        BOOLEAN  isPcm       = (eng->FormatTag != NUDDC_FMT_DSD_U32_BE &&
+                                eng->FormatTag != NUDDC_FMT_DSD_U32_LE) ? TRUE : FALSE;
+        uint32_t fadeFrames  = (isPcm && eng->SampleRateHz > 0U)
+                             ? ((eng->SampleRateHz * 2U) / 1000U)
+                             : 0U;
         uint32_t fadeStepQ30 = 0U;
         uint32_t drainMs     = 0U;
 
@@ -5139,13 +5173,14 @@ NuddcStreamStopAndDrainInternal(
         }
         if (fadeFrames > 0U) {
             fadeStepQ30 = NuddcSmoothstepCalcStepQ30(fadeFrames);
+            if (fadeStepQ30 == 0U) {
+                fadeFrames = 0U;
+            }
         }
         doGraceful = NuddcStreamStopBeginLocked(
             DevCtx,
             prevOwner,
-            ReturnToAlt0,
-            MarkErrorState,
-            GracefulPostroll,
+            (GracefulPostroll && ReturnToAlt0 && !MarkErrorState) ? TRUE : FALSE,
             ForSuspend,
             fadeFrames,
             fadeStepQ30,
@@ -5187,7 +5222,7 @@ NuddcStreamStopAndDrainInternal(
         drainedNaturally = (waitStatus == STATUS_SUCCESS) ? TRUE : FALSE;
 
         /* Stop any further post-roll submissions before fallback purge (or tidy up after drain) */
-        NuddcStreamStopClearPostrollLocked(DevCtx);
+        NuddcStreamStopActionLocked(DevCtx, NUDDC_STOP_ACTION_CLEAR_POSTROLL);
     }
 
     /*
@@ -5195,17 +5230,11 @@ NuddcStreamStopAndDrainInternal(
      *    (skipped completely when graceful post-roll drained all URBs naturally!).
      */
     if (!drainedNaturally) {
-        if (DevCtx->OutIsochPipe != NULL) {
-            WdfIoTargetPurge(
-                WdfUsbTargetPipeGetIoTarget(DevCtx->OutIsochPipe),
-                WdfIoTargetPurgeIoAndWait
-            );
+        if (DevCtx->OutIoTarget != NULL) {
+            WdfIoTargetPurge(DevCtx->OutIoTarget, WdfIoTargetPurgeIoAndWait);
         }
-        if (DevCtx->FbIsochPipe != NULL) {
-            WdfIoTargetPurge(
-                WdfUsbTargetPipeGetIoTarget(DevCtx->FbIsochPipe),
-                WdfIoTargetPurgeIoAndWait
-            );
+        if (DevCtx->FbIoTarget != NULL) {
+            WdfIoTargetPurge(DevCtx->FbIoTarget, WdfIoTargetPurgeIoAndWait);
         }
 
         if (eng->RunningBiasActive != 0U) {
@@ -5232,7 +5261,7 @@ NuddcStreamStopAndDrainInternal(
 
     /* Flush final converged crystal ppm into cold DevCtx tail once on clean stop */
     if (!MarkErrorState && ReadAcquire(&DevCtx->HardwarePresent) != 0) {
-        NuddcStreamStopFlushPpmCacheLocked(DevCtx);
+        NuddcStreamStopActionLocked(DevCtx, NUDDC_STOP_ACTION_FLUSH_PPM);
     }
 
     /*
@@ -5274,7 +5303,7 @@ NuddcStreamStopAndDrainInternal(
      *    restore unclamped RequestedPrerollMs / idle tuning.
      */
     if (prevOwner == NUDDC_OWNER_WASAPI) {
-        NuddcStreamStopRestoreWasapiIdleLocked(DevCtx);
+        NuddcStreamStopActionLocked(DevCtx, NUDDC_STOP_ACTION_RESTORE_WASAPI);
     }
     WriteRelease(&DevCtx->ActiveStreamOwner, NUDDC_OWNER_NONE);
     if (prevOwner == NUDDC_OWNER_WASAPI) {
@@ -5362,10 +5391,8 @@ NuddcStreamSuspendAndDrain(
 
 typedef struct _NUDDC_LIVE_TUNING_COMMIT_OUT {
     PKEVENT WakeEvent;
-    LONG    StreamState;
     uint8_t FbSparseActive;
     uint8_t FbSparseFallback;
-    uint8_t ActiveZeroCopyAllowed;
     uint8_t ChainedMdlFallback;
     uint8_t PpmCacheHit;
     uint8_t CrystalLocked;
@@ -5373,119 +5400,80 @@ typedef struct _NUDDC_LIVE_TUNING_COMMIT_OUT {
     uint8_t TelemLeaseActive;
 } NUDDC_LIVE_TUNING_COMMIT_OUT;
 
-#pragma optimize("s", on)
-static __declspec(noinline) BOOLEAN
+/* Precomputed live-tuning transition bits (computed in PAGE, applied under SpinLock in .text) */
+#define NUDDC_LT_RESET_EXPLICIT         0x0001U
+#define NUDDC_LT_RESET_FB_SEED          0x0002U
+#define NUDDC_LT_RESET_FB_WINDOW        0x0004U
+#define NUDDC_LT_DISABLE_SPARSE_MODE    0x0008U
+#define NUDDC_LT_DISABLE_SPARSE_REQ     0x0010U
+#define NUDDC_LT_CLEAR_SPARSE_FALLBACK  0x0020U
+#define NUDDC_LT_CLEAR_CHAINED_FALLBACK 0x0040U
+#define NUDDC_LT_RAMP_UP                0x0080U
+#define NUDDC_LT_RAMP_DOWN              0x0100U
+#define NUDDC_LT_CLEAR_CRYSTAL          0x0200U
+#define NUDDC_LT_WAKE_ASIO              0x0400U
+
+static __declspec(noinline) __declspec(safebuffers) BOOLEAN
 NuddcStreamLiveTuningCommitLocked(
     _In_    PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_    const NUDDC_LIVE_TUNING_SNAPSHOT* ExpectedSnap,
     _Inout_ NUDDC_TUNING_PARAMS* Updated,
     _In_    uint16_t NewRequestedPrerollMs,
+    _In_    uint16_t TransFlags,
     _In_    int64_t NewMaxRateDot16_48,
-    _Out_   NUDDC_LIVE_TUNING_COMMIT_OUT* Out
+    _Inout_ NUDDC_LIVE_TUNING_COMMIT_OUT* Out
 )
 {
-    PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
-    PNUDDC_STREAM_ENGINE eng = &hot->Engine;
-    LONG                 curStreamState;
-    LONG                 curOwner;
-    uint32_t             curRateHz;
-    uint8_t              curWasapiBuf;
-    uint8_t              curKsStride;
-    uint32_t             prevEffUrbMs;
-    uint32_t             prevEffQueue;
-    uint32_t             prevEffK;
-    uint32_t             prevFilterMode;
-    uint32_t             prevAsioCpu;
-    uint32_t             prevSimdMode;
-    uint16_t             prevExtReq;
-    uint16_t             newExtReq;
-    KIRQL                oldIrql;
-
-    RtlZeroMemory(Out, sizeof(*Out));
-    Out->ActiveZeroCopyAllowed = 1U;
+    PNUDDC_HOT_RUNTIME         hot = DevCtx->Hot;
+    PNUDDC_STREAM_ENGINE       eng = &hot->Engine;
+    NUDDC_LIVE_TUNING_CAS_META curCas;
+    LONG                       curOwner;
+    KIRQL                      oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
 
-    curOwner       = ReadAcquire(&DevCtx->ActiveStreamOwner);
-    curStreamState = ReadAcquire(&DevCtx->StreamState);
-    curRateHz      = (eng->SampleRateHz != 0U) ? eng->SampleRateHz : 44100U;
-    curWasapiBuf   = (curOwner == NUDDC_OWNER_WASAPI &&
-                      DevCtx->Ks.BufferAttached != 0U &&
-                      DevCtx->Ks.BufferFrames > 0U) ? 1U : 0U;
-    curKsStride    = (DevCtx->Ks.BufferAttached != 0U && DevCtx->Ks.FrameStrideBytes != 0U)
-                   ? DevCtx->Ks.FrameStrideBytes
-                   : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
+    curOwner = ReadAcquire(&DevCtx->ActiveStreamOwner);
+    NuddcFillLiveTuningCasLocked(DevCtx, &curCas);
 
-    if (eng->ActiveTuning.TuningGeneration != ExpectedSnap->ActiveTuning.TuningGeneration ||
-        curStreamState != ExpectedSnap->StreamState ||
-        eng->RequestedPrerollMs != ExpectedSnap->RequestedPrerollMs ||
-        eng->ActiveTuning.ClampedFlags != ExpectedSnap->ActiveTuning.ClampedFlags ||
-        curRateHz != ExpectedSnap->RateHz ||
-        curWasapiBuf != ExpectedSnap->IsWasapiWithBuf ||
-        (curWasapiBuf != 0U &&
-         (DevCtx->Ks.BufferFrames != ExpectedSnap->KsBufferFrames ||
-          DevCtx->Ks.NotificationCount != ExpectedSnap->KsNotificationCount ||
-          NuddcKsIsPacketModeLocked(DevCtx) != ExpectedSnap->KsPacketMode ||
-          curKsStride != ExpectedSnap->KsFrameStrideBytes)) ||
-        eng->PoolAllocated != ExpectedSnap->PoolAllocated ||
-        eng->PoolMaxUrbMs != ExpectedSnap->PoolMaxUrbMs ||
-        eng->PoolOutSlots != ExpectedSnap->PoolOutSlots ||
-        eng->PoolMaxFbUrbMs != ExpectedSnap->PoolMaxFbUrbMs) {
+    if (!NuddcMemEqualCold(&eng->ActiveTuning, &ExpectedSnap->ActiveTuning, sizeof(NUDDC_TUNING_PARAMS)) ||
+        !NuddcMemEqualCold(&curCas, &ExpectedSnap->Cas, sizeof(curCas))) {
         KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
         return FALSE;
     }
 
-    prevEffUrbMs   = eng->ActiveTuning.EffectiveUrbMs;
-    prevEffQueue   = eng->ActiveTuning.EffectiveQueueCount;
-    prevEffK       = eng->ActiveTuning.EffectiveIirShiftK;
-    prevFilterMode = eng->ActiveTuning.FeedbackFilterMode;
-    prevAsioCpu    = eng->ActiveTuning.TargetAsioCpuIndex;
-    prevSimdMode   = eng->ActiveTuning.AsioSimdMode;
-    prevExtReq     = (uint16_t)(eng->ActiveTuning.ExtFlags & NUDDC_EXT_REQ_LIVE_MASK);
-
     eng->RequestedPrerollMs   = NewRequestedPrerollMs;
     Updated->TuningGeneration = eng->ActiveTuning.TuningGeneration + 1U;
     Updated->ExtFlags         = (uint16_t)(Updated->ExtFlags & NUDDC_EXT_REQ_LIVE_MASK);
-    newExtReq                 = Updated->ExtFlags;
 
-    if (eng->ActiveTuning.StartMode == NUDDC_START_ASAP &&
-        Updated->StartMode == NUDDC_START_EXPLICIT_FRAME) {
+    if ((TransFlags & NUDDC_LT_RESET_EXPLICIT) != 0U) {
         eng->ExplicitFrameSeeded = 0U;
         eng->OutFrameEverSeeded  = 0U;
-        eng->FbFrameSeeded       = 0U;
     }
-    if (eng->ActiveTuning.FbPhaseAlign == 0U && Updated->FbPhaseAlign != 0U) {
-        eng->FbFrameSeeded = 0U;
-    }
-    if (Updated->EffectiveUrbMs != prevEffUrbMs ||
-        ((newExtReq ^ prevExtReq) & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U ||
-        (eng->FbSparseActive != 0U &&
-         (Updated->StartMode != NUDDC_START_EXPLICIT_FRAME ||
-          Updated->FbPhaseAlign == 0U))) {
-        eng->FbFrameSeeded          = 0U;
+    if ((TransFlags & NUDDC_LT_RESET_FB_WINDOW) != 0U ||
+        (eng->FbSparseActive != 0U && (TransFlags & NUDDC_LT_DISABLE_SPARSE_MODE) != 0U)) {
+        TransFlags |= NUDDC_LT_RESET_FB_SEED;
         eng->FbWindowMsAccum        = 0U;
         eng->FbWindowHasValid       = 0U;
         eng->FbContigConsecEmptyWin = 0U;
     }
-    if ((prevExtReq & NUDDC_EXT_REQ_FB_SPARSE_1PKT) == 0U &&
-        (newExtReq & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U) {
+    if ((TransFlags & NUDDC_LT_RESET_FB_SEED) != 0U) {
+        eng->FbFrameSeeded = 0U;
+    }
+    if ((TransFlags & NUDDC_LT_CLEAR_SPARSE_FALLBACK) != 0U) {
         eng->FbSparseFallbackLatched = 0U;
         eng->FbSparseConsecZeroLen   = 0U;
     }
-    if ((newExtReq & NUDDC_EXT_REQ_FB_SPARSE_1PKT) == 0U ||
-        Updated->StartMode != NUDDC_START_EXPLICIT_FRAME ||
-        Updated->FbPhaseAlign == 0U) {
+    if ((TransFlags & (NUDDC_LT_DISABLE_SPARSE_MODE | NUDDC_LT_DISABLE_SPARSE_REQ)) != 0U) {
         eng->FbSparseActive = 0U;
     }
-    if ((prevExtReq & NUDDC_EXT_REQ_CHAINED_MDL) == 0U &&
-        (newExtReq & NUDDC_EXT_REQ_CHAINED_MDL) != 0U) {
+    if ((TransFlags & NUDDC_LT_CLEAR_CHAINED_FALLBACK) != 0U) {
         eng->ChainedMdlFallbackLatched = 0U;
     }
 
-    if (curOwner == NUDDC_OWNER_ASIO && curStreamState == NUDDC_STATE_RUNNING) {
-        if (Updated->EffectiveUrbMs > prevEffUrbMs) {
+    if (curOwner == NUDDC_OWNER_ASIO && curCas.StreamState == NUDDC_STATE_RUNNING) {
+        if ((TransFlags & NUDDC_LT_RAMP_UP) != 0U) {
             eng->AsioUrbRampHoldCount = 64U;
-        } else if (Updated->EffectiveUrbMs < prevEffUrbMs) {
+        } else if ((TransFlags & NUDDC_LT_RAMP_DOWN) != 0U) {
             eng->AsioUrbRampHoldCount = 0U;
         }
     } else {
@@ -5494,8 +5482,7 @@ NuddcStreamLiveTuningCommitLocked(
 
     eng->Pacing.CaptureFramesConfig = Updated->FeedbackCaptureFrames;
     eng->Pacing.MaxRateDot16_48     = NewMaxRateDot16_48;
-    if (Updated->EffectiveIirShiftK != prevEffK ||
-        Updated->FeedbackFilterMode != prevFilterMode) {
+    if ((TransFlags & NUDDC_LT_CLEAR_CRYSTAL) != 0U) {
         NuddcPacingClearCrystalLock(&eng->Pacing);
         eng->Pacing.EffectiveActiveShiftK = (uint8_t)Updated->EffectiveIirShiftK;
     } else if (eng->Pacing.RateDot16_48 > NewMaxRateDot16_48) {
@@ -5504,12 +5491,10 @@ NuddcStreamLiveTuningCommitLocked(
         eng->Pacing.RateDot16_48 = -NewMaxRateDot16_48;
     }
 
-    eng->ActiveTuning          = *Updated;
+    NuddcCopyStructCold(&eng->ActiveTuning, Updated, sizeof(*Updated));
     NuddcRefreshEffectiveTelemLocked(eng);
-    Out->StreamState           = curStreamState;
     Out->FbSparseActive        = eng->FbSparseActive;
     Out->FbSparseFallback      = eng->FbSparseFallbackLatched;
-    Out->ActiveZeroCopyAllowed = (curWasapiBuf != 0U && curKsStride != NUDDC_FRAME_STRIDE_BYTES) ? 0U : 1U;
     Out->ChainedMdlFallback    = eng->ChainedMdlFallbackLatched;
     Out->PpmCacheHit           = eng->PpmCacheHit;
     Out->CrystalLocked         = eng->Pacing.CrystalLocked;
@@ -5519,13 +5504,9 @@ NuddcStreamLiveTuningCommitLocked(
     NuddcPublishTuningToShmLocked(DevCtx, TRUE);
 
     if (curOwner == NUDDC_OWNER_ASIO &&
-        curStreamState == NUDDC_STATE_RUNNING &&
+        curCas.StreamState == NUDDC_STATE_RUNNING &&
         DevCtx->Shm.NotifyEvent != NULL &&
-        (Updated->EffectiveUrbMs != prevEffUrbMs ||
-         Updated->EffectiveQueueCount != prevEffQueue ||
-         Updated->AsioSimdMode != prevSimdMode ||
-         ((newExtReq ^ prevExtReq) & NUDDC_EXT_REQ_BATCH_MASK) != 0U ||
-         Updated->TargetAsioCpuIndex != prevAsioCpu)) {
+        (TransFlags & NUDDC_LT_WAKE_ASIO) != 0U) {
         Out->WakeEvent = DevCtx->Shm.NotifyEvent;
         ObReferenceObject(Out->WakeEvent);
         eng->LastNotifiedWriteIdx  = ~0ULL;
@@ -5535,7 +5516,6 @@ NuddcStreamLiveTuningCommitLocked(
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
     return TRUE;
 }
-#pragma optimize("", on)
 
 _IRQL_requires_(PASSIVE_LEVEL)
 void
@@ -5557,12 +5537,12 @@ NuddcStreamReclampIdleTuning(
 
         NuddcStreamLiveTuningSnapshotLocked(DevCtx, &snap);
         clamped = snap.ActiveTuning;
-        clamped.RateChangePrerollMs = snap.RequestedPrerollMs;
-        NuddcKernelTuningApplyClamp(&clamped, snap.RateHz);
+        clamped.RateChangePrerollMs = snap.Cas.RequestedPrerollMs;
+        NuddcKernelTuningApplyClamp(&clamped, snap.Cas.RateHz);
         if (PublishToAsioShm &&
             DevCtx->Shm.FormatConfigured &&
             DevCtx->Shm.ConfiguredRateHz != 0U &&
-            DevCtx->Shm.ConfiguredRateHz != snap.RateHz) {
+            DevCtx->Shm.ConfiguredRateHz != snap.Cas.RateHz) {
             NUDDC_TUNING_PARAMS asioClamped = clamped;
             NuddcKernelTuningApplyClamp(&asioClamped, DevCtx->Shm.ConfiguredRateHz);
             asioUrbOverride   = asioClamped.EffectiveUrbMs;
@@ -5585,11 +5565,11 @@ NuddcStreamReclampIdleTuning(
     }
 }
 
-/* PAGE helper: compose ExtFlags (user request bits + live driver status bits) outside SpinLock */
+/* PAGE helper: apply live Sparse FB effective flag and compose ExtFlags outside SpinLock */
 _IRQL_requires_(PASSIVE_LEVEL)
-static uint16_t
-NuddcComposeExtStatusFlags(
-    _In_ const NUDDC_TUNING_PARAMS* Tuning,
+static void
+NuddcFinalizeTuningStatusForUser(
+    _Inout_ NUDDC_TUNING_PARAMS* Tuning,
     _In_ BOOLEAN ChainedMdlsSupported,
     _In_ LONG StreamState,
     _In_ uint8_t FbSparseActive,
@@ -5606,6 +5586,11 @@ NuddcComposeExtStatusFlags(
     uint16_t st  = 0U;
 
     PAGED_CODE();
+
+    NuddcTuningApplySparseFbEffective(
+        Tuning,
+        (StreamState == NUDDC_STATE_RUNNING && FbSparseActive != 0U) ? 1U : 0U
+    );
 
     /* Report FB_SPARSE_ACTIVE strictly from live runtime eng->FbSparseActive while RUNNING */
     if (StreamState == NUDDC_STATE_RUNNING &&
@@ -5642,8 +5627,10 @@ NuddcComposeExtStatusFlags(
         st |= NUDDC_EXT_STAT_TELEM_LEASE_ACTIVE;
     }
 
-    return (uint16_t)(req | st);
+    Tuning->ExtFlags = (uint16_t)(req | st);
 }
+
+static const UNICODE_STRING kValPersistedTuningV1 = RTL_CONSTANT_STRING(L"PersistedTuningV1");
 
 _IRQL_requires_(PASSIVE_LEVEL)
 static BOOLEAN
@@ -5656,14 +5643,12 @@ NuddcQueryPersistedBlobFromKey(
     ULONG    valType = 0UL;
     NTSTATUS status;
 
-    DECLARE_CONST_UNICODE_STRING(valName, L"PersistedTuningV1");
-
     PAGED_CODE();
 
     RtlZeroMemory(OutBlob, sizeof(*OutBlob));
     status = WdfRegistryQueryValue(
         Key,
-        &valName,
+        &kValPersistedTuningV1,
         sizeof(*OutBlob),
         OutBlob,
         &valLen,
@@ -5682,18 +5667,84 @@ NuddcAssignPersistedBlobToKey(
     NUDDC_PERSISTED_TUNING_V1 copy = *Blob;
     NTSTATUS                  status;
 
-    DECLARE_CONST_UNICODE_STRING(valName, L"PersistedTuningV1");
-
     PAGED_CODE();
 
     status = WdfRegistryAssignValue(
         Key,
-        &valName,
+        &kValPersistedTuningV1,
         REG_BINARY,
         sizeof(copy),
         &copy
     );
     return NT_SUCCESS(status) ? TRUE : FALSE;
+}
+
+/* Single PAGE unpack helper (avoids 3x FORCEINLINE NuddcTuningUnpackPersistedV1 expansion) */
+_IRQL_requires_(PASSIVE_LEVEL)
+_Success_(return != FALSE)
+static BOOLEAN
+NuddcTryLoadPersistedFromKey(
+    _In_  WDFKEY Key,
+    _Out_ NUDDC_TUNING_PARAMS* OutLoaded,
+    _Out_ uint16_t* OutPreroll
+)
+{
+    NUDDC_PERSISTED_TUNING_V1 blob;
+
+    PAGED_CODE();
+
+    if (!NuddcQueryPersistedBlobFromKey(Key, &blob)) {
+        return FALSE;
+    }
+    RtlZeroMemory(OutLoaded, sizeof(*OutLoaded));
+    if (NuddcTuningUnpackPersistedV1(&blob, sizeof(blob), 44100U, OutLoaded, OutPreroll) != 0) {
+        return TRUE;
+    }
+    NUDDC_LOG_WARN("Ignored invalid/corrupt PersistedTuningV1 blob");
+    return FALSE;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcTrySavePersistedToDeviceKey(
+    _In_    WDFDEVICE Device,
+    _In_    ULONG DeviceInstanceKeyType,
+    _In_    const NUDDC_PERSISTED_TUNING_V1* Blob,
+    _Inout_ PBOOLEAN InOutAnySaved
+)
+{
+    WDFKEY   hKey = NULL;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    status = WdfDeviceOpenRegistryKey(
+        Device,
+        DeviceInstanceKeyType,
+        KEY_SET_VALUE,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &hKey
+    );
+    if (NT_SUCCESS(status)) {
+        if (NuddcAssignPersistedBlobToKey(hKey, Blob)) {
+            *InOutAnySaved = TRUE;
+        }
+        WdfRegistryClose(hKey);
+    }
+}
+
+/* Single PAGE wrapper avoiding 3x FORCEINLINE NuddcTuningPackPersistedV1 FNV-1a expansion */
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+NuddcKernelPackPersistedV1(
+    _In_  const NUDDC_TUNING_PARAMS* Src,
+    _In_  uint16_t RequestedPrerollMs,
+    _Out_ NUDDC_PERSISTED_TUNING_V1* OutBlob
+)
+{
+    PAGED_CODE();
+    RtlZeroMemory(OutBlob, sizeof(*OutBlob));
+    NuddcTuningPackPersistedV1(Src, RequestedPrerollMs, OutBlob);
 }
 
 /*
@@ -5710,12 +5761,13 @@ NuddcStreamLoadPersistedTuning(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
 )
 {
-    WDFKEY                    hKey     = NULL;
-    NUDDC_PERSISTED_TUNING_V1 blob;
-    NUDDC_TUNING_PARAMS       loaded;
-    uint16_t                  loadedPreroll = 0U;
-    BOOLEAN                   loadedOk      = FALSE;
-    NTSTATUS                  status;
+    static const ULONG  kDevKeyTypes[2] = { PLUGPLAY_REGKEY_DEVICE, PLUGPLAY_REGKEY_DRIVER };
+    WDFKEY              hKey          = NULL;
+    NUDDC_TUNING_PARAMS loaded;
+    uint16_t            loadedPreroll = 0U;
+    BOOLEAN             loadedOk      = FALSE;
+    NTSTATUS            status;
+    uint32_t            k;
 
     PAGED_CODE();
 
@@ -5723,7 +5775,6 @@ NuddcStreamLoadPersistedTuning(
         return;
     }
 
-    RtlZeroMemory(&blob, sizeof(blob));
     RtlZeroMemory(&loaded, sizeof(loaded));
 
     /* 1. Primary: driver-wide persistent state key (KMDF 1.25+, survives USB port swaps
@@ -5735,61 +5786,23 @@ NuddcStreamLoadPersistedTuning(
         &hKey
     );
     if (NT_SUCCESS(status)) {
-        if (NuddcQueryPersistedBlobFromKey(hKey, &blob)) {
-            RtlZeroMemory(&loaded, sizeof(loaded));
-            if (NuddcTuningUnpackPersistedV1(&blob, sizeof(blob), 44100U, &loaded, &loadedPreroll) != 0) {
-                loadedOk = TRUE;
-            } else {
-                NUDDC_LOG_WARN("Ignored invalid/corrupt PersistedTuningV1 in driver state key");
-            }
-        }
+        loadedOk = NuddcTryLoadPersistedFromKey(hKey, &loaded, &loadedPreroll);
         WdfRegistryClose(hKey);
-        hKey = NULL;
     }
 
-    /* 2. Fallback 1: device instance hardware key (PLUGPLAY_REGKEY_DEVICE; seamless upgrade) */
-    if (!loadedOk) {
+    /* 2. Fallbacks: PLUGPLAY_REGKEY_DEVICE (seamless upgrade) -> PLUGPLAY_REGKEY_DRIVER */
+    for (k = 0U; !loadedOk && k < ARRAYSIZE(kDevKeyTypes); ++k) {
+        hKey   = NULL;
         status = WdfDeviceOpenRegistryKey(
             DevCtx->Device,
-            PLUGPLAY_REGKEY_DEVICE,
+            kDevKeyTypes[k],
             KEY_READ,
             WDF_NO_OBJECT_ATTRIBUTES,
             &hKey
         );
         if (NT_SUCCESS(status)) {
-            if (NuddcQueryPersistedBlobFromKey(hKey, &blob)) {
-                RtlZeroMemory(&loaded, sizeof(loaded));
-                if (NuddcTuningUnpackPersistedV1(&blob, sizeof(blob), 44100U, &loaded, &loadedPreroll) != 0) {
-                    loadedOk = TRUE;
-                } else {
-                    NUDDC_LOG_WARN("Ignored invalid/corrupt PersistedTuningV1 in DEVICE key");
-                }
-            }
+            loadedOk = NuddcTryLoadPersistedFromKey(hKey, &loaded, &loadedPreroll);
             WdfRegistryClose(hKey);
-            hKey = NULL;
-        }
-    }
-
-    /* 3. Fallback 2: driver software key (PLUGPLAY_REGKEY_DRIVER) */
-    if (!loadedOk) {
-        status = WdfDeviceOpenRegistryKey(
-            DevCtx->Device,
-            PLUGPLAY_REGKEY_DRIVER,
-            KEY_READ,
-            WDF_NO_OBJECT_ATTRIBUTES,
-            &hKey
-        );
-        if (NT_SUCCESS(status)) {
-            if (NuddcQueryPersistedBlobFromKey(hKey, &blob)) {
-                RtlZeroMemory(&loaded, sizeof(loaded));
-                if (NuddcTuningUnpackPersistedV1(&blob, sizeof(blob), 44100U, &loaded, &loadedPreroll) != 0) {
-                    loadedOk = TRUE;
-                } else {
-                    NUDDC_LOG_WARN("Ignored invalid/corrupt PersistedTuningV1 in DRIVER key");
-                }
-            }
-            WdfRegistryClose(hKey);
-            hKey = NULL;
         }
     }
 
@@ -5797,23 +5810,18 @@ NuddcStreamLoadPersistedTuning(
         DevCtx->Hot->Engine.ActiveTuning       = loaded;
         DevCtx->Hot->Engine.RequestedPrerollMs = loadedPreroll;
         NuddcRefreshEffectiveTelemLocked(&DevCtx->Hot->Engine);
-        NuddcTuningPackPersistedV1(&loaded, loadedPreroll, &DevCtx->LastPersistedBlob);
-        DevCtx->HasPersistedBlob = TRUE;
         NUDDC_LOG_INFO("Loaded persisted tuning V1 (URB=%u Q=%u K=%u Simd=%u Preroll=%u Ext=0x%04X)",
             loaded.UrbMs, loaded.UrbQueueCount, loaded.FeedbackIirShiftK,
             loaded.AsioSimdMode, (unsigned)loadedPreroll, (unsigned)loaded.ExtFlags);
-    } else {
-        /*
-         * Seed LastPersistedBlob from initial defaults when no persisted blob exists so
-         * telemetry-only SET_TUNING_LIVE never writes PersistedTuningV1 or bumps boot Gen to 2.
-         */
-        NuddcTuningPackPersistedV1(
-            &DevCtx->Hot->Engine.ActiveTuning,
-            DevCtx->Hot->Engine.RequestedPrerollMs,
-            &DevCtx->LastPersistedBlob
-        );
-        DevCtx->HasPersistedBlob = TRUE;
     }
+
+    /* Seed LastPersistedBlob from active (loaded or default) state so telemetry-only writes skip I/O */
+    NuddcKernelPackPersistedV1(
+        &DevCtx->Hot->Engine.ActiveTuning,
+        DevCtx->Hot->Engine.RequestedPrerollMs,
+        &DevCtx->LastPersistedBlob
+    );
+    DevCtx->HasPersistedBlob = TRUE;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -5824,7 +5832,7 @@ NuddcStreamPersistTuningIfChanged(
 {
     NUDDC_LIVE_TUNING_SNAPSHOT snap;
     NUDDC_PERSISTED_TUNING_V1  blob;
-    WDFKEY                     hKey = NULL;
+    WDFKEY                     hKey     = NULL;
     NTSTATUS                   status;
     BOOLEAN                    anySaved = FALSE;
 
@@ -5838,46 +5846,13 @@ NuddcStreamPersistTuningIfChanged(
 
     /* Re-snapshot latest committed ActiveTuning under PersistLock so concurrent callers never regress */
     NuddcStreamLiveTuningSnapshotLocked(DevCtx, &snap);
-    RtlZeroMemory(&blob, sizeof(blob));
-    NuddcTuningPackPersistedV1(&snap.ActiveTuning, snap.RequestedPrerollMs, &blob);
+    NuddcKernelPackPersistedV1(&snap.ActiveTuning, snap.Cas.RequestedPrerollMs, &blob);
 
     if (!DevCtx->HasPersistedBlob ||
         RtlCompareMemory(&DevCtx->LastPersistedBlob, &blob, sizeof(blob)) != sizeof(blob)) {
-        /* 1. Primary device hardware key */
-        status = WdfDeviceOpenRegistryKey(
-            DevCtx->Device,
-            PLUGPLAY_REGKEY_DEVICE,
-            KEY_SET_VALUE,
-            WDF_NO_OBJECT_ATTRIBUTES,
-            &hKey
-        );
-        if (NT_SUCCESS(status)) {
-            if (NuddcAssignPersistedBlobToKey(hKey, &blob)) {
-                anySaved = TRUE;
-            } else {
-                NUDDC_LOG_WARN("WdfRegistryAssignValue(DEVICE\\PersistedTuningV1) failed");
-            }
-            WdfRegistryClose(hKey);
-            hKey = NULL;
-        } else {
-            NUDDC_LOG_WARN("WdfDeviceOpenRegistryKey(DEVICE, KEY_SET_VALUE) failed: 0x%08X", status);
-        }
-
-        /* 2. Mirror to driver software key (PLUGPLAY_REGKEY_DRIVER) */
-        status = WdfDeviceOpenRegistryKey(
-            DevCtx->Device,
-            PLUGPLAY_REGKEY_DRIVER,
-            KEY_SET_VALUE,
-            WDF_NO_OBJECT_ATTRIBUTES,
-            &hKey
-        );
-        if (NT_SUCCESS(status)) {
-            if (NuddcAssignPersistedBlobToKey(hKey, &blob)) {
-                anySaved = TRUE;
-            }
-            WdfRegistryClose(hKey);
-            hKey = NULL;
-        }
+        /* 1 & 2. Device hardware key + driver software key mirror */
+        NuddcTrySavePersistedToDeviceKey(DevCtx->Device, PLUGPLAY_REGKEY_DEVICE, &blob, &anySaved);
+        NuddcTrySavePersistedToDeviceKey(DevCtx->Device, PLUGPLAY_REGKEY_DRIVER, &blob, &anySaved);
 
         /* 3. Mirror to driver-wide persistent state key (survives USB port swaps) */
         status = WdfDriverOpenPersistentStateRegistryKey(
@@ -5891,7 +5866,6 @@ NuddcStreamPersistTuningIfChanged(
                 anySaved = TRUE;
             }
             WdfRegistryClose(hKey);
-            hKey = NULL;
         }
 
         if (anySaved) {
@@ -5913,6 +5887,7 @@ NuddcStreamApplyLiveTuning(
 {
     NUDDC_TUNING_PARAMS          updated;
     NUDDC_LIVE_TUNING_COMMIT_OUT commitOut;
+    NUDDC_LIVE_TUNING_SNAPSHOT   snap;
     BOOLEAN                      explicitPreroll;
     BOOLEAN                      committed = FALSE;
     uint32_t                     attempt;
@@ -5922,10 +5897,9 @@ NuddcStreamApplyLiveTuning(
     explicitPreroll = ((Requested->ExtFlags & NUDDC_EXT_REQ_PREROLL_EXPLICIT) != 0U) ? TRUE : FALSE;
     RtlZeroMemory(&updated, sizeof(updated));
     RtlZeroMemory(&commitOut, sizeof(commitOut));
-    commitOut.ActiveZeroCopyAllowed = 1U;
+    RtlZeroMemory(&snap, sizeof(snap));
 
     for (attempt = 0U; attempt < 16U; ++attempt) {
-        NUDDC_LIVE_TUNING_SNAPSHOT snap;
         uint16_t                   reqPreroll;
         uint16_t                   newRequestedPreroll;
 
@@ -5942,51 +5916,37 @@ NuddcStreamApplyLiveTuning(
         /* Preserve RequestedPrerollMs on GET_STATS RMW echoes while WASAPI Shared clamps preroll */
         if (explicitPreroll) {
             newRequestedPreroll = reqPreroll;
-        } else if (snap.IsWasapiWithBuf != 0U &&
+        } else if (snap.Cas.IsWasapiWithBuf != 0U &&
                    (snap.ActiveTuning.ClampedFlags & NUDDC_CLAMP_PREROLL_MS) != 0U &&
                    reqPreroll == snap.ActiveTuning.RateChangePrerollMs) {
-            updated.RateChangePrerollMs = snap.RequestedPrerollMs;
-            newRequestedPreroll         = snap.RequestedPrerollMs;
+            updated.RateChangePrerollMs = snap.Cas.RequestedPrerollMs;
+            newRequestedPreroll         = snap.Cas.RequestedPrerollMs;
         } else {
             newRequestedPreroll = reqPreroll;
         }
 
-        if (snap.IsWasapiWithBuf != 0U) {
-            uint32_t effPacketMode = (uint32_t)snap.KsPacketMode;
-            if (effPacketMode == 0U &&
-                snap.KsNotificationCount >= 2U &&
-                snap.RateHz > 0U &&
-                snap.KsBufferFrames > 0U) {
-                uint32_t periodFrames  = snap.KsBufferFrames / snap.KsNotificationCount;
-                uint32_t periodMsRound = NuddcCalcWasapiPeriodMsRound(snap.RateHz, periodFrames);
-                if (periodMsRound == 10U) {
-                    effPacketMode = 1U;
-                }
-            }
-            NuddcKernelTuningApplyClampForWasapi(
-                &updated,
-                snap.RateHz,
-                snap.KsBufferFrames,
-                snap.KsNotificationCount,
-                effPacketMode
-            );
-            NuddcKernelTuningApplyZeroCopyStrideClamp(&updated, snap.KsFrameStrideBytes);
-        } else {
-            NuddcKernelTuningApplyClamp(&updated, snap.RateHz);
-        }
+        NuddcKernelClampTuningForSession(
+            &updated,
+            snap.Cas.RateHz,
+            (snap.Cas.IsWasapiWithBuf != 0U) ? TRUE : FALSE,
+            snap.Cas.KsBufferFrames,
+            snap.Cas.KsNotificationCount,
+            snap.Cas.KsPacketMode,
+            snap.Cas.KsFrameStrideBytes
+        );
 
-        if (snap.PoolAllocated != 0U &&
-            (snap.StreamState == NUDDC_STATE_RUNNING || snap.StreamState == NUDDC_STATE_STOPPING)) {
-            if (snap.PoolMaxUrbMs > 0U && updated.EffectiveUrbMs > (uint32_t)snap.PoolMaxUrbMs) {
-                updated.EffectiveUrbMs = (uint32_t)snap.PoolMaxUrbMs;
+        if (snap.Cas.PoolAllocated != 0U &&
+            (snap.Cas.StreamState == NUDDC_STATE_RUNNING || snap.Cas.StreamState == NUDDC_STATE_STOPPING)) {
+            if (snap.Cas.PoolMaxUrbMs > 0U && updated.EffectiveUrbMs > (uint32_t)snap.Cas.PoolMaxUrbMs) {
+                updated.EffectiveUrbMs = (uint32_t)snap.Cas.PoolMaxUrbMs;
                 updated.ClampedFlags  |= NUDDC_CLAMP_URB_MS;
             }
-            if (snap.PoolOutSlots > 0U && updated.EffectiveQueueCount > (uint32_t)snap.PoolOutSlots) {
-                updated.EffectiveQueueCount = (uint32_t)snap.PoolOutSlots;
+            if (snap.Cas.PoolOutSlots > 0U && updated.EffectiveQueueCount > (uint32_t)snap.Cas.PoolOutSlots) {
+                updated.EffectiveQueueCount = (uint32_t)snap.Cas.PoolOutSlots;
                 updated.ClampedFlags       |= NUDDC_CLAMP_QUEUE_COUNT;
             }
-            if (snap.PoolMaxFbUrbMs > 0U && updated.EffectiveFbUrbMs > (uint32_t)snap.PoolMaxFbUrbMs) {
-                updated.EffectiveFbUrbMs = (uint32_t)snap.PoolMaxFbUrbMs;
+            if (snap.Cas.PoolMaxFbUrbMs > 0U && updated.EffectiveFbUrbMs > (uint32_t)snap.Cas.PoolMaxFbUrbMs) {
+                updated.EffectiveFbUrbMs = (uint32_t)snap.Cas.PoolMaxFbUrbMs;
                 updated.ClampedFlags    |= NUDDC_CLAMP_FB_URB_MS;
             }
             if (updated.PacingMode == NUDDC_PACING_INFRA_BLK16 && updated.EffectiveUrbMs < 16U) {
@@ -5995,14 +5955,61 @@ NuddcStreamApplyLiveTuning(
         }
 
         {
+            const NUDDC_TUNING_PARAMS* prev       = &snap.ActiveTuning;
+            uint16_t                   prevExtReq = (uint16_t)(prev->ExtFlags & NUDDC_EXT_REQ_LIVE_MASK);
+            uint16_t                   newExtReq  = (uint16_t)(updated.ExtFlags & NUDDC_EXT_REQ_LIVE_MASK);
+            uint16_t                   transFlags = 0U;
+            int64_t                    newMaxRateDot;
+
             C_ASSERT(NUDDC_FB_SPARSE_STRIDE_MS == NUDDC_FB_WINDOW_DEDUP_MS);
-            int64_t newMaxRateDot = NuddcPacingCalcMaxRateDot16_48(snap.RateHz, NUDDC_FB_WINDOW_DEDUP_MS);
+            newMaxRateDot = NuddcPacingCalcMaxRateDot16_48(snap.Cas.RateHz, NUDDC_FB_WINDOW_DEDUP_MS);
+
+            if (prev->StartMode == NUDDC_START_ASAP &&
+                updated.StartMode == NUDDC_START_EXPLICIT_FRAME) {
+                transFlags |= NUDDC_LT_RESET_EXPLICIT | NUDDC_LT_RESET_FB_SEED;
+            }
+            if (prev->FbPhaseAlign == 0U && updated.FbPhaseAlign != 0U) {
+                transFlags |= NUDDC_LT_RESET_FB_SEED;
+            }
+            if (updated.EffectiveUrbMs != prev->EffectiveUrbMs ||
+                ((newExtReq ^ prevExtReq) & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U) {
+                transFlags |= NUDDC_LT_RESET_FB_WINDOW;
+            }
+            if (updated.StartMode != NUDDC_START_EXPLICIT_FRAME || updated.FbPhaseAlign == 0U) {
+                transFlags |= NUDDC_LT_DISABLE_SPARSE_MODE;
+            }
+            if ((newExtReq & NUDDC_EXT_REQ_FB_SPARSE_1PKT) == 0U) {
+                transFlags |= NUDDC_LT_DISABLE_SPARSE_REQ;
+            } else if ((prevExtReq & NUDDC_EXT_REQ_FB_SPARSE_1PKT) == 0U) {
+                transFlags |= NUDDC_LT_CLEAR_SPARSE_FALLBACK;
+            }
+            if ((prevExtReq & NUDDC_EXT_REQ_CHAINED_MDL) == 0U &&
+                (newExtReq & NUDDC_EXT_REQ_CHAINED_MDL) != 0U) {
+                transFlags |= NUDDC_LT_CLEAR_CHAINED_FALLBACK;
+            }
+            if (updated.EffectiveUrbMs > prev->EffectiveUrbMs) {
+                transFlags |= NUDDC_LT_RAMP_UP;
+            } else if (updated.EffectiveUrbMs < prev->EffectiveUrbMs) {
+                transFlags |= NUDDC_LT_RAMP_DOWN;
+            }
+            if (updated.EffectiveIirShiftK != prev->EffectiveIirShiftK ||
+                updated.FeedbackFilterMode != prev->FeedbackFilterMode) {
+                transFlags |= NUDDC_LT_CLEAR_CRYSTAL;
+            }
+            if (updated.EffectiveUrbMs != prev->EffectiveUrbMs ||
+                updated.EffectiveQueueCount != prev->EffectiveQueueCount ||
+                updated.AsioSimdMode != prev->AsioSimdMode ||
+                ((newExtReq ^ prevExtReq) & NUDDC_EXT_REQ_BATCH_MASK) != 0U ||
+                updated.TargetAsioCpuIndex != prev->TargetAsioCpuIndex) {
+                transFlags |= NUDDC_LT_WAKE_ASIO;
+            }
 
             if (NuddcStreamLiveTuningCommitLocked(
                     DevCtx,
                     &snap,
                     &updated,
                     newRequestedPreroll,
+                    transFlags,
                     newMaxRateDot,
                     &commitOut)) {
                 committed = TRUE;
@@ -6018,19 +6025,15 @@ NuddcStreamApplyLiveTuning(
         return STATUS_RETRY;
     }
 
-    /* Reflect live 16 ms Sparse FB stride on EffectiveFbUrbMs/ClampedFlags when active on wire */
-    NuddcTuningApplySparseFbEffective(
-        &updated,
-        (commitOut.StreamState == NUDDC_STATE_RUNNING && commitOut.FbSparseActive != 0U) ? 1U : 0U
-    );
-
-    updated.ExtFlags = NuddcComposeExtStatusFlags(
+    /* Reflect live 16 ms Sparse FB stride & compose ExtFlags status bits */
+    NuddcFinalizeTuningStatusForUser(
         &updated,
         DevCtx->ChainedMdlsSupported,
-        commitOut.StreamState,
+        snap.Cas.StreamState,
         commitOut.FbSparseActive,
         commitOut.FbSparseFallback,
-        commitOut.ActiveZeroCopyAllowed,
+        (snap.Cas.IsWasapiWithBuf != 0U &&
+         snap.Cas.KsFrameStrideBytes != NUDDC_FRAME_STRIDE_BYTES) ? 0U : 1U,
         commitOut.ChainedMdlFallback,
         commitOut.PpmCacheHit,
         commitOut.CrystalLocked,
@@ -6051,49 +6054,115 @@ NuddcStreamApplyLiveTuning(
 }
 
 typedef struct _NUDDC_STATS_RAW_SNAP {
-    NUDDC_STREAM_ENGINE EngineCopy;
-    uint32_t            StreamState;
-    uint32_t            StreamOwner;
-    uint8_t             ShmContig;
-    uint8_t             ShmBelow4GB;
-    uint8_t             KsAttached;
-    uint8_t             KsContig;
-    uint8_t             KsBelow4GB;
-    uint8_t             KsNo64kSplit;
-    uint8_t             KsFrameStrideBytes;
+    NUDDC_STATS_OUT Out;                       /*   0..231 (232B) */
+    uint64_t        DpcIntervalCount;          /* 232..239 */
+    uint64_t        DpcIntervalSumUs_x100;     /* 240..247 */
+    uint8_t         FbSparseActive;            /* 248 */
+    uint8_t         FbSparseFallbackLatched;   /* 249 */
+    uint8_t         ChainedMdlFallbackLatched; /* 250 */
+    uint8_t         PpmCacheHit;               /* 251 */
+    uint8_t         CrystalLocked;             /* 252 */
+    uint8_t         EffectiveActiveShiftK;     /* 253 */
+    uint8_t         TelemLeaseActive;          /* 254 */
+    uint8_t         KsAttached;                /* 255 */
+    uint8_t         KsFrameStrideBytes;        /* 256 */
+    uint8_t         Reserved[7];               /* 257..263: Exact 264B */
 } NUDDC_STATS_RAW_SNAP;
+C_ASSERT(sizeof(NUDDC_STATS_RAW_SNAP) == 264);
 
-/* Minimal SpinLock bulk snapshot: all 45-field unpacking executes in PAGE NuddcStreamGetStats */
+/* Compact 264B SpinLock snapshot (0 XMM, 0 DIV; zero-init & 64-bit div stay in PAGE NuddcStreamGetStats) */
 static __declspec(noinline) void
 NuddcStreamGetStatsSnapshotLocked(
-    _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
-    _In_  BOOLEAN ResetInterval,
-    _Out_ NUDDC_STATS_RAW_SNAP* Snap
+    _In_    PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_    BOOLEAN ResetInterval,
+    _Inout_ NUDDC_STATS_RAW_SNAP* Snap
 )
 {
     PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
     PNUDDC_STREAM_ENGINE eng = &hot->Engine;
+    uint32_t             dmaFlags = 0U;
     KIRQL                oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
 
-    RtlCopyMemory(&Snap->EngineCopy, eng, sizeof(NUDDC_STREAM_ENGINE));
-    Snap->StreamState        = (uint32_t)ReadAcquire(&DevCtx->StreamState);
-    Snap->StreamOwner        = (uint32_t)ReadAcquire(&DevCtx->ActiveStreamOwner);
-    Snap->ShmContig          = DevCtx->Shm.ShmIsContiguous ? 1U : 0U;
-    Snap->ShmBelow4GB        = DevCtx->Shm.ShmIsBelow4GB ? 1U : 0U;
-    Snap->KsAttached         = DevCtx->Ks.BufferAttached;
-    Snap->KsContig           = DevCtx->Ks.BufferIsContiguous;
-    Snap->KsBelow4GB         = DevCtx->Ks.BufferIsBelow4GB;
-    Snap->KsNo64kSplit       = DevCtx->Ks.BufferNo64kSplit;
-    Snap->KsFrameStrideBytes = (DevCtx->Ks.BufferAttached != 0U && DevCtx->Ks.FrameStrideBytes != 0U)
-                             ? DevCtx->Ks.FrameStrideBytes
-                             : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
+    Snap->Out.StreamState                = (uint32_t)ReadAcquire(&DevCtx->StreamState);
+    Snap->Out.SampleRateHz               = eng->SampleRateHz;
+    Snap->Out.FormatTag                  = eng->FormatTag;
+    Snap->Out.StreamOwner                = (uint32_t)ReadAcquire(&DevCtx->ActiveStreamOwner);
+    Snap->Out.TotalFramesSent            = eng->TotalFramesSent;
+    Snap->Out.TotalPacketsSent           = eng->TotalPacketsSent;
+    Snap->Out.RingUnderrunCount          = eng->RingUnderrunCount;
+    Snap->Out.DroppedPacketCount         = eng->DroppedPacketCount;
+    Snap->Out.BadStartFrameCount         = eng->BadStartFrameCount;
+    Snap->Out.LastUsbdStatus             = eng->LastUsbdStatus;
+    Snap->Out.FeedbackValidCount         = eng->Pacing.FeedbackValidCount;
+    Snap->Out.FeedbackInvalidCount       = eng->Pacing.FeedbackInvalidCount;
+    Snap->Out.FeedbackOutlierCount       = eng->Pacing.FeedbackOutlierCount;
+    Snap->Out.FbMin16_16                 = (eng->Pacing.FbMin16_16 == 0xFFFFFFFFU) ? 0U : eng->Pacing.FbMin16_16;
+    Snap->Out.FbMax16_16                 = eng->Pacing.FbMax16_16;
+    Snap->Out.FbLast16_16                = eng->Pacing.FbLast16_16;
+    Snap->Out.FbJitterMaxDelta16_16      = eng->Pacing.FbJitterMaxDelta16_16;
+    Snap->Out.FbSmoothed32_32            = eng->Pacing.Rate32_32;
+    Snap->Out.DpcCount                   = eng->DpcCount;
+    Snap->Out.DpcLastUs                  = eng->DpcLastUs;
+    Snap->Out.DpcMaxUs                   = eng->DpcMaxUs;
+    Snap->Out.LastDpcCpuCore             = eng->LastDpcCpuCore;
+    Snap->Out.CoreMigrationCount         = eng->CoreMigrationCount;
+    Snap->Out.ZeroCopyUrbCount           = eng->ZeroCopyUrbCount;
+    Snap->Out.CopyFallbackUrbCount       = eng->CopyFallbackUrbCount;
+    Snap->Out.FeedbackSpikeRejectedCount = eng->Pacing.FeedbackSpikeRejectedCount;
+    NuddcCopyStructCold(&Snap->Out.CurrentTuning, &eng->ActiveTuning, sizeof(eng->ActiveTuning));
+
+    if (DevCtx->Shm.ShmIsContiguous) {
+        dmaFlags |= NUDDC_DMA_FLAG_SHM_CONTIGUOUS;
+    }
+    if (DevCtx->Shm.ShmIsBelow4GB) {
+        dmaFlags |= NUDDC_DMA_FLAG_SHM_BELOW_4GB;
+    }
+    if (eng->PoolAllocated != 0U) {
+        if (eng->AllOutDmaContiguous != 0U) {
+            dmaFlags |= NUDDC_DMA_FLAG_OUT_CONTIGUOUS;
+        }
+        if (eng->AllOutDmaBelow4GB != 0U) {
+            dmaFlags |= NUDDC_DMA_FLAG_OUT_BELOW_4GB;
+        }
+        if (eng->FbDmaBelow4GB != 0U) {
+            dmaFlags |= NUDDC_DMA_FLAG_FB_BELOW_4GB;
+        }
+    }
+    if (DevCtx->Ks.BufferAttached != 0U) {
+        if (DevCtx->Ks.BufferIsContiguous != 0U) {
+            dmaFlags |= NUDDC_DMA_FLAG_WASAPI_CONTIGUOUS;
+        }
+        if (DevCtx->Ks.BufferIsBelow4GB != 0U) {
+            dmaFlags |= NUDDC_DMA_FLAG_WASAPI_BELOW_4GB;
+        }
+        if (DevCtx->Ks.BufferNo64kSplit != 0U) {
+            dmaFlags |= NUDDC_DMA_FLAG_WASAPI_NO_64K_SPLIT;
+        }
+    }
+    Snap->Out.ContiguousDmaFlags = dmaFlags;
+
+    Snap->DpcIntervalCount          = eng->DpcIntervalCount;
+    Snap->DpcIntervalSumUs_x100     = eng->DpcIntervalSumUs_x100;
+    Snap->FbSparseActive            = eng->FbSparseActive;
+    Snap->FbSparseFallbackLatched   = eng->FbSparseFallbackLatched;
+    Snap->ChainedMdlFallbackLatched = eng->ChainedMdlFallbackLatched;
+    Snap->PpmCacheHit               = eng->PpmCacheHit;
+    Snap->CrystalLocked             = eng->Pacing.CrystalLocked;
+    Snap->EffectiveActiveShiftK     = eng->Pacing.EffectiveActiveShiftK;
+    Snap->TelemLeaseActive          = (eng->TelemetryLeaseCount > 0U) ? 1U : 0U;
+    Snap->KsAttached                = DevCtx->Ks.BufferAttached;
+    Snap->KsFrameStrideBytes        = (DevCtx->Ks.BufferAttached != 0U && DevCtx->Ks.FrameStrideBytes != 0U)
+                                    ? DevCtx->Ks.FrameStrideBytes
+                                    : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
 
     if (ResetInterval) {
-        eng->RingUnderrunCount     = 0U;
-        eng->DroppedPacketCount    = 0U;
-        eng->BadStartFrameCount    = 0U;
+        C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, DroppedPacketCount) ==
+                 FIELD_OFFSET(NUDDC_STREAM_ENGINE, RingUnderrunCount) + 4U);
+        C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, BadStartFrameCount) ==
+                 FIELD_OFFSET(NUDDC_STREAM_ENGINE, RingUnderrunCount) + 8U);
+        NuddcZeroStructCold(&eng->RingUnderrunCount, 3U * sizeof(uint32_t));
         eng->DpcIntervalCount      = 0ULL;
         eng->DpcIntervalSumUs_x100 = 0ULL;
         eng->DpcMaxUs              = 0U;
@@ -6112,154 +6181,86 @@ NuddcStreamGetStats(
     _Out_ NUDDC_STATS_OUT* OutStats
 )
 {
-    NUDDC_STATS_RAW_SNAP        snap;
-    const NUDDC_STREAM_ENGINE*  eng = &snap.EngineCopy;
-    NUDDC_STATS_OUT             out;
-    uint32_t                    dmaFlags = 0U;
-    uint8_t                     fbSparseOnWire;
-    uint8_t                     activeZeroCopyAllowed;
+    NUDDC_STATS_RAW_SNAP snap;
+    uint8_t              activeZeroCopyAllowed;
 
     PAGED_CODE();
 
-    RtlZeroMemory(&out, sizeof(out));
+    RtlZeroMemory(&snap, sizeof(snap));
     NuddcStreamGetStatsSnapshotLocked(DevCtx, ResetInterval, &snap);
 
-    out.StreamState                = snap.StreamState;
-    out.SampleRateHz               = eng->SampleRateHz;
-    out.FormatTag                  = eng->FormatTag;
-    out.StreamOwner                = snap.StreamOwner;
-    out.TotalFramesSent            = eng->TotalFramesSent;
-    out.TotalPacketsSent           = eng->TotalPacketsSent;
-    out.RingUnderrunCount          = eng->RingUnderrunCount;
-    out.DroppedPacketCount         = eng->DroppedPacketCount;
-    out.BadStartFrameCount         = eng->BadStartFrameCount;
-    out.LastUsbdStatus             = eng->LastUsbdStatus;
-    out.FeedbackValidCount         = eng->Pacing.FeedbackValidCount;
-    out.FeedbackInvalidCount       = eng->Pacing.FeedbackInvalidCount;
-    out.FeedbackOutlierCount       = eng->Pacing.FeedbackOutlierCount;
-    out.FeedbackSpikeRejectedCount = eng->Pacing.FeedbackSpikeRejectedCount;
-    out.FbMin16_16                 = (eng->Pacing.FbMin16_16 == 0xFFFFFFFFU) ? 0U : eng->Pacing.FbMin16_16;
-    out.FbMax16_16                 = eng->Pacing.FbMax16_16;
-    out.FbLast16_16                = eng->Pacing.FbLast16_16;
-    out.FbJitterMaxDelta16_16      = eng->Pacing.FbJitterMaxDelta16_16;
-    out.FbSmoothed32_32            = eng->Pacing.Rate32_32;
-    out.DpcCount                   = eng->DpcCount;
-    out.DpcLastUs                  = eng->DpcLastUs;
-    out.DpcMaxUs                   = eng->DpcMaxUs;
-    out.DpcAvgUs_x100              = (eng->DpcIntervalCount > 0ULL)
-                                   ? (uint32_t)(eng->DpcIntervalSumUs_x100 / eng->DpcIntervalCount)
-                                   : 0U;
-    out.LastDpcCpuCore             = eng->LastDpcCpuCore;
-    out.CoreMigrationCount         = eng->CoreMigrationCount;
-    out.Ep0DebugPollsSent          = 0U;
-    out.ZeroCopyUrbCount           = eng->ZeroCopyUrbCount;
-    out.CopyFallbackUrbCount       = eng->CopyFallbackUrbCount;
+    snap.Out.Ep0DebugPollsSent = ResetInterval
+                               ? (uint32_t)InterlockedExchange(&DevCtx->StreamingEp0ControlCount, 0L)
+                               : (uint32_t)ReadAcquire(&DevCtx->StreamingEp0ControlCount);
 
-    fbSparseOnWire = (snap.StreamState == NUDDC_STATE_RUNNING && eng->FbSparseActive != 0U)
-                   ? 1U : 0U;
-    activeZeroCopyAllowed = (snap.StreamOwner == NUDDC_OWNER_WASAPI &&
+    snap.Out.DpcAvgUs_x100 = (snap.DpcIntervalCount > 0ULL)
+                           ? (uint32_t)(snap.DpcIntervalSumUs_x100 / snap.DpcIntervalCount)
+                           : 0U;
+
+    activeZeroCopyAllowed = (snap.Out.StreamOwner == NUDDC_OWNER_WASAPI &&
                              snap.KsAttached != 0U &&
                              snap.KsFrameStrideBytes != NUDDC_FRAME_STRIDE_BYTES)
                           ? 0U : 1U;
 
-    out.CurrentTuning = eng->ActiveTuning;
     if (activeZeroCopyAllowed == 0U) {
-        NuddcTuningApplyZeroCopyStrideClamp(&out.CurrentTuning, snap.KsFrameStrideBytes);
+        NuddcKernelTuningApplyZeroCopyStrideClamp(&snap.Out.CurrentTuning, snap.KsFrameStrideBytes);
     }
-    NuddcTuningApplySparseFbEffective(&out.CurrentTuning, fbSparseOnWire);
-    out.CurrentTuning.ExtFlags = NuddcComposeExtStatusFlags(
-        &out.CurrentTuning,
+    NuddcFinalizeTuningStatusForUser(
+        &snap.Out.CurrentTuning,
         DevCtx->ChainedMdlsSupported,
-        (LONG)snap.StreamState,
-        eng->FbSparseActive,
-        eng->FbSparseFallbackLatched,
+        (LONG)snap.Out.StreamState,
+        snap.FbSparseActive,
+        snap.FbSparseFallbackLatched,
         activeZeroCopyAllowed,
-        eng->ChainedMdlFallbackLatched,
-        eng->PpmCacheHit,
-        eng->Pacing.CrystalLocked,
-        eng->Pacing.EffectiveActiveShiftK,
-        (eng->TelemetryLeaseCount > 0U) ? 1U : 0U
+        snap.ChainedMdlFallbackLatched,
+        snap.PpmCacheHit,
+        snap.CrystalLocked,
+        snap.EffectiveActiveShiftK,
+        snap.TelemLeaseActive
     );
 
-    if (snap.ShmContig != 0U) {
-        dmaFlags |= NUDDC_DMA_FLAG_SHM_CONTIGUOUS;
-    }
-    if (snap.ShmBelow4GB != 0U) {
-        dmaFlags |= NUDDC_DMA_FLAG_SHM_BELOW_4GB;
-    }
-    if (eng->PoolAllocated != 0U) {
-        if (eng->AllOutDmaContiguous != 0U) {
-            dmaFlags |= NUDDC_DMA_FLAG_OUT_CONTIGUOUS;
-        }
-        if (eng->AllOutDmaBelow4GB != 0U) {
-            dmaFlags |= NUDDC_DMA_FLAG_OUT_BELOW_4GB;
-        }
-        if (eng->FbDmaBelow4GB != 0U) {
-            dmaFlags |= NUDDC_DMA_FLAG_FB_BELOW_4GB;
-        }
-    }
-    if (snap.KsAttached != 0U) {
-        if (snap.KsContig != 0U) {
-            dmaFlags |= NUDDC_DMA_FLAG_WASAPI_CONTIGUOUS;
-        }
-        if (snap.KsBelow4GB != 0U) {
-            dmaFlags |= NUDDC_DMA_FLAG_WASAPI_BELOW_4GB;
-        }
-        if (snap.KsNo64kSplit != 0U) {
-            dmaFlags |= NUDDC_DMA_FLAG_WASAPI_NO_64K_SPLIT;
-        }
-    }
-    out.ContiguousDmaFlags = dmaFlags;
-
-    RtlCopyMemory(OutStats, &out, sizeof(*OutStats));
+    RtlCopyMemory(OutStats, &snap.Out, sizeof(*OutStats));
 }
+
+typedef struct _NUDDC_ASIO_INFO_RAW {
+    LONG     ActiveOwner;
+    LONG     StreamState;
+    uint32_t ProdFlags;
+    uint32_t EffUrbMs;
+    uint32_t EffQueueCount;
+    uint32_t AsioSimdMode;
+    uint16_t ExtFlags;
+    uint8_t  ShmMapped;
+} NUDDC_ASIO_INFO_RAW;
 
 /* Minimal non-paged SpinLock snapshot for additive PAGE IOCTL_NUDDC_GET_ASIO_INFO (0x808) */
 static __declspec(noinline) void
 NuddcStreamGetAsioInfoSnapshotLocked(
-    _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
-    _Out_ NUDDC_ASIO_INFO_OUT*  OutInfo
+    _In_    PNUDDC_DEVICE_CONTEXT DevCtx,
+    _Inout_ NUDDC_ASIO_INFO_OUT*  OutInfo,
+    _Out_   NUDDC_ASIO_INFO_RAW*  OutRaw
 )
 {
     PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
     PNUDDC_STREAM_ENGINE eng = &hot->Engine;
     NUDDC_SHM_HEADER*    hdr;
-    LONG                 activeOwner;
-    LONG                 streamState;
-    uint32_t             flags = 0U;
     KIRQL                oldIrql;
-
-    RtlZeroMemory(OutInfo, sizeof(*OutInfo));
-    OutInfo->ActiveAsioCpuIndex = NUDDC_CPU_UNCHANGED;
-    OutInfo->RequestedAsioCpu   = NUDDC_CPU_UNCHANGED;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
 
-    hdr         = (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa;
-    activeOwner = ReadAcquire(&DevCtx->ActiveStreamOwner);
-    streamState = ReadAcquire(&DevCtx->StreamState);
-
+    hdr                       = (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa;
+    OutRaw->ActiveOwner       = ReadAcquire(&DevCtx->ActiveStreamOwner);
+    OutRaw->StreamState       = ReadAcquire(&DevCtx->StreamState);
+    OutRaw->EffUrbMs          = eng->ActiveTuning.EffectiveUrbMs;
+    OutRaw->EffQueueCount     = eng->ActiveTuning.EffectiveQueueCount;
+    OutRaw->AsioSimdMode      = eng->ActiveTuning.AsioSimdMode;
+    OutRaw->ExtFlags          = eng->ActiveTuning.ExtFlags;
+    OutRaw->ShmMapped         = (hdr != NULL) ? 1U : 0U;
+    OutRaw->ProdFlags         = 0U;
     OutInfo->RequestedAsioCpu = eng->ActiveTuning.TargetAsioCpuIndex;
-    if (activeOwner == NUDDC_OWNER_ASIO && streamState == NUDDC_STATE_RUNNING) {
-        OutInfo->EffectiveUrbMs      = eng->ActiveTuning.EffectiveUrbMs;
-        OutInfo->EffectiveQueueCount = eng->ActiveTuning.EffectiveQueueCount;
-    }
 
     if (hdr != NULL) {
-        uint32_t prodFlags = (uint32_t)ReadAcquire((volatile LONG*)&hdr->Producer.ProducerFlags);
-        flags |= NUDDC_ASIO_INFO_FLAG_SHM_MAPPED;
-        if (hdr->Meta.SampleRateHz != 0U && hdr->Meta.AsioBufferFrames != 0U) {
-            flags |= NUDDC_ASIO_INFO_FLAG_FORMAT_READY;
-        }
-        if (activeOwner == NUDDC_OWNER_ASIO) {
-            flags |= NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER;
-        }
-        if ((prodFlags & NUDDC_PROD_FLAG_PRIMED) != 0U) {
-            flags |= NUDDC_ASIO_INFO_FLAG_PRIMED;
-        }
-        if ((prodFlags & NUDDC_PROD_FLAG_WAITING) != 0U) {
-            flags |= NUDDC_ASIO_INFO_FLAG_WAITING;
-        }
+        OutRaw->ProdFlags              = (uint32_t)ReadAcquire((volatile LONG*)&hdr->Producer.ProducerFlags);
         OutInfo->ActiveAsioCpuIndex    = (uint32_t)ReadAcquire((volatile LONG*)&hdr->Producer.ActiveAsioCpuIndex);
         OutInfo->AsioBufferFrames      = hdr->Meta.AsioBufferFrames;
         OutInfo->RingCapacityFrames    = hdr->Meta.RingCapacityFrames;
@@ -6267,14 +6268,8 @@ NuddcStreamGetAsioInfoSnapshotLocked(
         OutInfo->NotifyThresholdFrames = (uint32_t)ReadAcquire((volatile LONG*)&hdr->Producer.NotifyThreshold);
         OutInfo->RequestedSimdMode     = (uint32_t)ReadNoFence((volatile LONG*)&hdr->Consumer.RequestedSimdMode);
         OutInfo->ProducerBlocksDone    = (uint64_t)ReadAcquire64((volatile LONG64*)&hdr->Producer.ProducerBlocksDone);
-    } else {
-        OutInfo->RequestedSimdMode = NUDDC_SHM_PACK_ASIO_MODE(
-            eng->ActiveTuning.AsioSimdMode,
-            NUDDC_EXT_GET_BATCH_CODE(eng->ActiveTuning.ExtFlags)
-        );
     }
 
-    OutInfo->Flags = flags;
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
@@ -6285,12 +6280,43 @@ NuddcStreamGetAsioInfo(
     _Out_ NUDDC_ASIO_INFO_OUT*  OutInfo
 )
 {
-    NUDDC_ASIO_INFO_OUT snap;
+    NUDDC_ASIO_INFO_RAW raw;
+    uint32_t            flags = 0U;
 
     PAGED_CODE();
 
-    NuddcStreamGetAsioInfoSnapshotLocked(DevCtx, &snap);
-    RtlCopyMemory(OutInfo, &snap, sizeof(*OutInfo));
+    RtlZeroMemory(OutInfo, sizeof(*OutInfo));
+    OutInfo->ActiveAsioCpuIndex = NUDDC_CPU_UNCHANGED;
+    OutInfo->RequestedAsioCpu   = NUDDC_CPU_UNCHANGED;
+    NuddcStreamGetAsioInfoSnapshotLocked(DevCtx, OutInfo, &raw);
+
+    if (raw.ActiveOwner == NUDDC_OWNER_ASIO && raw.StreamState == NUDDC_STATE_RUNNING) {
+        OutInfo->EffectiveUrbMs      = raw.EffUrbMs;
+        OutInfo->EffectiveQueueCount = raw.EffQueueCount;
+    }
+
+    if (raw.ShmMapped != 0U) {
+        flags |= NUDDC_ASIO_INFO_FLAG_SHM_MAPPED;
+        if (OutInfo->SampleRateHz != 0U && OutInfo->AsioBufferFrames != 0U) {
+            flags |= NUDDC_ASIO_INFO_FLAG_FORMAT_READY;
+        }
+        if (raw.ActiveOwner == NUDDC_OWNER_ASIO) {
+            flags |= NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER;
+        }
+        if ((raw.ProdFlags & NUDDC_PROD_FLAG_PRIMED) != 0U) {
+            flags |= NUDDC_ASIO_INFO_FLAG_PRIMED;
+        }
+        if ((raw.ProdFlags & NUDDC_PROD_FLAG_WAITING) != 0U) {
+            flags |= NUDDC_ASIO_INFO_FLAG_WAITING;
+        }
+    } else {
+        OutInfo->RequestedSimdMode = NUDDC_SHM_PACK_ASIO_MODE(
+            raw.AsioSimdMode,
+            NUDDC_EXT_GET_BATCH_CODE(raw.ExtFlags)
+        );
+    }
+
+    OutInfo->Flags = flags;
 }
 
 /* =========================================================================
@@ -6358,4 +6384,56 @@ NuddcKernelTuningApplyZeroCopyStrideClamp(
 {
     PAGED_CODE();
     NuddcTuningApplyZeroCopyStrideClamp(Params, FrameStrideBytes);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+uint32_t
+NuddcKernelResolveWasapiEffPacketMode(
+    _In_ uint32_t SampleRateHz,
+    _In_ uint32_t BufferFrames,
+    _In_ uint32_t NotificationCount,
+    _In_ uint32_t IsPacketMode
+)
+{
+    PAGED_CODE();
+    return NuddcResolveWasapiEffPacketMode(
+        SampleRateHz,
+        BufferFrames,
+        NotificationCount,
+        IsPacketMode
+    );
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+void
+NuddcKernelClampTuningForSession(
+    _Inout_ NUDDC_TUNING_PARAMS* Params,
+    _In_    uint32_t RateHz,
+    _In_    BOOLEAN IsWasapi,
+    _In_    uint32_t KsBufferFrames,
+    _In_    uint32_t KsNotificationCount,
+    _In_    uint8_t KsPacketMode,
+    _In_    uint8_t KsFrameStrideBytes
+)
+{
+    PAGED_CODE();
+
+    if (IsWasapi) {
+        uint32_t effPacketMode = NuddcKernelResolveWasapiEffPacketMode(
+            RateHz,
+            KsBufferFrames,
+            KsNotificationCount,
+            (uint32_t)KsPacketMode
+        );
+        NuddcKernelTuningApplyClampForWasapi(
+            Params,
+            RateHz,
+            KsBufferFrames,
+            KsNotificationCount,
+            effPacketMode
+        );
+        NuddcKernelTuningApplyZeroCopyStrideClamp(Params, KsFrameStrideBytes);
+    } else {
+        NuddcKernelTuningApplyClamp(Params, RateHz);
+    }
 }

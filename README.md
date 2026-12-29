@@ -4,8 +4,8 @@ WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向けの、**非公�
 
 > [!NOTE]
 > **リリースチャンネル（安定版 / 先行版）**
-> - **安定版（Stable / おすすめ）**：[`v1.2.0` (Latest)](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases/latest) — 通常利用はこちらをおすすめします。
-> - **先行版（Preview / Pre-release）**：[`v1.2.1`〜 (Releases 一覧)](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases) — 新しい改善や修正をいち早く試したい方向けです（`Pre-release` ラベル付き）。
+> - **安定版（Stable / おすすめ）**：[`v1.2.4` (Latest)](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases/latest) — 通常利用はこちらをおすすめします（旧安定版 `v1.2.0` を置き換える最新推奨版です）。
+> - **先行版・過去版（Releases 一覧）**：[Releases 一覧](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases) — 先行検証版（`Pre-release` ラベル付き）や過去バージョンを確認できます。
 
 > [!WARNING]
 > **非公式・無保証（AS-IS）**
@@ -172,7 +172,7 @@ bcdedit /set testsigning on
 
 - **静粛スナップショット帯**：`ライブ監視: OFF`（タイマー 0・バックグラウンド通信 0）のまま、Zero-Copy・DMA・疎FB・Chained MDL・PPM・SIMD・Batch・XRUN を 1 行で確認できます。
 - **「詳細診断を実行」**：テスト署名・PnP バージョン・ASIO COM（x64/x86）・UAC2 トポロジ・Feature Unit 保護・DMA・EP0 無通信・ASIO ランタイムを一括点検します。
-- **「ライブ監視: OFF / ON」**：既定 OFF。確認時だけ ON にすると `TelemetryLease` で一時監視し、ウィンドウを閉じれば確実に静音モードへ自動復帰します。
+- **「ライブ監視: OFF / ON」**：既定 OFF。確認時だけ ON にすると `TelemetryLease` で一時監視し、ウィンドウを最小化・終了すると自動でライブ監視を停止して確実に静音モードへ復帰します。
 
 ---
 

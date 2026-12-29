@@ -12,6 +12,13 @@
 
 namespace nuddc::asio {
 
+#if defined(_MSC_VER) && !defined(_DEBUG)
+// Optimize cold setup/teardown/page-pinning paths for size so VirtualLock'd DLL .text
+// spans minimum physical pages; hot RT functions explicitly switch to optimize("t", on).
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
+
 namespace {
 
 using FnGetSystemCpuSetInformation = BOOL(WINAPI*)(
@@ -260,7 +267,6 @@ void PreTouchReadOnlyPages(const void* base, size_t bytes) noexcept
 // Pre-touch 32 KB of committed worker stack pages (8 x 4 KB pages) once before
 // entering the real-time loop so guard-page expansion and initial zero-page faults
 // occur during startup instead of inside the first host bufferSwitch() callback.
-// Stack memory is NEVER VirtualLock'd (automatically reclaimed on thread exit).
 __declspec(noinline) void PreTouchWorkerStackPages() noexcept
 {
     constexpr size_t kProbeBytes = 32U * 1024U;
@@ -360,7 +366,7 @@ uint32_t QueryLogicalProcessorCountGroup0() noexcept
         : 1U;
 }
 
-bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogicalCpu) noexcept
+__declspec(noinline) bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogicalCpu) noexcept
 {
     const auto pGetCpuSets = reinterpret_cast<FnGetSystemCpuSetInformation>(
         ResolveKernel32Proc(g_pfnGetSystemCpuSetInformation, "GetSystemCpuSetInformation"));
@@ -505,6 +511,59 @@ void LaunchStandaloneAsyncAsioMessage(decltype(ASIOCallbacks::asioMessage) asioM
     CloseHandle(hThread);
 }
 
+// Cold /Os non-10 MHz QPC -> ns arithmetic (modern Windows 10/11 invariant TSC uses 10 MHz fast path).
+__declspec(noinline) uint64_t QpcTicksToNanosecondsSlowCold(uint64_t qpcTicks,
+                                                            uint64_t qpcFrequencyHz) noexcept
+{
+    constexpr uint64_t kNsPerSec = 1000000000ULL;
+    if (qpcFrequencyHz == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t secs   = qpcTicks / qpcFrequencyHz;
+    const uint64_t rem    = qpcTicks % qpcFrequencyHz;
+    const uint64_t fracNs = MulDivU64Exact(rem, kNsPerSec, qpcFrequencyHz);
+    if (secs > (UINT64_MAX / kNsPerSec)) {
+        return UINT64_MAX;
+    }
+    const uint64_t secNs = secs * kNsPerSec;
+    return (fracNs > UINT64_MAX - secNs) ? UINT64_MAX : (secNs + fracNs);
+}
+
+// Cold /Os exact 64-bit QPC sample extrapolation fallback (non-10 MHz QPC, rate > 1 MHz,
+// or non-multiple-of-100 Hz rate; keeps ReadInterpolatedPosition free of 64-bit mul/div on x86).
+__declspec(noinline) uint64_t ExtrapolateFramesNon10MHzCold(uint64_t elapsedTicks,
+                                                            uint64_t qpcFreq,
+                                                            uint32_t sampleRateHz) noexcept
+{
+    if (qpcFreq == 0ULL || sampleRateHz == 0U || elapsedTicks == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t rate = static_cast<uint64_t>(sampleRateHz);
+    const uint64_t maxExtraFrames = (sampleRateHz <= 134217727U)
+        ? static_cast<uint64_t>((kMaxExtrapolationMs * sampleRateHz) / 1000U)
+        : ((static_cast<uint64_t>(kMaxExtrapolationMs) * rate) / 1000ULL);
+    const uint64_t maxExtrapolationTicks =
+        (qpcFreq <= (UINT64_MAX / static_cast<uint64_t>(kMaxExtrapolationMs)))
+            ? ((qpcFreq * static_cast<uint64_t>(kMaxExtrapolationMs)) / 1000ULL)
+            : ((qpcFreq / 1000ULL) * static_cast<uint64_t>(kMaxExtrapolationMs));
+    if (maxExtrapolationTicks > 0ULL && elapsedTicks > maxExtrapolationTicks) {
+        elapsedTicks = maxExtrapolationTicks;
+    }
+    const uint64_t wholeSecs  = elapsedTicks / qpcFreq;
+    const uint64_t remTicks   = elapsedTicks % qpcFreq;
+    const uint64_t fracFrames = MulDivU64Exact(remTicks, rate, qpcFreq);
+    uint64_t extraFrames = 0ULL;
+    if (wholeSecs > (UINT64_MAX / rate)) {
+        extraFrames = maxExtraFrames;
+    } else {
+        const uint64_t wholeFrames = wholeSecs * rate;
+        extraFrames = (fracFrames > UINT64_MAX - wholeFrames)
+            ? maxExtraFrames
+            : (wholeFrames + fracFrames);
+    }
+    return (extraFrames > maxExtraFrames) ? maxExtraFrames : extraFrames;
+}
+
 } // namespace
 
 uint64_t GetCachedQpcFrequencyHz() noexcept
@@ -520,23 +579,83 @@ uint64_t GetCachedQpcFrequencyHz() noexcept
     return freq;
 }
 
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("s", off)
+#pragma optimize("t", on)
+#endif
+
 uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexcept
 {
-    constexpr uint64_t kNsPerSec = 1000000000ULL;
     if (qpcFrequencyHz == 10000000ULL) {
-        return (qpcTicks > (UINT64_MAX / 100ULL)) ? UINT64_MAX : (qpcTicks * 100ULL);
+        if (qpcTicks > (UINT64_MAX / 100ULL)) {
+            return UINT64_MAX;
+        }
+#if defined(_M_IX86)
+        // Avoid MSVC 32-bit __allmul helper call when inlined into ReadInterpolatedPosition.
+        const uint32_t lo = static_cast<uint32_t>(qpcTicks);
+        const uint32_t hi = static_cast<uint32_t>(qpcTicks >> 32);
+        return __emulu(lo, 100U) + (static_cast<uint64_t>(hi * 100U) << 32);
+#else
+        return qpcTicks * 100ULL;
+#endif
     }
-    if (qpcFrequencyHz == 0ULL) {
-        return 0ULL;
+    return QpcTicksToNanosecondsSlowCold(qpcTicks, qpcFrequencyHz);
+}
+
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
+
+RingWatermarks ComputeRingWatermarks(uint32_t asioBufferFrames,
+                                     uint32_t activeUrbMs,
+                                     uint32_t sampleRateHz,
+                                     uint32_t ringCapacityFrames,
+                                     uint32_t activeQueueCount,
+                                     uint32_t requestedBatch) noexcept
+{
+    RingWatermarks w{};
+    w.usbFloor = ComputeUsbSafetyFloorFrames(activeUrbMs, sampleRateHz, activeQueueCount);
+    if (ringCapacityFrames == 0U || asioBufferFrames == 0U) {
+        return w;
     }
-    const uint64_t secs   = qpcTicks / qpcFrequencyHz;
-    const uint64_t rem    = qpcTicks % qpcFrequencyHz;
-    const uint64_t fracNs = MulDivU64Exact(rem, kNsPerSec, qpcFrequencyHz);
-    if (secs > (UINT64_MAX / kNsPerSec)) {
-        return UINT64_MAX;
+
+    const uint32_t halfCap = (ringCapacityFrames / 2U) & ~7U;
+    const uint32_t capMinusBuf =
+        (ringCapacityFrames > asioBufferFrames)
+            ? ((ringCapacityFrames - asioBufferFrames) & ~7U)
+            : (ringCapacityFrames & ~7U);
+    const uint32_t maxSafeFill =
+        (halfCap > 0U) ? (std::min)(capMinusBuf, halfCap) : capMinusBuf;
+
+    const uint64_t buf64     = static_cast<uint64_t>(asioBufferFrames);
+    const uint64_t baseLow64 = (std::max)(buf64, static_cast<uint64_t>(w.usbFloor));
+    const uint32_t reqBatch  = NormalizeAsioBatchMultiplier(requestedBatch);
+
+    uint32_t effBatch = 1U;
+    if (maxSafeFill > 0U && reqBatch > 1U) {
+        for (uint32_t m = reqBatch; m > 1U; m >>= 1) {
+            if (baseLow64 + buf64 * static_cast<uint64_t>(m) <= static_cast<uint64_t>(maxSafeFill)) {
+                effBatch = m;
+                break;
+            }
+        }
     }
-    const uint64_t secNs = secs * kNsPerSec;
-    return (fracNs > UINT64_MAX - secNs) ? UINT64_MAX : (secNs + fracNs);
+    w.effBatchMult = effBatch;
+
+    if (maxSafeFill == 0U) {
+        w.targetFill = (std::min)(asioBufferFrames, ringCapacityFrames);
+    } else {
+        const uint64_t rawDesired64  = baseLow64 + buf64 * static_cast<uint64_t>(effBatch);
+        const uint64_t desiredFill64 = (rawDesired64 + 7ULL) & ~7ULL;
+        w.targetFill = static_cast<uint32_t>((std::min)(desiredFill64, static_cast<uint64_t>(maxSafeFill)));
+    }
+
+    w.lowWaterMark = ComputeNotifyLowWaterMark(w.targetFill,
+                                               asioBufferFrames,
+                                               w.effBatchMult,
+                                               w.usbFloor);
+    return w;
 }
 
 __declspec(noinline) uint32_t ResolveEffectiveAsioTargetCpu(uint32_t requestedCpu) noexcept
@@ -780,7 +899,7 @@ bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
         m_running.store(false, std::memory_order_release);
         m_workerThreadId.store(0U, std::memory_order_release);
         m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
-        m_hThread = nullptr;
+        m_hThread                 = nullptr;
         m_cfg.shmHeader           = nullptr;
         m_cfg.ringBase            = nullptr;
         m_cfg.hNotifyEvent        = nullptr;
@@ -845,17 +964,6 @@ void MmcssAudioThread::Stop() noexcept
     m_cfg.externalRunningFlag = nullptr;
 }
 
-bool MmcssAudioThread::IsRunning() const noexcept
-{
-    return m_running.load(std::memory_order_acquire) && (m_hThread != nullptr);
-}
-
-bool MmcssAudioThread::IsOnWorkerThread() const noexcept
-{
-    const DWORD workerTid = m_workerThreadId.load(std::memory_order_acquire);
-    return (workerTid != 0U) && (GetCurrentThreadId() == workerTid);
-}
-
 bool MmcssAudioThread::HasThreadHandle() const noexcept
 {
     return (m_hThread != nullptr);
@@ -894,6 +1002,26 @@ __declspec(noinline) void MmcssAudioThread::FallbackEnrollMmcssCold() noexcept
 void MmcssAudioThread::ResetPositionTracking() noexcept
 {
     m_lastReportedSamplePos.store(0ULL, std::memory_order_relaxed);
+}
+
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("s", off)
+#pragma optimize("t", on)
+#endif
+
+bool MmcssAudioThread::IsOnWorkerThread() const noexcept
+{
+    const DWORD workerTid = m_workerThreadId.load(std::memory_order_acquire);
+    return (workerTid != 0U) && (ReadCurrentThreadIdFast() == workerTid);
+}
+
+#if defined(_MSC_VER)
+#pragma code_seg(".text$01hot")
+#endif
+
+bool MmcssAudioThread::IsRunning() const noexcept
+{
+    return m_running.load(std::memory_order_acquire) && (m_hThread != nullptr);
 }
 
 TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmHeader,
@@ -987,46 +1115,22 @@ TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmH
 
     uint64_t samplePos = presented;
     if (dpcQpc != 0ULL && nowQpc > dpcQpc && qpcFreq != 0ULL && sampleRateHz != 0U) {
-        uint64_t elapsedTicks = nowQpc - dpcQpc;
-        // Cap QPC extrapolation tightly to max(2 * activeUrbMs, 32) ms to bound stall runaway.
-        uint32_t activeUrbMs = ShmLoadAcquire32(&shmHeader->Consumer.ActiveUrbMs);
-        if (activeUrbMs < NUDDC_MIN_URB_MS || activeUrbMs > NUDDC_MAX_URB_MS) {
-            activeUrbMs = (m_cfg.initialUrbMs >= NUDDC_MIN_URB_MS &&
-                           m_cfg.initialUrbMs <= NUDDC_MAX_URB_MS)
-                ? m_cfg.initialUrbMs
-                : 8U;
-        }
-        const uint32_t maxExtrapolationMs = (std::max)(2U * activeUrbMs, 32U);
-        const uint64_t rate               = static_cast<uint64_t>(sampleRateHz);
-        const uint64_t maxExtraFrames     =
-            (static_cast<uint64_t>(maxExtrapolationMs) * rate) / 1000ULL;
-        const uint64_t maxExtrapolationTicks = (qpcFreq == 10000000ULL)
-            ? (static_cast<uint64_t>(maxExtrapolationMs) * 10000ULL)
-            : ((qpcFreq <= (UINT64_MAX / static_cast<uint64_t>(maxExtrapolationMs)))
-                ? ((qpcFreq * static_cast<uint64_t>(maxExtrapolationMs)) / 1000ULL)
-                : ((qpcFreq / 1000ULL) * static_cast<uint64_t>(maxExtrapolationMs)));
-        if (maxExtrapolationTicks > 0ULL && elapsedTicks > maxExtrapolationTicks) {
-            elapsedTicks = maxExtrapolationTicks;
-        }
+        const uint64_t elapsedTicks = nowQpc - dpcQpc;
+        uint64_t extraFrames        = 0ULL;
 
-        uint64_t extraFrames = 0ULL;
         if (qpcFreq == 10000000ULL) {
-            extraFrames = (elapsedTicks * rate) / 10000000ULL;
-        } else {
-            const uint64_t wholeSecs = elapsedTicks / qpcFreq;
-            const uint64_t remTicks  = elapsedTicks % qpcFreq;
-            const uint64_t fracFrames = MulDivU64Exact(remTicks, rate, qpcFreq);
-            if (wholeSecs > (UINT64_MAX / rate)) {
-                extraFrames = maxExtraFrames;
+            const uint64_t clampedTicks =
+                (elapsedTicks > static_cast<uint64_t>(kMaxExtrapolationTicks10MHz))
+                    ? static_cast<uint64_t>(kMaxExtrapolationTicks10MHz)
+                    : elapsedTicks;
+            uint32_t fastFrames = 0U;
+            if (TryExtrapolateFrames10MHzU32(clampedTicks, sampleRateHz, fastFrames)) {
+                extraFrames = static_cast<uint64_t>(fastFrames);
             } else {
-                const uint64_t wholeFrames = wholeSecs * rate;
-                extraFrames = (fracFrames > UINT64_MAX - wholeFrames)
-                    ? maxExtraFrames
-                    : (wholeFrames + fracFrames);
+                extraFrames = ExtrapolateFramesNon10MHzCold(clampedTicks, qpcFreq, sampleRateHz);
             }
-        }
-        if (extraFrames > maxExtraFrames) {
-            extraFrames = maxExtraFrames;
+        } else {
+            extraFrames = ExtrapolateFramesNon10MHzCold(elapsedTicks, qpcFreq, sampleRateHz);
         }
         samplePos = (extraFrames > UINT64_MAX - presented) ? UINT64_MAX : (presented + extraFrames);
     }
@@ -1064,10 +1168,8 @@ void MmcssAudioThread::CommitBufferBlock(int32_t doubleBufferIndex) noexcept
     const uint32_t bufIdx = (doubleBufferIndex != 0) ? 1U : 0U;
     const int32_t* ch0    = m_cfg.channelBuffers[0][bufIdx];
     const int32_t* ch1    = m_cfg.channelBuffers[1][bufIdx];
-    const StereoInterleaveFn interleaveFn =
-        (m_activeInterleaveFn != nullptr) ? m_activeInterleaveFn : m_cfg.interleaveFn;
 
-    WriteInterleavedToRing(interleaveFn,
+    WriteInterleavedToRing(m_activeInterleaveFn,
                            m_cfg.ringBase,
                            m_cfg.ringCapacityFrames,
                            m_writeFrameIndex,
@@ -1080,9 +1182,18 @@ void MmcssAudioThread::CommitBufferBlock(int32_t doubleBufferIndex) noexcept
 
     // Store ProducerBlocksDone BEFORE the single Release store to WriteFrameIndex so the
     // Producer cache line is published once per block (eliminates double MESI RFO bounce).
-    ShmStoreRelaxed64(&m_cfg.shmHeader->Producer.ProducerBlocksDone, m_blocksDone);
-    ShmStoreRelease64(&m_cfg.shmHeader->Producer.WriteFrameIndex, m_writeFrameIndex);
+    NUDDC_SHM_HEADER* const shmHeader = m_cfg.shmHeader;
+    ShmStoreRelaxed64(&shmHeader->Producer.ProducerBlocksDone, m_blocksDone);
+    ShmStoreRelease64(&shmHeader->Producer.WriteFrameIndex, m_writeFrameIndex);
 }
+
+#if defined(_MSC_VER)
+#pragma code_seg()
+#if !defined(_DEBUG)
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
+#endif
 
 void MmcssAudioThread::ApplyRequestedAffinity(uint32_t requestedCpu,
                                               uint32_t& lastRequestedCpu,
@@ -1116,7 +1227,10 @@ void MmcssAudioThread::ApplyRequestedAffinity(uint32_t requestedCpu,
     }
 }
 
-__declspec(noinline) void MmcssAudioThread::InitRunLoopCold() noexcept
+__declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
+                                                            uint32_t initTargetCpu,
+                                                            bool postMmcssApplied,
+                                                            uint32_t postMmcssCpu) noexcept
 {
     RunLoopLiveState& st = m_liveTuning;
     st = RunLoopLiveState{};
@@ -1126,12 +1240,12 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold() noexcept
     st.lastTuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
 
     // 2. Apply initial target CPU affinity (public default: auto / OS scheduler; single-core
-    //    host auto-follows that isolated core). When unpinned (NUDDC_CPU_UNCHANGED), leave OS/host
-    //    affinity and CPU Sets untouched (zero syscalls). If B-1 NO-MMCSS is active, verify
-    //    isolation still holds after any startup race or fall back immediately to standard MMCSS.
+    //    host auto-follows that isolated core). Reuse ThreadEntryProc's post-MMCSS pin when
+    //    RequestedAsioCpu did not change mid-startup to avoid a duplicate affinity round-trip.
     st.lastRequestedCpu = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
-    const uint32_t initialTargetCpu = ResolveEffectiveAsioTargetCpu(st.lastRequestedCpu);
-    st.currentAppliedCpu = GetCurrentProcessorNumber();
+    const uint32_t initialTargetCpu = (st.lastRequestedCpu == initReqCpu)
+        ? initTargetCpu
+        : ResolveEffectiveAsioTargetCpu(st.lastRequestedCpu);
 
     if (initialTargetCpu != NUDDC_CPU_UNCHANGED) {
         if (m_usingNoMmcss.load(std::memory_order_acquire)) {
@@ -1143,12 +1257,16 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold() noexcept
             } else {
                 st.currentAppliedCpu = initialTargetCpu;
             }
+        } else if (st.lastRequestedCpu == initReqCpu && postMmcssApplied) {
+            st.currentAppliedCpu = postMmcssCpu;
         } else if (!ApplyThreadCpuAffinity(GetCurrentThread(), initialTargetCpu, st.currentAppliedCpu)) {
             // Fallback if target CPU exceeds logical CPU count or is blocked by process mask.
             st.currentAppliedCpu = GetCurrentProcessorNumber();
         }
-    } else if (m_usingNoMmcss.load(std::memory_order_acquire)) {
-        FallbackEnrollMmcssCold();
+    } else {
+        if (m_usingNoMmcss.load(std::memory_order_acquire)) {
+            FallbackEnrollMmcssCold();
+        }
         st.currentAppliedCpu = GetCurrentProcessorNumber();
     }
     ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, st.currentAppliedCpu);
@@ -1181,25 +1299,15 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold() noexcept
     st.lastActiveUrbMs      = activeUrbMs;
     st.lastActiveQueueCount = activeQueueCount;
     st.lastBatchMult        = activeBatchMult;
-    st.effBatchMult         = ComputeEffectiveAsioBatchMultiplier(m_cfg.asioBufferFrames,
-                                                                  activeUrbMs,
-                                                                  m_cfg.sampleRateHz,
-                                                                  m_cfg.ringCapacityFrames,
-                                                                  activeQueueCount,
-                                                                  activeBatchMult);
-    st.usbFloor             = ComputeUsbSafetyFloorFrames(activeUrbMs,
-                                                          m_cfg.sampleRateHz,
-                                                          activeQueueCount);
-    st.targetFill           = ComputeTargetRingFill(m_cfg.asioBufferFrames,
+    const RingWatermarks wm = ComputeRingWatermarks(m_cfg.asioBufferFrames,
                                                     activeUrbMs,
                                                     m_cfg.sampleRateHz,
                                                     m_cfg.ringCapacityFrames,
                                                     activeQueueCount,
-                                                    st.effBatchMult);
-    st.lowWaterMark         = ComputeNotifyLowWaterMark(st.targetFill,
-                                                        m_cfg.asioBufferFrames,
-                                                        st.effBatchMult,
-                                                        st.usbFloor);
+                                                    activeBatchMult);
+    st.effBatchMult         = wm.effBatchMult;
+    st.targetFill           = wm.targetFill;
+    st.lowWaterMark         = wm.lowWaterMark;
     st.lastNotifyThreshold  = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.NotifyThreshold);
     if (st.lowWaterMark != st.lastNotifyThreshold) {
         st.lastNotifyThreshold = st.lowWaterMark;
@@ -1210,10 +1318,24 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold() noexcept
         ? static_cast<uint32_t>((static_cast<uint64_t>(m_cfg.asioBufferFrames) * 1000ULL) /
                                 static_cast<uint64_t>(m_cfg.sampleRateHz))
         : 20U;
-    st.waitTimeoutMs         = CalcAsioWaitTimeoutMs(st.blockMs, st.effBatchMult);
-    st.latencyChangedPending = false;
-    st.tuningGenCheckPrefBuf = false;
-    st.lastPrefBufPollTick   = GetTickCount64();
+    st.waitTimeoutMs          = CalcAsioWaitTimeoutMs(st.blockMs, st.effBatchMult);
+    st.latencyChangedPending  = false;
+    st.tuningGenCheckPrefBuf  = false;
+    st.hasPrefBufCheck        = (m_cfg.onCheckPrefBufChange != nullptr);
+    st.callTimeInfo           = (m_cfg.useTimeInfo || m_cfg.callbacks.bufferSwitch == nullptr) &&
+                                (m_cfg.callbacks.bufferSwitchTimeInfo != nullptr);
+    st.prefBufPollBlockStride =
+        (m_cfg.sampleRateHz > 0U && m_cfg.asioBufferFrames > 0U)
+            ? static_cast<uint32_t>(
+                  (static_cast<uint64_t>(m_cfg.sampleRateHz) +
+                   static_cast<uint64_t>(m_cfg.asioBufferFrames) - 1ULL) /
+                  static_cast<uint64_t>(m_cfg.asioBufferFrames))
+            : 1U;
+    if (st.prefBufPollBlockStride == 0U) {
+        st.prefBufPollBlockStride = 1U;
+    }
+    st.nextPrefBufPollBlock   = static_cast<uint64_t>(st.prefBufPollBlockStride);
+    st.lastPrefBufPollTick    = GetTickCount64();
 
     // 5. Prepare off-stack ASIOTime and pre-encoded IEEE-754 integer bit patterns ONCE
     //    outside RunLoop() so steady-state bufferSwitchTimeInfo uses zero XMM on x64.
@@ -1245,7 +1367,7 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
             : st.defaultQueueCount;
 
     st.lastTuningGen = tuningGen;
-    if (genAdvanced) {
+    if (genAdvanced && st.hasPrefBufCheck) {
         st.tuningGenCheckPrefBuf = true;
     }
 
@@ -1298,25 +1420,15 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
         st.lastActiveUrbMs      = curUrbMs;
         st.lastActiveQueueCount = curQueueCount;
         st.lastBatchMult        = curBatchMult;
-        st.effBatchMult         = ComputeEffectiveAsioBatchMultiplier(m_cfg.asioBufferFrames,
-                                                                      curUrbMs,
-                                                                      m_cfg.sampleRateHz,
-                                                                      m_cfg.ringCapacityFrames,
-                                                                      curQueueCount,
-                                                                      curBatchMult);
-        st.usbFloor             = ComputeUsbSafetyFloorFrames(curUrbMs,
-                                                              m_cfg.sampleRateHz,
-                                                              curQueueCount);
-        st.targetFill           = ComputeTargetRingFill(m_cfg.asioBufferFrames,
+        const RingWatermarks wm = ComputeRingWatermarks(m_cfg.asioBufferFrames,
                                                         curUrbMs,
                                                         m_cfg.sampleRateHz,
                                                         m_cfg.ringCapacityFrames,
                                                         curQueueCount,
-                                                        st.effBatchMult);
-        st.lowWaterMark         = ComputeNotifyLowWaterMark(st.targetFill,
-                                                            m_cfg.asioBufferFrames,
-                                                            st.effBatchMult,
-                                                            st.usbFloor);
+                                                        curBatchMult);
+        st.effBatchMult         = wm.effBatchMult;
+        st.targetFill           = wm.targetFill;
+        st.lowWaterMark         = wm.lowWaterMark;
         st.waitTimeoutMs        = CalcAsioWaitTimeoutMs(st.blockMs, st.effBatchMult);
         if (st.lowWaterMark != st.lastNotifyThreshold) {
             st.lastNotifyThreshold = st.lowWaterMark;
@@ -1345,12 +1457,16 @@ __declspec(noinline) void MmcssAudioThread::DispatchPostRefillNotificationsCold(
             }
         }
     }
-    if (m_cfg.onCheckPrefBufChange != nullptr) {
+    if (st.hasPrefBufCheck &&
+        (st.tuningGenCheckPrefBuf || m_blocksDone >= st.nextPrefBufPollBlock)) {
         const uint64_t nowTick = GetTickCount64();
         if (st.tuningGenCheckPrefBuf || (nowTick - st.lastPrefBufPollTick) >= 1000ULL) {
             st.tuningGenCheckPrefBuf = false;
             st.lastPrefBufPollTick   = nowTick;
+            st.nextPrefBufPollBlock  = m_blocksDone + static_cast<uint64_t>(st.prefBufPollBlockStride);
             (void)m_cfg.onCheckPrefBufChange(m_cfg.prefBufCheckCtx);
+        } else if (m_blocksDone >= st.nextPrefBufPollBlock) {
+            st.nextPrefBufPollBlock = m_blocksDone + 1ULL;
         }
     }
 }
@@ -1400,6 +1516,8 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
     self->m_hAvrt = nullptr;
     self->m_usingNoMmcss.store(useNoMmcss, std::memory_order_release);
 
+    bool     postMmcssApplied = false;
+    uint32_t postMmcssCpu     = 0U;
     if (!useNoMmcss) {
         DWORD taskIndex = 0;
         HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
@@ -1412,21 +1530,28 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
         // Re-apply explicit or auto-followed CPU pin after MMCSS enrollment because
         // Windows 10 AvSetMmThreadPriority can reset pre-pin affinity.
         if (initTargetCpu != NUDDC_CPU_UNCHANGED) {
-            uint32_t postMmcssCpu = 0U;
-            (void)ApplyThreadCpuAffinity(GetCurrentThread(), initTargetCpu, postMmcssCpu);
+            postMmcssApplied = ApplyThreadCpuAffinity(GetCurrentThread(), initTargetCpu, postMmcssCpu);
         }
     }
     (void)SetThreadPriorityBoost(GetCurrentThread(), TRUE);
     DisableThreadPowerThrottling(GetCurrentThread());
 
-    // Pre-touch 32 KB of committed worker stack pages and elevate host process QoS
-    // (HighQoS + MemoryPriority NORMAL) strictly for the duration of playback.
-    PreTouchWorkerStackPages();
+    // Pre-touch & VirtualLock 32 KiB of committed worker stack pages (2-stage VirtualQuery
+    // verified) so RT callback frames never incur stack page faults during playback.
+    ScopedRtStackLock rtStackLock;
+    (void)rtStackLock.LockCurrentThreadStackPages(ScopedRtStackLock::kDefaultStackLockBytes);
+
+    // Elevate host process QoS (HighQoS + MemoryPriority NORMAL) strictly for
+    // the duration of playback.
     ScopedPlaybackProcessQos processQosGuard(GetGlobalPlaybackProcessQos());
 
     // Initialize off-stack tuning & ASIOTime state before entering the pure hot RunLoop().
-    self->InitRunLoopCold();
+    self->InitRunLoopCold(initReqCpu, initTargetCpu, postMmcssApplied, postMmcssCpu);
     const bool kernelAbortedUnexpectedly = self->RunLoop();
+
+    // Explicitly unlock RT stack pages right after RunLoop() returns (strictly BEFORE
+    // exitFinalFn / FreeLibraryAndExitThread); RAII destructor remains as safety net.
+    rtStackLock.Unlock();
 
     self->m_inBufferSwitch = false;
     self->m_blockCommitted = true;
@@ -1459,6 +1584,14 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
     return 0;
 }
 
+#if defined(_MSC_VER)
+#if !defined(_DEBUG)
+#pragma optimize("s", off)
+#pragma optimize("t", on)
+#endif
+#pragma code_seg(".text$01hot")
+#endif
+
 __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
 {
     RunLoopLiveState& st = m_liveTuning;
@@ -1489,9 +1622,9 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
 
         // Keep unpinned ActiveAsioCpuIndex accurate across OS scheduler migrations
         // once per wakeup (zero extra writes when unchanged; zero cost when pinned).
-        if (((st.lastRequestedCpu == NUDDC_CPU_UNCHANGED)
-                ? NUDDC_DEFAULT_ASIO_CPU
-                : st.lastRequestedCpu) == NUDDC_CPU_UNCHANGED) {
+        static_assert(NUDDC_DEFAULT_ASIO_CPU == NUDDC_CPU_UNCHANGED,
+                      "Unpinned CPU tracking assumes NUDDC_DEFAULT_ASIO_CPU == NUDDC_CPU_UNCHANGED");
+        if (st.lastRequestedCpu == NUDDC_CPU_UNCHANGED) {
             const uint32_t curCpu = GetCurrentProcessorNumber();
             if (curCpu != st.currentAppliedCpu) {
                 st.currentAppliedCpu = curCpu;
@@ -1535,8 +1668,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             m_blockCommitted     = false;
             m_inBufferSwitch     = true;
 
-            if ((m_cfg.useTimeInfo || m_cfg.callbacks.bufferSwitch == nullptr) &&
-                m_cfg.callbacks.bufferSwitchTimeInfo != nullptr) {
+            if (st.callTimeInfo) {
                 const TimingSnapshot timing = ReadInterpolatedPosition(m_cfg.shmHeader, m_cfg.sampleRateHz);
                 m_asioTime.timeInfo.flags =
                     kSystemTimeValid | kSamplePositionValid | kSampleRateValid | kSpeedValid;
@@ -1563,19 +1695,17 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             }
 
             doubleBufferIndex ^= 1;
-
-            // Zero-syscall stop check (avoids per-block WaitForSingleObject kernel transition).
-            if (!m_running.load(std::memory_order_acquire)) {
-                break;
-            }
         }
 
         if (!m_running.load(std::memory_order_acquire)) {
             break;
         }
 
-        // Dispatch async host notifications strictly AFTER the ring is topped up to targetFill.
-        if (st.latencyChangedPending || m_cfg.onCheckPrefBufChange != nullptr) {
+        // Dispatch async host notifications strictly AFTER the ring is topped up to targetFill,
+        // gating the cold call so steady-state wakeups skip GetTickCount64() & cold iTLB touches.
+        if (st.latencyChangedPending ||
+            st.tuningGenCheckPrefBuf ||
+            (st.hasPrefBufCheck && m_blocksDone >= st.nextPrefBufPollBlock)) {
             DispatchPostRefillNotificationsCold();
         }
 
@@ -1628,9 +1758,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             (postPending <= static_cast<uint64_t>(st.lowWaterMark)) &&
             (postPending + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
             (postFree >= static_cast<uint64_t>(m_cfg.asioBufferFrames));
-        if (needNow ||
-            st.latencyChangedPending ||
-            (m_cfg.onCheckPrefBufChange != nullptr && st.tuningGenCheckPrefBuf)) {
+        if (needNow || st.latencyChangedPending || st.tuningGenCheckPrefBuf) {
             ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
             continue;
         }
@@ -1643,13 +1771,21 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
         const DWORD waitRes = WaitForSingleObject(m_cfg.hNotifyEvent, st.waitTimeoutMs);
         ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
 
-        if (waitRes == WAIT_FAILED || !m_running.load(std::memory_order_acquire)) {
+        if (waitRes == WAIT_FAILED) {
             break;
         }
     }
 
     return kernelAbortedUnexpectedly;
 }
+
+#if defined(_MSC_VER)
+#pragma code_seg()
+#if !defined(_DEBUG)
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
+#endif
 
 // =========================================================================
 // User-Space Page Pinning & Playback-Scoped Process QoS
@@ -1837,13 +1973,11 @@ void PersistentVaBuffer::ReleaseAndFree() noexcept
     }
 }
 
-bool FindPeTextSectionFromImage(const void* imageBase,
+bool FindPeHotSectionsFromImage(const void* imageBase,
                                 size_t maxProbeBytes,
-                                ModuleCodeSpan& outSpan) noexcept
+                                ModuleHotSections& outSections) noexcept
 {
-    outSpan.base  = nullptr;
-    outSpan.bytes = 0U;
-
+    outSections = ModuleHotSections{};
     if (imageBase == nullptr) {
         return false;
     }
@@ -1860,17 +1994,17 @@ bool FindPeTextSectionFromImage(const void* imageBase,
         return false;
     }
 
-    IMAGE_DOS_HEADER dos{};
-    std::memcpy(&dos, baseBytes, sizeof(dos));
-    if (dos.e_magic != IMAGE_DOS_SIGNATURE) {
-        return false;
-    }
-    if (dos.e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
-        dos.e_lfanew > 0x10000L) {
+    WORD dosMagic = 0U;
+    LONG lfAnew   = 0L;
+    std::memcpy(&dosMagic, baseBytes + offsetof(IMAGE_DOS_HEADER, e_magic), sizeof(dosMagic));
+    std::memcpy(&lfAnew, baseBytes + offsetof(IMAGE_DOS_HEADER, e_lfanew), sizeof(lfAnew));
+    if (dosMagic != IMAGE_DOS_SIGNATURE ||
+        lfAnew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
+        lfAnew > 0x10000L) {
         return false;
     }
 
-    const size_t ntOff = static_cast<size_t>(dos.e_lfanew);
+    const size_t ntOff = static_cast<size_t>(lfAnew);
     if (!withinProbe(ntOff, sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + sizeof(WORD))) {
         return false;
     }
@@ -1881,14 +2015,21 @@ bool FindPeTextSectionFromImage(const void* imageBase,
         return false;
     }
 
-    IMAGE_FILE_HEADER fileHdr{};
-    std::memcpy(&fileHdr, baseBytes + ntOff + sizeof(DWORD), sizeof(fileHdr));
-    if (fileHdr.NumberOfSections == 0U || fileHdr.NumberOfSections > 96U) {
+    const size_t fileHdrOff = ntOff + sizeof(DWORD);
+    WORD numSections = 0U;
+    WORD optSizeRaw  = 0U;
+    std::memcpy(&numSections,
+                baseBytes + fileHdrOff + offsetof(IMAGE_FILE_HEADER, NumberOfSections),
+                sizeof(numSections));
+    std::memcpy(&optSizeRaw,
+                baseBytes + fileHdrOff + offsetof(IMAGE_FILE_HEADER, SizeOfOptionalHeader),
+                sizeof(optSizeRaw));
+    if (numSections == 0U || numSections > 96U) {
         return false;
     }
 
-    const size_t optOff  = ntOff + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
-    const size_t optSize = static_cast<size_t>(fileHdr.SizeOfOptionalHeader);
+    const size_t optOff  = fileHdrOff + sizeof(IMAGE_FILE_HEADER);
+    const size_t optSize = static_cast<size_t>(optSizeRaw);
     if (optSize < sizeof(WORD) || !withinProbe(optOff, optSize)) {
         return false;
     }
@@ -1896,76 +2037,148 @@ bool FindPeTextSectionFromImage(const void* imageBase,
     WORD optMagic = 0U;
     std::memcpy(&optMagic, baseBytes + optOff, sizeof(optMagic));
 
-    size_t sizeOfImage = 0U;
+    static_assert(offsetof(IMAGE_OPTIONAL_HEADER32, SizeOfImage) ==
+                  offsetof(IMAGE_OPTIONAL_HEADER64, SizeOfImage),
+                  "PE32 and PE32+ SizeOfImage offsets must match");
+    size_t minOptSize = 0U;
     if (optMagic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
-        if (optSize < sizeof(IMAGE_OPTIONAL_HEADER32)) {
-            return false;
-        }
-        IMAGE_OPTIONAL_HEADER32 opt32{};
-        std::memcpy(&opt32, baseBytes + optOff, sizeof(opt32));
-        sizeOfImage = static_cast<size_t>(opt32.SizeOfImage);
+        minOptSize = sizeof(IMAGE_OPTIONAL_HEADER32);
     } else if (optMagic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        if (optSize < sizeof(IMAGE_OPTIONAL_HEADER64)) {
-            return false;
-        }
-        IMAGE_OPTIONAL_HEADER64 opt64{};
-        std::memcpy(&opt64, baseBytes + optOff, sizeof(opt64));
-        sizeOfImage = static_cast<size_t>(opt64.SizeOfImage);
+        minOptSize = sizeof(IMAGE_OPTIONAL_HEADER64);
     } else {
         return false;
     }
-
-    if (sizeOfImage < 4096U) {
+    if (optSize < minOptSize) {
         return false;
     }
-    if (maxProbeBytes != 0U && sizeOfImage > maxProbeBytes) {
+
+    DWORD sizeOfImageRaw = 0U;
+    std::memcpy(&sizeOfImageRaw,
+                baseBytes + optOff + offsetof(IMAGE_OPTIONAL_HEADER32, SizeOfImage),
+                sizeof(sizeOfImageRaw));
+    const size_t sizeOfImage = static_cast<size_t>(sizeOfImageRaw);
+    if (sizeOfImage < 4096U || (maxProbeBytes != 0U && sizeOfImage > maxProbeBytes)) {
         return false;
     }
 
     const size_t secTableOff   = optOff + optSize;
-    const size_t secTableBytes = static_cast<size_t>(fileHdr.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
-    if (secTableOff >= sizeOfImage || secTableBytes > (sizeOfImage - secTableOff)) {
-        return false;
-    }
-    if (!withinProbe(secTableOff, secTableBytes)) {
+    const size_t secTableBytes = static_cast<size_t>(numSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (secTableOff >= sizeOfImage || secTableBytes > (sizeOfImage - secTableOff) ||
+        !withinProbe(secTableOff, secTableBytes)) {
         return false;
     }
 
-    constexpr size_t kMaxLockableTextBytes = 16U * 1024U * 1024U;
-    for (uint16_t i = 0U; i < fileHdr.NumberOfSections; ++i) {
+    auto nameEquals = [](const BYTE (&secName)[IMAGE_SIZEOF_SHORT_NAME], const char* lit) noexcept -> bool {
+        for (size_t k = 0U; k < IMAGE_SIZEOF_SHORT_NAME; ++k) {
+            const char expected = *lit;
+            if (static_cast<char>(secName[k]) != expected) {
+                return false;
+            }
+            if (expected == '\0') {
+                return true;
+            }
+            ++lit;
+        }
+        return *lit == '\0';
+    };
+
+    constexpr size_t kMaxLockableSectionBytes = 16U * 1024U * 1024U;
+    ModuleCodeSpan textSpan{};
+    ModuleCodeSpan rdataSpan{};
+    ModuleCodeSpan dataSpan{};
+
+    for (uint16_t i = 0U; i < numSections; ++i) {
         IMAGE_SECTION_HEADER sec{};
         std::memcpy(&sec,
                     baseBytes + secTableOff + static_cast<size_t>(i) * sizeof(IMAGE_SECTION_HEADER),
                     sizeof(sec));
 
-        if (sec.Name[0] == '.' &&
-            sec.Name[1] == 't' &&
-            sec.Name[2] == 'e' &&
-            sec.Name[3] == 'x' &&
-            sec.Name[4] == 't' &&
-            sec.Name[5] == '\0' &&
-            (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0U) {
-            const size_t secRva  = static_cast<size_t>(sec.VirtualAddress);
-            const size_t secSize = (sec.Misc.VirtualSize != 0U)
-                ? static_cast<size_t>(sec.Misc.VirtualSize)
-                : static_cast<size_t>(sec.SizeOfRawData);
-            if (secRva == 0U ||
-                secSize == 0U ||
-                secSize > kMaxLockableTextBytes ||
-                secRva >= sizeOfImage ||
-                secSize > (sizeOfImage - secRva)) {
+        // Skip discardable sections (.reloc, INIT, etc.) and anything outside {.text, .rdata, .data}.
+        if ((sec.Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0U) {
+            continue;
+        }
+
+        const bool isText  = nameEquals(sec.Name, ".text") &&
+                             ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0U);
+        const bool isRdata = !isText && nameEquals(sec.Name, ".rdata") &&
+                             ((sec.Characteristics & IMAGE_SCN_MEM_READ) != 0U);
+        const bool isData  = !isText && !isRdata && nameEquals(sec.Name, ".data") &&
+                             ((sec.Characteristics & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE)) ==
+                              (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE));
+        if (!isText && !isRdata && !isData) {
+            continue;
+        }
+
+        const size_t secRva  = static_cast<size_t>(sec.VirtualAddress);
+        const size_t secSize = (sec.Misc.VirtualSize != 0U)
+            ? static_cast<size_t>(sec.Misc.VirtualSize)
+            : static_cast<size_t>(sec.SizeOfRawData);
+        if (secRva == 0U ||
+            secSize == 0U ||
+            secSize > kMaxLockableSectionBytes ||
+            secRva >= sizeOfImage ||
+            secSize > (sizeOfImage - secRva) ||
+            !withinProbe(secRva, secSize)) {
+            if (isText) {
                 return false;
             }
-            if (!withinProbe(secRva, secSize)) {
-                return false;
-            }
-            outSpan.base  = baseBytes + secRva;
-            outSpan.bytes = secSize;
-            return true;
+            continue;
+        }
+
+        if (isText && textSpan.base == nullptr) {
+            textSpan.base  = baseBytes + secRva;
+            textSpan.bytes = secSize;
+        } else if (isRdata && rdataSpan.base == nullptr) {
+            rdataSpan.base  = baseBytes + secRva;
+            rdataSpan.bytes = secSize;
+        } else if (isData && dataSpan.base == nullptr) {
+            dataSpan.base  = baseBytes + secRva;
+            dataSpan.bytes = secSize;
         }
     }
 
-    return false;
+    if (textSpan.base == nullptr || textSpan.bytes == 0U) {
+        return false;
+    }
+
+    // Strict 4 KB page non-overlap guard: Windows VirtualUnlock operates at page granularity,
+    // so never add a secondary span whose rounded 4 KB page range overlaps any accepted span.
+    auto overlapsAnyAcceptedPage = [&outSections](const ModuleCodeSpan& cand) noexcept -> bool {
+        constexpr uintptr_t kPageMask = static_cast<uintptr_t>(4095U);
+        const uintptr_t candStart = reinterpret_cast<uintptr_t>(cand.base) & ~kPageMask;
+        const uintptr_t candEnd   = (reinterpret_cast<uintptr_t>(cand.base) + cand.bytes - 1U) & ~kPageMask;
+        for (size_t i = 0U; i < outSections.count; ++i) {
+            const uintptr_t accStart = reinterpret_cast<uintptr_t>(outSections.spans[i].base) & ~kPageMask;
+            const uintptr_t accEnd   = (reinterpret_cast<uintptr_t>(outSections.spans[i].base) +
+                                        outSections.spans[i].bytes - 1U) & ~kPageMask;
+            if (candStart <= accEnd && accStart <= candEnd) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    outSections.spans[outSections.count++] = textSpan;
+    if (rdataSpan.base != nullptr && rdataSpan.bytes > 0U && !overlapsAnyAcceptedPage(rdataSpan)) {
+        outSections.spans[outSections.count++] = rdataSpan;
+    }
+    if (dataSpan.base != nullptr && dataSpan.bytes > 0U && !overlapsAnyAcceptedPage(dataSpan)) {
+        outSections.spans[outSections.count++] = dataSpan;
+    }
+    return true;
+}
+
+bool FindPeTextSectionFromImage(const void* imageBase,
+                                size_t maxProbeBytes,
+                                ModuleCodeSpan& outSpan) noexcept
+{
+    outSpan = ModuleCodeSpan{};
+    ModuleHotSections sections{};
+    if (!FindPeHotSectionsFromImage(imageBase, maxProbeBytes, sections) || sections.count == 0U) {
+        return false;
+    }
+    outSpan = sections.spans[0];
+    return true;
 }
 
 bool RefcountedCodePin::AcquireForModule(HMODULE moduleBase) noexcept
@@ -1981,24 +2194,38 @@ bool RefcountedCodePin::AcquireForModule(HMODULE moduleBase) noexcept
         return true;
     }
 
-    ModuleCodeSpan span{};
-    if (!FindPeTextSectionFromImage(moduleBase, 0U, span) ||
-        span.base == nullptr ||
-        span.bytes == 0U) {
+    ModuleHotSections sections{};
+    if (!FindPeHotSectionsFromImage(moduleBase, 0U, sections) ||
+        sections.count == 0U ||
+        sections.spans[0].base == nullptr ||
+        sections.spans[0].bytes == 0U) {
         ReleaseSRWLockExclusive(&m_lock);
         return false;
     }
 
-    (void)TryPrefetchVirtualRange(span.base, static_cast<SIZE_T>(span.bytes));
-    PreTouchReadOnlyPages(span.base, span.bytes);
-    if (!TryVirtualLockWithWsExpand(const_cast<void*>(span.base), static_cast<SIZE_T>(span.bytes))) {
-        ReleaseSRWLockExclusive(&m_lock);
-        return false;
+    // Lock .text (required) first, then .rdata / .data (best-effort). Record ONLY spans
+    // whose VirtualLock succeeded so Release() unlocks 100% symmetrically.
+    // Note: TryVirtualLockWithWsExpand already invokes TryPrefetchVirtualRange internally.
+    size_t lockedCount = 0U;
+    size_t lockedBytes = 0U;
+    for (size_t i = 0U; i < sections.count && lockedCount < ModuleHotSections::kMaxSpans; ++i) {
+        const ModuleCodeSpan& sp = sections.spans[i];
+        PreTouchReadOnlyPages(sp.base, sp.bytes);
+        if (TryVirtualLockWithWsExpand(const_cast<void*>(sp.base), static_cast<SIZE_T>(sp.bytes))) {
+            m_pinnedSpans[lockedCount++] = sp;
+            lockedBytes += sp.bytes;
+        } else if (i == 0U) {
+            // Required .text lock failed: abort cleanly without leaking any lock.
+            m_pinnedCount      = 0U;
+            m_totalPinnedBytes = 0U;
+            ReleaseSRWLockExclusive(&m_lock);
+            return false;
+        }
     }
 
-    m_pinnedBase = span.base;
-    m_pinnedSize = span.bytes;
-    m_refCount   = 1U;
+    m_pinnedCount      = lockedCount;
+    m_totalPinnedBytes = lockedBytes;
+    m_refCount         = 1U;
     ReleaseSRWLockExclusive(&m_lock);
     return true;
 }
@@ -2009,12 +2236,15 @@ void RefcountedCodePin::Release() noexcept
     if (m_refCount > 0U) {
         --m_refCount;
         if (m_refCount == 0U) {
-            if (m_pinnedBase != nullptr && m_pinnedSize > 0U) {
-                (void)VirtualUnlock(const_cast<void*>(m_pinnedBase),
-                                    static_cast<SIZE_T>(m_pinnedSize));
+            for (size_t i = 0U; i < m_pinnedCount; ++i) {
+                if (m_pinnedSpans[i].base != nullptr && m_pinnedSpans[i].bytes > 0U) {
+                    (void)VirtualUnlock(const_cast<void*>(m_pinnedSpans[i].base),
+                                        static_cast<SIZE_T>(m_pinnedSpans[i].bytes));
+                }
+                m_pinnedSpans[i] = ModuleCodeSpan{};
             }
-            m_pinnedBase = nullptr;
-            m_pinnedSize = 0U;
+            m_pinnedCount      = 0U;
+            m_totalPinnedBytes = 0U;
         }
     }
     ReleaseSRWLockExclusive(&m_lock);
@@ -2031,7 +2261,7 @@ uint32_t RefcountedCodePin::GetRefCount() const noexcept
 bool RefcountedCodePin::IsPinned() const noexcept
 {
     AcquireSRWLockShared(&m_lock);
-    const bool pinned = (m_refCount > 0U && m_pinnedBase != nullptr && m_pinnedSize > 0U);
+    const bool pinned = (m_refCount > 0U && m_pinnedCount > 0U && m_totalPinnedBytes > 0U);
     ReleaseSRWLockShared(&m_lock);
     return pinned;
 }
@@ -2039,9 +2269,126 @@ bool RefcountedCodePin::IsPinned() const noexcept
 size_t RefcountedCodePin::GetPinnedBytes() const noexcept
 {
     AcquireSRWLockShared(&m_lock);
-    const size_t bytes = (m_refCount > 0U) ? m_pinnedSize : 0U;
+    const size_t bytes = (m_refCount > 0U) ? m_totalPinnedBytes : 0U;
     ReleaseSRWLockShared(&m_lock);
     return bytes;
+}
+
+size_t RefcountedCodePin::GetPinnedSpanCount() const noexcept
+{
+    AcquireSRWLockShared(&m_lock);
+    const size_t count = (m_refCount > 0U) ? m_pinnedCount : 0U;
+    ReleaseSRWLockShared(&m_lock);
+    return count;
+}
+
+ScopedRtStackLock::~ScopedRtStackLock() noexcept
+{
+    Unlock();
+}
+
+void ScopedRtStackLock::Unlock() noexcept
+{
+    if (m_base != nullptr && m_bytes > 0U) {
+        (void)VirtualUnlock(m_base, static_cast<SIZE_T>(m_bytes));
+    }
+    m_base  = nullptr;
+    m_bytes = 0U;
+}
+
+__declspec(noinline) bool ScopedRtStackLock::LockCurrentThreadStackPages(size_t targetBytes) noexcept
+{
+    Unlock();
+    if (targetBytes == 0U) {
+        return false;
+    }
+
+    constexpr size_t kPageSize    = 4096U;
+    constexpr size_t kPageMask    = kPageSize - 1U;
+    constexpr size_t kMaxLockSize = 64U * 1024U;
+    const size_t clampedTarget = (targetBytes > kMaxLockSize) ? kMaxLockSize : targetBytes;
+    const size_t alignedLen    = (clampedTarget + kPageMask) & ~kPageMask;
+
+    // Pre-touch 32 KiB below the caller frame so guard-page expansion and initial
+    // zero-page faults finish before Stage 1 / Stage 2 VirtualQuery validation.
+    PreTouchWorkerStackPages();
+
+    volatile uint8_t anchor = 0U;
+    const uintptr_t anchorAddr = reinterpret_cast<uintptr_t>(&anchor);
+    const uintptr_t anchorPage = anchorAddr & ~static_cast<uintptr_t>(kPageMask);
+
+    // Stage 1 VirtualQuery: inspect committed stack region starting at anchorPage to obtain
+    // StackBase (stackBase = anchorPage + mbiAnchor.RegionSize) and AllocationBase.
+    // Note: VirtualQuery sets BaseAddress to the queried page and RegionSize upward to StackBase.
+    MEMORY_BASIC_INFORMATION mbiAnchor{};
+    if (VirtualQuery(reinterpret_cast<const void*>(anchorPage), &mbiAnchor, sizeof(mbiAnchor)) != sizeof(mbiAnchor)) {
+        return false;
+    }
+    if (mbiAnchor.State != MEM_COMMIT ||
+        (mbiAnchor.Protect & 0xFFU) != PAGE_READWRITE ||
+        (mbiAnchor.Protect & PAGE_GUARD) != 0U ||
+        mbiAnchor.RegionSize < kPageSize) {
+        return false;
+    }
+
+    const uintptr_t allocBase  = reinterpret_cast<uintptr_t>(mbiAnchor.AllocationBase);
+    const uintptr_t regionBase = reinterpret_cast<uintptr_t>(mbiAnchor.BaseAddress);
+    if (mbiAnchor.RegionSize > (static_cast<size_t>(-1) - regionBase)) {
+        return false;
+    }
+    const uintptr_t stackBase = regionBase + static_cast<uintptr_t>(mbiAnchor.RegionSize);
+    if (anchorPage < regionBase || anchorPage >= stackBase || stackBase <= allocBase) {
+        return false;
+    }
+
+    // Upper end includes anchorPage AND the caller frame page immediately above it
+    // (anchorPage + 2 * 4096 avoids off-by-one when anchor sits near the top of anchorPage),
+    // clamped strictly to StackBase.
+    uintptr_t highEnd = stackBase;
+    if (anchorPage <= (static_cast<uintptr_t>(-1) - (2U * kPageSize))) {
+        const uintptr_t desiredHigh = anchorPage + (2U * kPageSize);
+        if (desiredHigh < highEnd) {
+            highEnd = desiredHigh;
+        }
+    }
+    if (highEnd <= allocBase) {
+        return false;
+    }
+
+    const size_t maxFromAlloc = static_cast<size_t>(highEnd - allocBase) & ~kPageMask;
+    const size_t lockLen      = (alignedLen <= maxFromAlloc) ? alignedLen : maxFromAlloc;
+    if (lockLen == 0U || highEnd < lockLen) {
+        return false;
+    }
+    const uintptr_t lowPage = highEnd - lockLen;
+
+    // Stage 2 VirtualQuery: query upward from lowPage to verify [lowPage .. lowPage + lockLen)
+    // is a single contiguous MEM_COMMIT PAGE_READWRITE non-guard span of the same stack AllocationBase.
+    MEMORY_BASIC_INFORMATION mbiLow{};
+    if (VirtualQuery(reinterpret_cast<const void*>(lowPage), &mbiLow, sizeof(mbiLow)) != sizeof(mbiLow)) {
+        return false;
+    }
+    if (mbiLow.AllocationBase != mbiAnchor.AllocationBase ||
+        mbiLow.State != MEM_COMMIT ||
+        (mbiLow.Protect & 0xFFU) != PAGE_READWRITE ||
+        (mbiLow.Protect & PAGE_GUARD) != 0U ||
+        mbiLow.RegionSize < lockLen) {
+        return false;
+    }
+    const uintptr_t lowRegionBase = reinterpret_cast<uintptr_t>(mbiLow.BaseAddress);
+    if (lowPage < lowRegionBase ||
+        mbiLow.RegionSize > (static_cast<size_t>(-1) - lowRegionBase) ||
+        (lowRegionBase + static_cast<uintptr_t>(mbiLow.RegionSize)) < (lowPage + lockLen)) {
+        return false;
+    }
+
+    void* const lockPtr = reinterpret_cast<void*>(lowPage);
+    if (!TryVirtualLockWithWsExpand(lockPtr, static_cast<SIZE_T>(lockLen))) {
+        return false;
+    }
+    m_base  = lockPtr;
+    m_bytes = lockLen;
+    return true;
 }
 
 RefcountedCodePin& GetGlobalDllCodePin() noexcept
@@ -2214,5 +2561,9 @@ PlaybackProcessQosManager& GetGlobalPlaybackProcessQos() noexcept
 {
     return g_playbackProcessQos;
 }
+
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("", on)
+#endif
 
 } // namespace nuddc::asio

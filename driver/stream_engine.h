@@ -94,22 +94,29 @@ NuddcStreamReclampIdleTuning(
     _In_ BOOLEAN PublishToAsioShm
 );
 
+/* Zero-padded 28B CAS-checked metadata sub-struct (enables 1-call equality check in .text) */
+typedef struct _NUDDC_LIVE_TUNING_CAS_META {
+    uint32_t RateHz;
+    uint32_t KsBufferFrames;
+    uint32_t KsNotificationCount;
+    LONG     StreamState;
+    uint16_t RequestedPrerollMs;
+    uint8_t  IsWasapiWithBuf;
+    uint8_t  KsPacketMode;
+    uint8_t  KsFrameStrideBytes;
+    uint8_t  PoolAllocated;
+    uint8_t  PoolMaxUrbMs;
+    uint8_t  PoolOutSlots;
+    uint8_t  PoolMaxFbUrbMs;
+    uint8_t  ReservedPad[3];
+} NUDDC_LIVE_TUNING_CAS_META;
+C_ASSERT(sizeof(NUDDC_LIVE_TUNING_CAS_META) == 28);
+
 /* Shared SpinLock snapshot of live tuning + WaveRT geometry (used by stream_engine, ks_bus, ioctl) */
 typedef struct _NUDDC_LIVE_TUNING_SNAPSHOT {
-    NUDDC_TUNING_PARAMS ActiveTuning;
-    uint32_t            RateHz;
-    uint32_t            KsBufferFrames;
-    uint32_t            KsNotificationCount;
-    LONG                StreamState;
-    uint16_t            RequestedPrerollMs;
-    uint8_t             IsWasapiWithBuf;
-    uint8_t             KsPacketMode;
-    uint8_t             KsFrameStrideBytes;
-    uint8_t             ChainedMdlFallbackLatched;
-    uint8_t             PoolAllocated;
-    uint8_t             PoolMaxUrbMs;
-    uint8_t             PoolOutSlots;
-    uint8_t             PoolMaxFbUrbMs;
+    NUDDC_TUNING_PARAMS        ActiveTuning;
+    NUDDC_LIVE_TUNING_CAS_META Cas;
+    uint8_t                    ChainedMdlFallbackLatched;
 } NUDDC_LIVE_TUNING_SNAPSHOT;
 
 /* Shared non-paged SpinLock snapshot/commit helpers (eliminates per-TU duplicates from .text) */
@@ -171,4 +178,25 @@ void
 NuddcKernelTuningApplyZeroCopyStrideClamp(
     _Inout_ NUDDC_TUNING_PARAMS* Params,
     _In_ uint8_t FrameStrideBytes
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+uint32_t
+NuddcKernelResolveWasapiEffPacketMode(
+    _In_ uint32_t SampleRateHz,
+    _In_ uint32_t BufferFrames,
+    _In_ uint32_t NotificationCount,
+    _In_ uint32_t IsPacketMode
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+void
+NuddcKernelClampTuningForSession(
+    _Inout_ NUDDC_TUNING_PARAMS* Params,
+    _In_    uint32_t RateHz,
+    _In_    BOOLEAN IsWasapi,
+    _In_    uint32_t KsBufferFrames,
+    _In_    uint32_t KsNotificationCount,
+    _In_    uint8_t KsPacketMode,
+    _In_    uint8_t KsFrameStrideBytes
 );

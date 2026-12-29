@@ -18,6 +18,32 @@ NuddcKsBusInitInDeviceAdd(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
 );
 
+/* Zero-array scalar 8-slot PKEVENT pack (eliminates /GS stack buffer in DPC & SignalAll) */
+C_ASSERT(NUDDC_KS_MAX_NOTIFY_EVENTS == 8);
+typedef struct _NUDDC_WAVERT_EVENT_PACK {
+    PKEVENT E0;
+    PKEVENT E1;
+    PKEVENT E2;
+    PKEVENT E3;
+    PKEVENT E4;
+    PKEVENT E5;
+    PKEVENT E6;
+    PKEVENT E7;
+    uint32_t Count;
+} NUDDC_WAVERT_EVENT_PACK;
+C_ASSERT(FIELD_OFFSET(NUDDC_WAVERT_EVENT_PACK, E7) == (7U * sizeof(PKEVENT)));
+
+void
+NuddcCaptureWaveRtEventsLocked(
+    _In_    PNUDDC_KS_STATE Ks,
+    _Inout_ NUDDC_WAVERT_EVENT_PACK* Pack
+);
+
+void
+NuddcSignalWaveRtEventPack(
+    _In_ const NUDDC_WAVERT_EVENT_PACK* Pack
+);
+
 /*
  * Signal all registered WaveRT notification events safely outside Engine.SpinLock
  * (used on SurpriseRemoval / StopAndDrain error wakeups).

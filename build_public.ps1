@@ -4,7 +4,7 @@
 .SYNOPSIS
     Clean build, full QA gate, disposable test-signing (zero LocalMachine pollution;
     private key immediately shredded), and release ZIP generator for
-    NU-DDC Unofficial Minimal Driver v1.2.3 (Public Edition).
+    NU-DDC Unofficial Minimal Driver v1.2.4 (Public Edition).
 .PARAMETER AsioSdkDir
     Path to unpacked Steinberg ASIO SDK (must contain common\iasiodrv.h).
 .PARAMETER Clean
@@ -12,8 +12,8 @@
 .PARAMETER CreateDisposableSignedRelease
     Generate a one-time disposable RSA-2048/SHA-256 test certificate, sign binaries
     and Win10/Win11 catalogs, immediately destroy the private key, and emit:
-      - release\NU-DDC_Unofficial_Driver_v1.2.3_win64.zip
-      - release\NU-DDC_Unofficial_Driver_v1.2.3_source.zip
+      - release\NU-DDC_Unofficial_Driver_v1.2.4_win64.zip
+      - release\NU-DDC_Unofficial_Driver_v1.2.4_source.zip
       - release\SHA256SUMS.txt
 .NOTES
     Windows PowerShell 5.1 compatible. UTF-8 with BOM (references Japanese README filename).
@@ -25,7 +25,7 @@ param(
     [switch]$Clean,
     [switch]$CreateDisposableSignedRelease,
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$ReleaseVersion = '1.2.3'
+    [string]$ReleaseVersion = '1.2.4'
 )
 
 Set-StrictMode -Version Latest
@@ -106,14 +106,14 @@ if (-not (Test-Path -LiteralPath $ctest)) {
     if ($ctestCmd) { $ctest = $ctestCmd.Source }
     else { throw 'ctest.exe not found (install Visual Studio CMake tools or add standalone CMake to PATH).' }
 }
-$dumpbinItem = Get-ChildItem -LiteralPath (Join-Path $vsInstall 'VC\Tools\MSVC') -Recurse -Filter 'dumpbin.exe' -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -match 'Hostx64\\x64' } |
-    Sort-Object FullName -Descending |
-    Select-Object -First 1
-if ($null -eq $dumpbinItem) { throw "dumpbin.exe (Hostx64\x64) not found under $vsInstall\VC\Tools\MSVC" }
-$dumpbin   = $dumpbinItem.FullName
-$inf2cat   = Find-WdkTool -SubDir 'bin' -RelPaths @('x86\inf2cat.exe', 'x64\inf2cat.exe')
-$signtool  = Find-WdkTool -SubDir 'bin' -RelPaths @('x64\signtool.exe', 'x86\signtool.exe')
+$msvcRoot = Join-Path $vsInstall 'VC\Tools\MSVC'
+$dumpbin  = ''
+foreach ($msvcDir in @(Get-ChildItem -LiteralPath $msvcRoot -Directory -ErrorAction SilentlyContinue |
+    Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending)) {
+    $cand = Join-Path $msvcDir.FullName 'bin\Hostx64\x64\dumpbin.exe'
+    if (Test-Path -LiteralPath $cand -PathType Leaf) { $dumpbin = $cand; break }
+}
+if (-not $dumpbin) { throw "dumpbin.exe (Hostx64\x64) not found under $msvcRoot" }
 $infverif  = Find-WdkTool -SubDir 'Tools' -RelPaths @('x64\infverif.exe', 'x86\infverif.exe')
 $apival    = Find-WdkTool -SubDir 'bin' -RelPaths @('x64\apivalidator.exe')
 $uniXml    = Find-WdkTool -SubDir 'build' -RelPaths @('universalDDIs\x64\UniversalDDIs.xml')
@@ -217,15 +217,23 @@ $commonVerRegex = '(?m)^\s*\$script:NuddcPublicVersion\s*=\s*''' + [regex]::Esca
 if ([System.IO.File]::ReadAllText($commonPsPath) -notmatch $commonVerRegex) {
     throw ("scripts\_nuddc_public_common.ps1 NuddcPublicVersion mismatch (expected {0})" -f $expectedFileVer)
 }
+$asciiCheckedFiles = New-Object System.Collections.Generic.List[object]
 foreach ($psFile in @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'scripts') -Filter '*.ps1' -File)) {
-    $psBytes = [System.IO.File]::ReadAllBytes($psFile.FullName)
-    foreach ($pb in $psBytes) {
+    $asciiCheckedFiles.Add([PSCustomObject]@{ Label = "scripts\$($psFile.Name)"; Path = $psFile.FullName })
+}
+foreach ($infFile in @($infDirect, $infHybrid, $infKs)) {
+    $asciiCheckedFiles.Add([PSCustomObject]@{ Label = "inf\$(Split-Path -Leaf $infFile)"; Path = $infFile })
+}
+$asciiCheckedFiles.Add([PSCustomObject]@{ Label = 'gui\build_gui.ps1'; Path = (Join-Path $RepoRoot 'gui\build_gui.ps1') })
+foreach ($af in $asciiCheckedFiles) {
+    $afBytes = [System.IO.File]::ReadAllBytes($af.Path)
+    foreach ($pb in $afBytes) {
         if ($pb -ge 0x80) {
-            throw ("Non-ASCII byte (0x{0:X2}) detected in scripts\{1}" -f $pb, $psFile.Name)
+            throw ("Non-ASCII byte (0x{0:X2}) detected in {1}" -f $pb, $af.Label)
         }
     }
 }
-Write-Host ("[OK] INF DriverVer, script version (v{0}), and scripts\*.ps1 7-bit ASCII verified." -f $expectedFileVer) -ForegroundColor Green
+Write-Host ("[OK] INF DriverVer, script version (v{0}), and 7-bit ASCII (scripts\*.ps1, inf\*.inf, gui\build_gui.ps1) verified." -f $expectedFileVer) -ForegroundColor Green
 
 if (-not $CreateDisposableSignedRelease) {
     Write-Host "`n[PASS] Clean public build & all QA gates PASSED (no signed ZIP requested)." -ForegroundColor Green
@@ -234,6 +242,8 @@ if (-not $CreateDisposableSignedRelease) {
 
 # 7. Disposable One-Time Test Signing (Zero LocalMachine Store Pollution; Private Key Immediately Destroyed)
 Write-Step '7/7 Creating Disposable Test-Signed Release ZIP + GPLv3 Source ZIP + SHA256SUMS'
+$inf2cat  = Find-WdkTool -SubDir 'bin' -RelPaths @('x86\inf2cat.exe', 'x64\inf2cat.exe')
+$signtool = Find-WdkTool -SubDir 'bin' -RelPaths @('x64\signtool.exe', 'x86\signtool.exe')
 [void][System.IO.Directory]::CreateDirectory($ReleaseDir)
 
 $stageRoot  = Join-Path $BuildRoot '_release_stage'
@@ -277,11 +287,14 @@ try {
     Write-Host ("[OK] Disposable cert & CNG private key exported & removed from CurrentUser\My (Thumbprint={0})" -f $createdThumb) -ForegroundColor Green
 
     function Sign-WithPfx {
-        param([string]$FilePath)
-        Invoke-Checked $signtool @('sign', '/fd', 'SHA256', '/f', $pfxPath, '/p', $pfxPassStr, $FilePath)
+        param([string[]]$FilePaths)
+        $signArgs = New-Object System.Collections.Generic.List[string]
+        foreach ($tok in @('sign', '/fd', 'SHA256', '/f', $pfxPath, '/p', $pfxPassStr)) { $signArgs.Add($tok) }
+        foreach ($fp in $FilePaths) { $signArgs.Add($fp) }
+        Invoke-Checked $signtool $signArgs.ToArray()
     }
 
-    # Sign shared binaries once (identical SHA-256 across Direct and Hybrid)
+    # Sign shared binaries once in a single batched invocation (identical SHA-256 across Direct and Hybrid)
     $signedBinDir = Join-Path $BuildRoot '_signed_bins'
     if (Test-Path -LiteralPath $signedBinDir) { Remove-Item -LiteralPath $signedBinDir -Recurse -Force }
     [void][System.IO.Directory]::CreateDirectory($signedBinDir)
@@ -300,9 +313,7 @@ try {
     Copy-Item -LiteralPath $exeCtl    -Destination $sCtl    -Force
     Copy-Item -LiteralPath $exeGui    -Destination $sGui    -Force
 
-    foreach ($f in @($sParent, $sKs, $sAsio64, $sAsio32, $sCtl, $sGui)) {
-        Sign-WithPfx -FilePath $f
-    }
+    Sign-WithPfx -FilePaths @($sParent, $sKs, $sAsio64, $sAsio32, $sCtl, $sGui)
 
     # Generate & sign Windows 10 (2004+) + Windows 11 (21H2..25H2) catalogs in isolated dirs
     $osList = '/os:10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64'
@@ -318,17 +329,20 @@ try {
     Copy-Item -LiteralPath $sParent   -Destination (Join-Path $stDirect 'nuddc_drv.sys') -Force
     Copy-Item -LiteralPath $infDirect -Destination (Join-Path $stDirect 'nuddc_direct.inf') -Force
     Invoke-Checked $inf2cat @("/driver:$stDirect", $osList, '/uselocaltime')
-    Sign-WithPfx -FilePath (Join-Path $stDirect 'nuddc_direct.cat')
 
     Copy-Item -LiteralPath $sParent   -Destination (Join-Path $stHybrid 'nuddc_drv.sys') -Force
     Copy-Item -LiteralPath $infHybrid -Destination (Join-Path $stHybrid 'nuddc_hybrid.inf') -Force
     Invoke-Checked $inf2cat @("/driver:$stHybrid", $osList, '/uselocaltime')
-    Sign-WithPfx -FilePath (Join-Path $stHybrid 'nuddc_hybrid.cat')
 
     Copy-Item -LiteralPath $sKs   -Destination (Join-Path $stKs 'nuddc_ks.sys') -Force
     Copy-Item -LiteralPath $infKs -Destination (Join-Path $stKs 'nuddc_ks.inf') -Force
     Invoke-Checked $inf2cat @("/driver:$stKs", $osList, '/uselocaltime')
-    Sign-WithPfx -FilePath (Join-Path $stKs 'nuddc_ks.cat')
+
+    Sign-WithPfx -FilePaths @(
+        (Join-Path $stDirect 'nuddc_direct.cat'),
+        (Join-Path $stHybrid 'nuddc_hybrid.cat'),
+        (Join-Path $stKs     'nuddc_ks.cat')
+    )
 
     # Assemble binary release layout
     $dstDirect  = Join-Path $distRoot 'drivers\direct'

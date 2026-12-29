@@ -1,9 +1,48 @@
-# Changelog / パッチノート（`v1.0.0.0` → `v1.2.3`）
+# Changelog / パッチノート（`v1.0.0.0` → `v1.2.4`）
 
-WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.3`）までの全更新履歴です。  
+WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.4`）までの全更新履歴です。  
 USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0）であり、XMOS / Thesycon / JLsounds 製ドライバのコードやバイナリは一切含みません。
 
 > `v1.0.0.0` 〜 `v1.1.0.21` は個人開発フェーズの更新履歴、`v1.2.0` 以降が一般公開向け **Public Edition** です。
+
+---
+
+## `v1.2.4`（2026-12-29 — 安定版 / Latest 推奨版）
+
+`v1.2.1` 〜 `v1.2.3` の先行版で検証してきたすべての改善を統合したうえで、カーネル・ASIO・CLI・GUI・導入スクリプトの全層にわたる **命令キャッシュ（iTLB）極小化・再生中 EP0 制御通信の完全隔離・リアルタイムスレッドのページフォルト防止（RT6）・GUI 静音化（1 プロセス取得＆最小化自動停止）・スクリプト `cfgmgr32` 高速化** を仕上げた、**旧安定版 `v1.2.0` を置き換える新しい推奨版（Stable / Latest）** です。
+
+### 音質・静粛性・リアルタイム性の改善
+- **カーネルの再生ホットパスを 2 ページ以内へ完全圧縮（iTLB 圧縮）**：再生中に毎ミリ秒動く OUT / FB 送受信処理（Hot-6 関数・計 `6,620 B`）を `.text$01hot` へ 3 層再配置し、定常 OUT 経路を **1.39 ページ**（全体 2 ページ以内・XMM / 除算 / `lfence` / `/GS` すべて **0**）へ集約。Hybrid 子ドライバ（`nuddc_ks.sys`）も常駐 `.text`（`3,302 B`）と `.rdata`（`4,072 B`）をそれぞれ **1 ページ（4 KB）以内** へ極小化しました。
+- **再生中の USB 制御通信（EP0）を完全隔離＆監視化**：EP0 制御系の関数をすべて非常駐 `PAGE` 領域へ退避し、再生中（`RUNNING`）に意図しない EP0 制御通信が走らないか監視するカウンタ（`StreamingEp0ControlCount`）を導入しました。
+- **ASIO 再生コアを「単一 1 ページ（4 KB）」へ完結 ＆ ページフォルトを徹底防止（RT6）**：
+  - x64 / x86 ともに ASIO 再生ループ中枢を `.text$01hot` 先頭 1 ページへ収容し、再生スレッドのスタック **32 KiB** 事前ロックおよび DLL の `.text` / `.rdata` / `.data` 3 セクション固定により再生中のページフォルトを防止。
+  - `outputReady()` 内のスレッド ID 取得を Windows API 呼び出しから TEB 直接読み取りへ置換し、`0-SIMD` / `0-SIMD-NT` モードを純整数 4 倍ループ展開（XMM・`memcpy` ともに **0**）へ強化。
+  - 32-bit（x86）版の位置補間から 64-bit 除算・乗算（`__aulldiv` / `__allmul`）と共有メモリロックを完全排除し、x64 版の CET（Control-flow Enforcement）有効化・不要 Volatile metadata ゼロ化も実施しました。
+  - デバイス探索に軽量な `QueryDosDeviceW` 2 パス方式を優先採用し、初期化時の不要な DLL ロードを削減しました。
+
+### コントロールパネル・CLI・スクリプトの静音化 ＆ 高速化
+- **新コマンド `nuddc-ctl snapshot` で GUI の状態取得を「3 プロセス → 1 プロセス」へ統合**：従来 `caps`・`stats`・`diag` を 3 回起動（7 IOCTL）していた状態取得を 1 回の起動・1 ハンドル・4 IOCTL に集約し、GUI 更新時の CPU／プロセス生成負荷を大幅削減。ASIO バッファ変更も GUI から直接 HKCU へ書き込む方式へ軽量化しました。
+- **GUI 最小化時のライブ監視自動停止を追加**：メイン画面または診断・ログ画面を最小化すると、1 Hz ライブ監視とカーネル側の `TelemetryLease` を自動で停止して完全静音へ復帰します（画面を戻しても勝手には再開しません）。
+- **WPF 描画ノイズ・スレッド数の徹底抑制**：値が同じテキストや枠線の再代入を防ぐ WPF 差分ガード（定常監視時の不要な `WM_SETTEXT` **0 回**）、専用バックグラウンドスレッド化（`Threads=11` / `Handles=354` / `GDI=1` / `USER=8`）、設定適用後の手元データ即時反映を実装しました。
+- **導入スクリプトから WMI / `Get-PnpDevice` を完全廃止（約 1,150 倍高速化）**：Windows 標準の `cfgmgr32.dll` 直接呼び出しへ置き換え、デバイス検索を約 3 秒 → 約 2.6 ms へ高速化。`CM_Get_Device_IDW` 正規化・`DN_STARTED` 判定整合・Hybrid 子デバイス検出時の空配列バグ修正・証明書照合の O(1) 化も実施しました。
+
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+- **カーネル（`driver/`・`driver_ks/`）**：
+  - KMDF 1.31（`K3b`・Win10 2004+）要件へ整合、`#pragma code_seg(".text$01hot" / ".text$02hot" / ".text$03hot")` の 3 層ホット配置により Hot-6 = `6,620 B`（定常 OUT `5,696 B` = 1.39 pg ≤ 2 pg、0 XMM / 0 DIV / 0 LFENCE / 0 /GS）、`PAGE` = `35,726 B`（8.72 pg ≤ 9 pg）。
+  - `NUDDC_OUT_SUBMIT_PLAN`（64 B = 1 CL）、`DmaBufPages`、`NUDDC_STATS_RAW_SNAP`（264 B）、`StreamingEp0ControlCount`（`PAGE` 関数からのみインクリメント）を実装。
+  - `nuddc_ks.sys`：`.text = 3,302 B`（0.81 pg ≤ 1 pg）・`.rdata = 4,072 B`（0.99 pg ≤ 1 pg）・`PAGE = 12,258 B`（2.99 pg ≤ 3 pg）、`ProcessLocalNotifyEvents` 統合、WDK PREfast（Debug x64）**0 警告**・ApiValidator Universal **2/2 PASS**。
+- **ASIO / CLI（`asio/`・`ctl/`）**：
+  - `.text$01hot` 単一ページ完結（x64・x86 とも `p0` 1 ページ完結）、`TryExtrapolateFrames10MHzU32`（x86 `__aulldiv` / `__allmul` = 0）、`MmcssThreadConfig` CL0 最適化、`0-SIMD` / `0-SIMD-NT` 4x `no_vector` 展開（0 XMM / 0 `memcpy`）。
+  - RT6：TEB 直接 TID 読み取り、`ScopedRtStackLock`（32 KiB 2 段階 `VirtualQuery` 検証付）、`FindPeHotSectionsFromImage`（`.text`/`.rdata`/`.data` 3 セクション固定）、`QueryDosDeviceW` 2 パス探索優先、`/DELAYLOAD`（`CFGMGR32.dll` / `ADVAPI32.dll`）、`Volatile metadata = 0`、x64 CET `00000001`。
+  - `nuddc-ctl snapshot`（4 マーカー・1 ハンドル・4 IOCTL・旧バイナリ向け 3 プロセス自動フォールバック付）。
+- **GUI / スクリプト / ビルド（`gui/`・`scripts/`・`build_public.ps1`・`5_状態確認と診断.cmd`）**：
+  - `gui/NuddcPanel.cs`：`snapshot` パーサ、`WritePreferredBufferToRegistry`、`StreamReaderBox`＋専用 `Thread` 実行、`UiTheme.Thickness{0,1,2}` 共有・WPF 差分ガード、`RefreshTuningVisualsFromLastStatus`、最小化自動停止（`_liveMonitorAutoStoppedByMinimize`＋自己テスト追加）。
+  - `scripts/_nuddc_public_common.ps1` / `scripts/install_or_switch.ps1`：`NuddcPublicInterop`（`cfgmgr32.dll`＋`HKLM\Enum` 直参照、`CM_Get_Device_IDW` 正規化、`DN_STARTED` 整合、1024 B バッファ再利用、パイプライン非ラップ配列修正、O(1) 証明書照合）。
+  - `build_public.ps1`：`dumpbin` 数値バージョン探索、`signtool` 一括署名、7-bit ASCII 検証対象拡大（`scripts\*.ps1`・`inf\*.inf`・`gui\build_gui.ps1`）。
+
+</details>
 
 ---
 

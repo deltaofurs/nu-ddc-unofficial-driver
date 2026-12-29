@@ -156,13 +156,15 @@ __declspec(noinline) bool FillSilenceContiguousSse2NtNoFence(int32_t* dst,
     const __m128i fillVec = _mm_set1_epi32(word);
     const size_t  rem     = total - i;
     const size_t  end8    = i + (rem & ~static_cast<size_t>(7U));
-    for (; i < end8; i += 8U) {
-        int32_t* p = dst + i * 2U;
-        _mm_stream_si128(reinterpret_cast<__m128i*>(p),       fillVec);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(p + 4U),  fillVec);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(p + 8U),  fillVec);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(p + 12U), fillVec);
+    if (i < end8) {
         issuedNtStore = true;
+        for (; i < end8; i += 8U) {
+            int32_t* p = dst + i * 2U;
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p),       fillVec);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 4U),  fillVec);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 8U),  fillVec);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 12U), fillVec);
+        }
     }
     if (i + 4U <= total) {
         int32_t* p = dst + i * 2U;
@@ -188,10 +190,10 @@ __declspec(noinline) bool FillSilenceContiguousSse2NtNoFence(int32_t* dst,
 #endif
 }
 
-inline void InterleaveNullSafe_Scalar(int32_t* dst,
-                                      const int32_t* ch0,
-                                      const int32_t* ch1,
-                                      uint32_t frames) noexcept
+__declspec(noinline) void InterleaveNullSafe_Scalar(int32_t* dst,
+                                                    const int32_t* ch0,
+                                                    const int32_t* ch1,
+                                                    uint32_t frames) noexcept
 {
     if (ch0 == nullptr && ch1 == nullptr) {
         FillSilenceContiguousNoSimd(dst, frames, 0U);
@@ -212,10 +214,10 @@ inline void InterleaveNullSafe_Scalar(int32_t* dst,
     }
 }
 
-inline void InterleaveNullSafe_Sse2(int32_t* dst,
-                                    const int32_t* ch0,
-                                    const int32_t* ch1,
-                                    uint32_t frames) noexcept
+__declspec(noinline) void InterleaveNullSafe_Sse2(int32_t* dst,
+                                                  const int32_t* ch0,
+                                                  const int32_t* ch1,
+                                                  uint32_t frames) noexcept
 {
     if (ch0 == nullptr && ch1 == nullptr) {
         FillSilenceContiguous(dst, frames, 0U);
@@ -253,10 +255,10 @@ inline void InterleaveNullSafe_Sse2(int32_t* dst,
     }
 }
 
-inline bool InterleaveNullSafe_Sse2NtNoFence(int32_t* dst,
-                                             const int32_t* ch0,
-                                             const int32_t* ch1,
-                                             uint32_t frames) noexcept
+__declspec(noinline) bool InterleaveNullSafe_Sse2NtNoFence(int32_t* dst,
+                                                           const int32_t* ch0,
+                                                           const int32_t* ch1,
+                                                           uint32_t frames) noexcept
 {
     if (ch0 == nullptr && ch1 == nullptr) {
         return FillSilenceContiguousSse2NtNoFence(dst, frames, 0U);
@@ -322,6 +324,9 @@ inline bool InterleaveNullSafe_Sse2NtNoFence(int32_t* dst,
 
 // Non-inlined SSE2 non-temporal stereo interleave core (MOVNTDQ, no SFENCE).
 // Returns true iff at least one weakly-ordered MOVNTDQ store was issued.
+#if defined(_MSC_VER)
+#pragma code_seg(".text$01hot")
+#endif
 __declspec(noinline) bool InterleavePcmS32Sse2NtNoFence(int32_t* dstInterleaved,
                                                         const int32_t* ch0,
                                                         const int32_t* ch1,
@@ -357,23 +362,25 @@ __declspec(noinline) bool InterleavePcmS32Sse2NtNoFence(int32_t* dstInterleaved,
     // 2x unrolled SSE2 non-temporal loop: 8 stereo frames (64B = 1 full cache line) per iter.
     const size_t rem  = total - i;
     const size_t end8 = i + (rem & ~static_cast<size_t>(7U));
-    for (; i < end8; i += 8U) {
-        const __m128i l0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i));
-        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i));
-        const __m128i l1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i + 4U));
-        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i + 4U));
-
-        const __m128i lo0 = _mm_unpacklo_epi32(l0, r0); // [L0, R0, L1, R1]
-        const __m128i hi0 = _mm_unpackhi_epi32(l0, r0); // [L2, R2, L3, R3]
-        const __m128i lo1 = _mm_unpacklo_epi32(l1, r1); // [L4, R4, L5, R5]
-        const __m128i hi1 = _mm_unpackhi_epi32(l1, r1); // [L6, R6, L7, R7]
-
-        int32_t* dst = dstInterleaved + i * 2U;
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst),       lo0);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 4U),  hi0);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 8U),  lo1);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 12U), hi1);
+    if (i < end8) {
         issuedNtStore = true;
+        for (; i < end8; i += 8U) {
+            const __m128i l0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i));
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i));
+            const __m128i l1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch0 + i + 4U));
+            const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ch1 + i + 4U));
+
+            const __m128i lo0 = _mm_unpacklo_epi32(l0, r0); // [L0, R0, L1, R1]
+            const __m128i hi0 = _mm_unpackhi_epi32(l0, r0); // [L2, R2, L3, R3]
+            const __m128i lo1 = _mm_unpacklo_epi32(l1, r1); // [L4, R4, L5, R5]
+            const __m128i hi1 = _mm_unpackhi_epi32(l1, r1); // [L6, R6, L7, R7]
+
+            int32_t* dst = dstInterleaved + i * 2U;
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst),       lo0);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 4U),  hi0);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 8U),  lo1);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 12U), hi1);
+        }
     }
 
     // 4-frame (32-byte) 16B-aligned SSE2 non-temporal tail
@@ -397,10 +404,99 @@ __declspec(noinline) bool InterleavePcmS32Sse2NtNoFence(int32_t* dstInterleaved,
 
     return issuedNtStore;
 }
+#if defined(_MSC_VER)
+#pragma code_seg()
+#endif
+
+// Cold mono-channel pure-integer GPR fallback (100% /O2, noinline keeps hot stereo loop tight).
+__declspec(noinline) void InterleaveMono_NoSimd(int32_t* dstInterleaved,
+                                                const int32_t* ch0,
+                                                const int32_t* ch1,
+                                                size_t total) noexcept
+{
+#if defined(_M_X64)
+    auto* dst64 = reinterpret_cast<volatile uint64_t*>(dstInterleaved);
+    if (ch0 != nullptr) {
+        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            dst64[i] = static_cast<uint64_t>(l[i]);
+        }
+    } else {
+        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            dst64[i] = static_cast<uint64_t>(r[i]) << 32;
+        }
+    }
+#else
+    auto* dst32 = reinterpret_cast<volatile int32_t*>(dstInterleaved);
+    if (ch0 != nullptr) {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            dst32[i * 2U]      = ch0[i];
+            dst32[i * 2U + 1U] = 0;
+        }
+    } else {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            dst32[i * 2U]      = 0;
+            dst32[i * 2U + 1U] = ch1[i];
+        }
+    }
+#endif
+}
+
+// Cold mono-channel pure-integer MOVNTI fallback (100% /O2, noinline keeps hot stereo loop tight).
+__declspec(noinline) void InterleaveMono_NoSimdNtNoFence(int32_t* dstInterleaved,
+                                                         const int32_t* ch0,
+                                                         const int32_t* ch1,
+                                                         size_t total) noexcept
+{
+#if defined(_M_X64)
+    auto* dst64 = reinterpret_cast<__int64*>(dstInterleaved);
+    if (ch0 != nullptr) {
+        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(l[i])));
+        }
+    } else {
+        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(r[i]) << 32));
+        }
+    }
+#elif defined(_M_IX86)
+    auto* dst32 = reinterpret_cast<int*>(dstInterleaved);
+    if (ch0 != nullptr) {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
+            _mm_stream_si32(dst32 + i * 2U + 1U, 0);
+        }
+    } else {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si32(dst32 + i * 2U,      0);
+            _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
+        }
+    }
+#else
+    (void)dstInterleaved;
+    (void)ch0;
+    (void)ch1;
+    (void)total;
+#endif
+}
 
 // Non-inlined true 0-SIMD pure-integer GPR non-temporal stereo interleave core (MOVNTI, no SFENCE).
 // Emits ZERO XMM/YMM/ZMM instructions and ZERO CRT memcpy/memset calls.
 // Returns true iff at least one weakly-ordered MOVNTI store was issued.
+#if defined(_MSC_VER)
+#pragma code_seg(".text$02warm")
+#endif
 __declspec(noinline) bool InterleavePcmS32NoSimdNtNoFence(int32_t* dstInterleaved,
                                                           const int32_t* ch0,
                                                           const int32_t* ch1,
@@ -424,25 +520,32 @@ __declspec(noinline) bool InterleavePcmS32NoSimdNtNoFence(int32_t* dstInterleave
     if (ch0 != nullptr && ch1 != nullptr) {
         const auto* l = reinterpret_cast<const uint32_t*>(ch0);
         const auto* r = reinterpret_cast<const uint32_t*>(ch1);
+        size_t i = 0U;
+        const size_t end4 = total & ~static_cast<size_t>(3U);
 #pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
+        for (; i < end4; i += 4U) {
+            const __int64 p0 = static_cast<__int64>(
+                static_cast<uint64_t>(l[i])      | (static_cast<uint64_t>(r[i])      << 32));
+            const __int64 p1 = static_cast<__int64>(
+                static_cast<uint64_t>(l[i + 1U]) | (static_cast<uint64_t>(r[i + 1U]) << 32));
+            const __int64 p2 = static_cast<__int64>(
+                static_cast<uint64_t>(l[i + 2U]) | (static_cast<uint64_t>(r[i + 2U]) << 32));
+            const __int64 p3 = static_cast<__int64>(
+                static_cast<uint64_t>(l[i + 3U]) | (static_cast<uint64_t>(r[i + 3U]) << 32));
+            _mm_stream_si64(dst64 + i,      p0);
+            _mm_stream_si64(dst64 + i + 1U, p1);
+            _mm_stream_si64(dst64 + i + 2U, p2);
+            _mm_stream_si64(dst64 + i + 3U, p3);
+        }
+#pragma loop(no_vector)
+        for (; i < total; ++i) {
             const __int64 packed = static_cast<__int64>(
                 static_cast<uint64_t>(l[i]) |
                 (static_cast<uint64_t>(r[i]) << 32));
             _mm_stream_si64(dst64 + i, packed);
         }
-    } else if (ch0 != nullptr) {
-        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(l[i])));
-        }
     } else {
-        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(r[i]) << 32));
-        }
+        InterleaveMono_NoSimdNtNoFence(dstInterleaved, ch0, ch1, total);
     }
     return true;
 #elif defined(_M_IX86)
@@ -453,23 +556,27 @@ __declspec(noinline) bool InterleavePcmS32NoSimdNtNoFence(int32_t* dstInterleave
     }
     auto* dst32 = reinterpret_cast<int*>(dstInterleaved);
     if (ch0 != nullptr && ch1 != nullptr) {
+        size_t i = 0U;
+        const size_t end4 = total & ~static_cast<size_t>(3U);
 #pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
+        for (; i < end4; i += 4U) {
+            int* d = dst32 + i * 2U;
+            _mm_stream_si32(d,      static_cast<int>(ch0[i]));
+            _mm_stream_si32(d + 1U, static_cast<int>(ch1[i]));
+            _mm_stream_si32(d + 2U, static_cast<int>(ch0[i + 1U]));
+            _mm_stream_si32(d + 3U, static_cast<int>(ch1[i + 1U]));
+            _mm_stream_si32(d + 4U, static_cast<int>(ch0[i + 2U]));
+            _mm_stream_si32(d + 5U, static_cast<int>(ch1[i + 2U]));
+            _mm_stream_si32(d + 6U, static_cast<int>(ch0[i + 3U]));
+            _mm_stream_si32(d + 7U, static_cast<int>(ch1[i + 3U]));
+        }
+#pragma loop(no_vector)
+        for (; i < total; ++i) {
             _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
             _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
-        }
-    } else if (ch0 != nullptr) {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
-            _mm_stream_si32(dst32 + i * 2U + 1U, 0);
         }
     } else {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si32(dst32 + i * 2U,      0);
-            _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
-        }
+        InterleaveMono_NoSimdNtNoFence(dstInterleaved, ch0, ch1, total);
     }
     return true;
 #else
@@ -477,6 +584,9 @@ __declspec(noinline) bool InterleavePcmS32NoSimdNtNoFence(int32_t* dstInterleave
     return false;
 #endif
 }
+#if defined(_MSC_VER)
+#pragma code_seg()
+#endif
 
 } // namespace
 
@@ -591,6 +701,23 @@ void InterleavePcmS32_Scalar(int32_t* dstInterleaved,
     }
 }
 
+#if defined(_MSC_VER)
+#pragma code_seg(".text$02warm")
+#endif
+__declspec(noinline) void NuddcInterleavePcmS32NoSimdNt(int32_t* dstInterleaved,
+                                                        const int32_t* ch0,
+                                                        const int32_t* ch1,
+                                                        uint32_t frameCount) noexcept
+{
+#if defined(_M_X64) || defined(_M_IX86)
+    if (InterleavePcmS32NoSimdNtNoFence(dstInterleaved, ch0, ch1, frameCount)) {
+        _mm_sfence();
+    }
+#else
+    NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
+#endif
+}
+
 void InterleavePcmS32_Sse2(int32_t* dstInterleaved,
                            const int32_t* ch0,
                            const int32_t* ch1,
@@ -645,7 +772,13 @@ void InterleavePcmS32_Sse2(int32_t* dstInterleaved,
         dstInterleaved[i * 2U + 1U] = ch1[i];
     }
 }
+#if defined(_MSC_VER)
+#pragma code_seg()
+#endif
 
+#if defined(_MSC_VER)
+#pragma code_seg(".text$01hot")
+#endif
 __declspec(noinline) void NuddcInterleavePcmS32Sse2Nt(int32_t* dstInterleaved,
                                                       const int32_t* ch0,
                                                       const int32_t* ch1,
@@ -661,7 +794,13 @@ __declspec(noinline) void NuddcInterleavePcmS32Sse2Nt(int32_t* dstInterleaved,
     InterleavePcmS32_Sse2(dstInterleaved, ch0, ch1, frameCount);
 #endif
 }
+#if defined(_MSC_VER)
+#pragma code_seg()
+#endif
 
+#if defined(_MSC_VER)
+#pragma code_seg(".text$02warm")
+#endif
 __declspec(noinline) void NuddcInterleavePcmS32NoSimd(int32_t* dstInterleaved,
                                                       const int32_t* ch0,
                                                       const int32_t* ch1,
@@ -683,64 +822,63 @@ __declspec(noinline) void NuddcInterleavePcmS32NoSimd(int32_t* dstInterleaved,
     if (ch0 != nullptr && ch1 != nullptr) {
         const auto* l = reinterpret_cast<const uint32_t*>(ch0);
         const auto* r = reinterpret_cast<const uint32_t*>(ch1);
+        size_t i = 0U;
+        const size_t end4 = total & ~static_cast<size_t>(3U);
 #pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
+        for (; i < end4; i += 4U) {
+            const uint64_t p0 = static_cast<uint64_t>(l[i])      | (static_cast<uint64_t>(r[i])      << 32);
+            const uint64_t p1 = static_cast<uint64_t>(l[i + 1U]) | (static_cast<uint64_t>(r[i + 1U]) << 32);
+            const uint64_t p2 = static_cast<uint64_t>(l[i + 2U]) | (static_cast<uint64_t>(r[i + 2U]) << 32);
+            const uint64_t p3 = static_cast<uint64_t>(l[i + 3U]) | (static_cast<uint64_t>(r[i + 3U]) << 32);
+            dst64[i]      = p0;
+            dst64[i + 1U] = p1;
+            dst64[i + 2U] = p2;
+            dst64[i + 3U] = p3;
+        }
+#pragma loop(no_vector)
+        for (; i < total; ++i) {
             const uint64_t packed =
                 static_cast<uint64_t>(l[i]) |
                 (static_cast<uint64_t>(r[i]) << 32);
             dst64[i] = packed;
         }
-    } else if (ch0 != nullptr) {
-        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            dst64[i] = static_cast<uint64_t>(l[i]);
-        }
     } else {
-        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            dst64[i] = static_cast<uint64_t>(r[i]) << 32;
-        }
+        InterleaveMono_NoSimd(dstInterleaved, ch0, ch1, total);
     }
 #else
     auto* dst32 = reinterpret_cast<volatile int32_t*>(dstInterleaved);
     if (ch0 != nullptr && ch1 != nullptr) {
+        size_t i = 0U;
+        const size_t end4 = total & ~static_cast<size_t>(3U);
 #pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
+        for (; i < end4; i += 4U) {
+            volatile int32_t* d = dst32 + i * 2U;
+            d[0] = ch0[i];
+            d[1] = ch1[i];
+            d[2] = ch0[i + 1U];
+            d[3] = ch1[i + 1U];
+            d[4] = ch0[i + 2U];
+            d[5] = ch1[i + 2U];
+            d[6] = ch0[i + 3U];
+            d[7] = ch1[i + 3U];
+        }
+#pragma loop(no_vector)
+        for (; i < total; ++i) {
             dst32[i * 2U]      = ch0[i];
             dst32[i * 2U + 1U] = ch1[i];
-        }
-    } else if (ch0 != nullptr) {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            dst32[i * 2U]      = ch0[i];
-            dst32[i * 2U + 1U] = 0;
         }
     } else {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            dst32[i * 2U]      = 0;
-            dst32[i * 2U + 1U] = ch1[i];
-        }
+        InterleaveMono_NoSimd(dstInterleaved, ch0, ch1, total);
     }
 #endif
 }
-
-__declspec(noinline) void NuddcInterleavePcmS32NoSimdNt(int32_t* dstInterleaved,
-                                                        const int32_t* ch0,
-                                                        const int32_t* ch1,
-                                                        uint32_t frameCount) noexcept
-{
-#if defined(_M_X64) || defined(_M_IX86)
-    if (InterleavePcmS32NoSimdNtNoFence(dstInterleaved, ch0, ch1, frameCount)) {
-        _mm_sfence();
-    }
-#else
-    NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
+#if defined(_MSC_VER)
+#pragma code_seg()
 #endif
-}
 
+#if defined(_MSC_VER)
+#pragma code_seg(".text$01hot")
+#endif
 __declspec(noinline) void WriteInterleavedToRing(StereoInterleaveFn fn,
                                                  int32_t* ringBase,
                                                  uint32_t ringCapacityFrames,
@@ -792,6 +930,9 @@ __declspec(noinline) void WriteInterleavedToRing(StereoInterleaveFn fn,
     fn(seg1Dst, ch0, ch1, firstPart);
     fn(ringBase, ch0Rest, ch1Rest, secondPart);
 }
+#if defined(_MSC_VER)
+#pragma code_seg()
+#endif
 
 __declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,
                                                     uint32_t ringCapacityFrames,

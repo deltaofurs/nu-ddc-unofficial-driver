@@ -953,4 +953,47 @@ NUDDC_TEST(S1_CfgMgr32MultiSzAndDeviceIdParsers) {
     }
 }
 
+NUDDC_TEST(RT6_QueryDosDevice2PassAndInsertSortedUniqueU64) {
+    /* 1. [C2] InsertSortedUniqueU64 dedup, sorted insertion, and strict capacity guard */
+    {
+        uint64_t arr[4]{};
+        size_t cnt = 0U;
+        NUDDC_EXPECT_TRUE(InsertSortedUniqueU64(arr, cnt, 4U, 30ULL));
+        NUDDC_EXPECT_TRUE(InsertSortedUniqueU64(arr, cnt, 4U, 10ULL));
+        NUDDC_EXPECT_FALSE(InsertSortedUniqueU64(arr, cnt, 4U, 30ULL));
+        NUDDC_EXPECT_TRUE(InsertSortedUniqueU64(arr, cnt, 4U, 20ULL));
+        NUDDC_EXPECT_TRUE(InsertSortedUniqueU64(arr, cnt, 4U, 40ULL));
+        NUDDC_EXPECT_FALSE(InsertSortedUniqueU64(arr, cnt, 4U, 50ULL)); /* full cap */
+        NUDDC_EXPECT_EQ(cnt, static_cast<size_t>(4U));
+        NUDDC_EXPECT_EQ(arr[0], 10ULL);
+        NUDDC_EXPECT_EQ(arr[1], 20ULL);
+        NUDDC_EXPECT_EQ(arr[2], 30ULL);
+        NUDDC_EXPECT_EQ(arr[3], 40ULL);
+    }
+
+    /* 2. [RT6-1] QueryDosDeviceW 2-pass scanner & access conflict classification */
+    {
+        NUDDC_EXPECT_TRUE(IsNuddcAccessConflictError(ERROR_SHARING_VIOLATION));
+        NUDDC_EXPECT_TRUE(IsNuddcAccessConflictError(ERROR_BUSY));
+        NUDDC_EXPECT_TRUE(IsNuddcAccessConflictError(ERROR_ACCESS_DENIED));
+        NUDDC_EXPECT_FALSE(IsNuddcAccessConflictError(ERROR_FILE_NOT_FOUND));
+
+        const wchar_t dosList[] =
+            L"C:\0"
+            L"USB#VID_1234&PID_5678#fallback#{6e3d7a41-9b12-4f8c-a310-20b130660001}\0"
+            L"usb#vid_20b1&pid_3066#0001#{6e3d7a41-9b12-4f8c-a310-20b130660001}\0";
+        const size_t chars = sizeof(dosList) / sizeof(dosList[0]);
+        std::wstring outPath;
+
+        NUDDC_EXPECT_TRUE(SelectNuddcDosDeviceFromQueryBufferW(dosList, chars, chars, 0U, outPath));
+        NUDDC_EXPECT_TRUE(outPath == std::wstring(L"\\\\?\\usb#vid_20b1&pid_3066#0001#{6e3d7a41-9b12-4f8c-a310-20b130660001}"));
+
+        NUDDC_EXPECT_TRUE(SelectNuddcDosDeviceFromQueryBufferW(dosList, chars, chars, 1U, outPath));
+        NUDDC_EXPECT_TRUE(outPath == std::wstring(L"\\\\?\\USB#VID_1234&PID_5678#fallback#{6e3d7a41-9b12-4f8c-a310-20b130660001}"));
+
+        NUDDC_EXPECT_FALSE(SelectNuddcDosDeviceFromQueryBufferW(dosList, chars + 500U, chars, 2U, outPath));
+        NUDDC_EXPECT_TRUE(SelectNuddcDosDeviceFromQueryBufferW(dosList, chars + 500U, chars, 0U, outPath));
+    }
+}
+
 NUDDC_TEST_MAIN("test_ctl_core")

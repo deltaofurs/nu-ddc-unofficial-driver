@@ -145,13 +145,10 @@ CreateMiniportTopology(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    obj->AddRef();
-    NTSTATUS status = obj->QueryInterface(
-        IID_IMiniportTopology,
-        reinterpret_cast<PVOID*>(OutUnknown)
-    );
-    obj->Release();
-    return status;
+    PUNKNOWN unk = static_cast<PUNKNOWN>(static_cast<PMINIPORTTOPOLOGY>(obj));
+    unk->AddRef();
+    *OutUnknown = unk;
+    return STATUS_SUCCESS;
 }
 
 CMiniportTopology::CMiniportTopology(
@@ -168,14 +165,8 @@ CMiniportTopology::~CMiniportTopology()
 {
     PAGED_CODE();
 
-    if (m_Port != NULL) {
-        m_Port->Release();
-        m_Port = NULL;
-    }
-    if (m_Adapter != NULL) {
-        m_Adapter->Release();
-        m_Adapter = NULL;
-    }
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Port));
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Adapter));
 }
 
 STDMETHODIMP
@@ -186,23 +177,12 @@ CMiniportTopology::NonDelegatingQueryInterface(
 {
     PAGED_CODE();
 
-    if (Object == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
-        *Object = static_cast<PVOID>(static_cast<PUNKNOWN>(static_cast<PMINIPORTTOPOLOGY>(this)));
-    } else if (IsEqualGUIDAligned(Interface, IID_IMiniport)) {
-        *Object = static_cast<PVOID>(static_cast<PMINIPORT>(this));
-    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportTopology)) {
-        *Object = static_cast<PVOID>(static_cast<PMINIPORTTOPOLOGY>(this));
-    } else {
-        *Object = NULL;
-        return STATUS_NOINTERFACE;
-    }
-
-    static_cast<PUNKNOWN>(*Object)->AddRef();
-    return STATUS_SUCCESS;
+    const NUDDC_QI_ENTRY entries[3] = {
+        { &IID_IUnknown,          static_cast<PUNKNOWN>(static_cast<PMINIPORTTOPOLOGY>(this)) },
+        { &IID_IMiniport,         static_cast<PMINIPORT>(this) },
+        { &IID_IMiniportTopology, static_cast<PMINIPORTTOPOLOGY>(this) }
+    };
+    return NuddcQueryInterfaceTable(entries, ARRAYSIZE(entries), Interface, Object);
 }
 
 STDMETHODIMP_(NTSTATUS)
@@ -219,14 +199,8 @@ CMiniportTopology::Init(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (m_Port != NULL) {
-        m_Port->Release();
-        m_Port = NULL;
-    }
-    if (m_Adapter != NULL) {
-        m_Adapter->Release();
-        m_Adapter = NULL;
-    }
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Port));
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Adapter));
 
     NTSTATUS status = UnknownAdapter->QueryInterface(
         IID_INuddcKsAdapter,
@@ -325,64 +299,47 @@ CMiniportTopology::PropertyHandlerTopoFilter(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (PropertyRequest->PropertyItem->Id == KSPROPERTY_JACK_DESCRIPTION) {
-        const ULONG cbNeeded = sizeof(KSMULTIPLE_ITEM) + sizeof(KSJACK_DESCRIPTION);
-        if (PropertyRequest->ValueSize == 0UL) {
-            PropertyRequest->ValueSize = cbNeeded;
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        if (PropertyRequest->ValueSize < cbNeeded) {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        if (PropertyRequest->Value == NULL) {
-            return STATUS_INVALID_PARAMETER;
-        }
+    const ULONG propId = PropertyRequest->PropertyItem->Id;
+    ULONG payloadSize;
+    if (propId == KSPROPERTY_JACK_DESCRIPTION) {
+        payloadSize = sizeof(KSJACK_DESCRIPTION);
+    } else if (propId == KSPROPERTY_JACK_DESCRIPTION2) {
+        payloadSize = sizeof(KSJACK_DESCRIPTION2);
+    } else {
+        return STATUS_NOT_SUPPORTED;
+    }
 
-        PKSMULTIPLE_ITEM item = reinterpret_cast<PKSMULTIPLE_ITEM>(PropertyRequest->Value);
-        item->Size  = cbNeeded;
-        item->Count = 1UL;
+    const ULONG cbNeeded = sizeof(KSMULTIPLE_ITEM) + payloadSize;
+    if (PropertyRequest->ValueSize == 0UL) {
+        PropertyRequest->ValueSize = cbNeeded;
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if (PropertyRequest->ValueSize < cbNeeded) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (PropertyRequest->Value == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
-        PKSJACK_DESCRIPTION jack = reinterpret_cast<PKSJACK_DESCRIPTION>(item + 1);
-        RtlZeroMemory(jack, sizeof(*jack));
+    PKSMULTIPLE_ITEM item = reinterpret_cast<PKSMULTIPLE_ITEM>(PropertyRequest->Value);
+    item->Size  = cbNeeded;
+    item->Count = 1UL;
+
+    PVOID payload = item + 1;
+    RtlZeroMemory(payload, payloadSize);
+
+    if (propId == KSPROPERTY_JACK_DESCRIPTION) {
+        PKSJACK_DESCRIPTION jack = reinterpret_cast<PKSJACK_DESCRIPTION>(payload);
         jack->ChannelMapping = KSAUDIO_SPEAKER_STEREO; /* 0x3 */
-        jack->Color          = 0x00000000UL;
         jack->ConnectionType = eConnTypeOtherDigital;
         jack->GeoLocation    = eGeoLocRear;
         jack->GenLocation    = eGenLocPrimaryBox;
         jack->PortConnection = ePortConnIntegratedDevice;
         jack->IsConnected    = TRUE;
-
-        PropertyRequest->ValueSize = cbNeeded;
-        return STATUS_SUCCESS;
     }
 
-    if (PropertyRequest->PropertyItem->Id == KSPROPERTY_JACK_DESCRIPTION2) {
-        const ULONG cbNeeded = sizeof(KSMULTIPLE_ITEM) + sizeof(KSJACK_DESCRIPTION2);
-        if (PropertyRequest->ValueSize == 0UL) {
-            PropertyRequest->ValueSize = cbNeeded;
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        if (PropertyRequest->ValueSize < cbNeeded) {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        if (PropertyRequest->Value == NULL) {
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        PKSMULTIPLE_ITEM item = reinterpret_cast<PKSMULTIPLE_ITEM>(PropertyRequest->Value);
-        item->Size  = cbNeeded;
-        item->Count = 1UL;
-
-        PKSJACK_DESCRIPTION2 jack2 = reinterpret_cast<PKSJACK_DESCRIPTION2>(item + 1);
-        RtlZeroMemory(jack2, sizeof(*jack2));
-        jack2->DeviceStateInfo  = 0UL;
-        jack2->JackCapabilities = 0UL;
-
-        PropertyRequest->ValueSize = cbNeeded;
-        return STATUS_SUCCESS;
-    }
-
-    return STATUS_NOT_SUPPORTED;
+    PropertyRequest->ValueSize = cbNeeded;
+    return STATUS_SUCCESS;
 }
 
 #pragma code_seg()

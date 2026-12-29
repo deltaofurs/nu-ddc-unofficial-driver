@@ -15,22 +15,22 @@ CMiniportWaveRTStream::CMiniportWaveRTStream(
     _In_opt_ PUNKNOWN OuterUnknown
 )
     : CUnknown(OuterUnknown)
-    , m_Adapter(NULL)
-    , m_Miniport(NULL)
-    , m_PortStream(NULL)
     , m_StreamHandle(NULL)
     , m_BusContext(NULL)
     , m_BusGetPosition(NULL)
     , m_BusSetWritePacket(NULL)
     , m_pDeviceRemoved(NULL)
+    , m_RunningForPoll(0L)
+    , m_ResumeFailed(0L)
+    , m_Adapter(NULL)
+    , m_Miniport(NULL)
+    , m_PortStream(NULL)
     , m_SampleRateHz(0UL)
     , m_FrameStrideBytes(NUDDC_FRAME_STRIDE_BYTES)
     , m_ValidBitsPerSample(32UL)
     , m_State(KSSTATE_STOP)
     , m_SuspendedForPower(FALSE)
     , m_RegisteredWithAdapter(FALSE)
-    , m_RunningForPoll(0L)
-    , m_ResumeFailed(0L)
     , m_NotifyEventCount(0UL)
     , m_KernelVa(NULL)
     , m_AllocBytes(0)
@@ -70,25 +70,16 @@ CMiniportWaveRTStream::~CMiniportWaveRTStream()
         m_Adapter->ReleaseStreamLock();
     }
 
-    ClearLocalNotifyEvents();
+    ProcessLocalNotifyEvents(FALSE);
 
     m_BusContext        = NULL;
     m_BusGetPosition    = NULL;
     m_BusSetWritePacket = NULL;
     m_pDeviceRemoved    = NULL;
 
-    if (m_PortStream != NULL) {
-        m_PortStream->Release();
-        m_PortStream = NULL;
-    }
-    if (m_Miniport != NULL) {
-        m_Miniport->Release();
-        m_Miniport = NULL;
-    }
-    if (m_Adapter != NULL) {
-        m_Adapter->Release();
-        m_Adapter = NULL;
-    }
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_PortStream));
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Miniport));
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Adapter));
 }
 
 STDMETHODIMP
@@ -99,29 +90,13 @@ CMiniportWaveRTStream::NonDelegatingQueryInterface(
 {
     PAGED_CODE();
 
-    if (Object == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
-        *Object = static_cast<PVOID>(
-            static_cast<PUNKNOWN>(static_cast<PMINIPORTWAVERTSTREAMNOTIFICATION>(this))
-        );
-    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTStream)) {
-        *Object = static_cast<PVOID>(
-            static_cast<PMINIPORTWAVERTSTREAM>(static_cast<PMINIPORTWAVERTSTREAMNOTIFICATION>(this))
-        );
-    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTStreamNotification)) {
-        *Object = static_cast<PVOID>(static_cast<PMINIPORTWAVERTSTREAMNOTIFICATION>(this));
-    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTOutputStream)) {
-        *Object = static_cast<PVOID>(static_cast<IMiniportWaveRTOutputStream*>(this));
-    } else {
-        *Object = NULL;
-        return STATUS_NOINTERFACE;
-    }
-
-    static_cast<PUNKNOWN>(*Object)->AddRef();
-    return STATUS_SUCCESS;
+    const NUDDC_QI_ENTRY entries[4] = {
+        { &IID_IUnknown,                        static_cast<PUNKNOWN>(static_cast<PMINIPORTWAVERTSTREAMNOTIFICATION>(this)) },
+        { &IID_IMiniportWaveRTStream,           static_cast<PMINIPORTWAVERTSTREAM>(static_cast<PMINIPORTWAVERTSTREAMNOTIFICATION>(this)) },
+        { &IID_IMiniportWaveRTStreamNotification, static_cast<PMINIPORTWAVERTSTREAMNOTIFICATION>(this) },
+        { &IID_IMiniportWaveRTOutputStream,     static_cast<IMiniportWaveRTOutputStream*>(this) }
+    };
+    return NuddcQueryInterfaceTable(entries, ARRAYSIZE(entries), Interface, Object);
 }
 
 _Use_decl_annotations_
@@ -174,18 +149,14 @@ CMiniportWaveRTStream::Init(
     m_PortStream = PortStream;
     m_PortStream->AddRef();
 
-    m_StreamHandle           = streamHandle;
     m_BusContext             = fastBus.BusContext;
     m_BusGetPosition         = fastBus.GetPosition;
     m_BusSetWritePacket      = fastBus.SetWritePacket;
     m_pDeviceRemoved         = fastBus.DeviceRemovedFlag;
+    m_StreamHandle           = streamHandle;
     m_SampleRateHz           = SampleRateHz;
     m_FrameStrideBytes       = (ContainerBitsPerSample / 8UL) * NUDDC_CHANNELS;
     m_ValidBitsPerSample     = ValidBitsPerSample;
-    m_State                  = KSSTATE_STOP;
-    m_SuspendedForPower      = FALSE;
-    WriteRelease(&m_RunningForPoll, 0L);
-    WriteRelease(&m_ResumeFailed, 0L);
 
     m_Adapter->RegisterActiveStream(this);
     m_RegisteredWithAdapter = TRUE;
@@ -218,28 +189,24 @@ CMiniportWaveRTStream::OnPowerResumeLocked()
     if (m_SuspendedForPower) {
         m_SuspendedForPower = FALSE;
         if (m_State == KSSTATE_RUN) {
-            if (!m_BufferAttached || m_StreamHandle == NULL || m_Adapter->IsDeviceRemoved()) {
-                WriteRelease(&m_RunningForPoll, 0L);
-                WriteRelease(&m_ResumeFailed, 1L);
-                m_State = KSSTATE_STOP;
-                SignalLocalNotifyEvents();
-            } else {
-                NTSTATUS status = m_Adapter->StartWaveRtStream(
+            NTSTATUS status = STATUS_DEVICE_REMOVED;
+            if (m_BufferAttached && m_StreamHandle != NULL && !m_Adapter->IsDeviceRemoved()) {
+                status = m_Adapter->StartWaveRtStream(
                     m_StreamHandle,
                     m_SampleRateHz,
                     m_ValidBitsPerSample
                 );
-                if (NT_SUCCESS(status)) {
-                    WriteRelease(&m_ResumeFailed, 0L);
-                    WriteRelease(&m_RunningForPoll, 1L);
-                } else {
-                    NUDDC_KS_LOG_WARN("D0 resume StartWaveRtStream failed: 0x%08X", status);
-                    WriteRelease(&m_RunningForPoll, 0L);
-                    WriteRelease(&m_ResumeFailed, 1L);
-                    m_State = (status == STATUS_DEVICE_REMOVED) ? KSSTATE_STOP : KSSTATE_PAUSE;
-                    /* Wake waiting WaveRT clients immediately so audiodg/apps never hang */
-                    SignalLocalNotifyEvents();
-                }
+            }
+            if (NT_SUCCESS(status)) {
+                WriteRelease(&m_ResumeFailed, 0L);
+                WriteRelease(&m_RunningForPoll, 1L);
+            } else {
+                NUDDC_KS_LOG_WARN("D0 resume StartWaveRtStream failed: 0x%08X", status);
+                WriteRelease(&m_RunningForPoll, 0L);
+                WriteRelease(&m_ResumeFailed, 1L);
+                m_State = (status == STATUS_DEVICE_REMOVED) ? KSSTATE_STOP : KSSTATE_PAUSE;
+                /* Wake waiting WaveRT clients immediately so audiodg/apps never hang */
+                ProcessLocalNotifyEvents(TRUE);
             }
         }
     }
@@ -279,24 +246,30 @@ CMiniportWaveRTStream::AllocateBufferInternal(
         return STATUS_INVALID_PARAMETER;
     }
 
+    PVOID    kernelVa     = NULL;
+    BOOLEAN  isContiguous = FALSE;
+    BOOLEAN  isBelow4GB   = FALSE;
+    BOOLEAN  no64kSplit   = FALSE;
+    NTSTATUS status       = STATUS_SUCCESS;
+
     m_Adapter->AcquireStreamLock();
 
     if (m_Adapter->IsDeviceRemoved()) {
-        m_Adapter->ReleaseStreamLock();
-        return STATUS_DEVICE_REMOVED;
+        status = STATUS_DEVICE_REMOVED;
+        goto Fail;
     }
 
     if (m_State == KSSTATE_RUN || m_KernelVa != NULL || m_PortMdl != NULL || m_DmaMdl != NULL) {
-        m_Adapter->ReleaseStreamLock();
-        return STATUS_INVALID_DEVICE_STATE;
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Fail;
     }
 
     const ULONG frameStride = (m_FrameStrideBytes == 4UL || m_FrameStrideBytes == 6UL)
                               ? m_FrameStrideBytes
                               : NUDDC_FRAME_STRIDE_BYTES;
     if (RequestedSize < frameStride) {
-        m_Adapter->ReleaseStreamLock();
-        return STATUS_INVALID_PARAMETER;
+        status = STATUS_INVALID_PARAMETER;
+        goto Fail;
     }
 
     const ULONG effectiveNotif  = (NotificationCount > 0UL) ? NotificationCount : 1UL;
@@ -324,20 +297,16 @@ CMiniportWaveRTStream::AllocateBufferInternal(
     /*
      * WDK WaveRT contract: ActualSize MUST be >= RequestedSize and aligned to
      * (frameStride * effectiveNotif). Reject oversize requests cleanly rather than
-     * silently clamping below RequestedSize; check maxAlignedBytes BEFORE rounding
-     * up so (RequestedSize + alignBytes - 1UL) can never overflow ULONG.
+     * silently clamping below RequestedSize; maxAlignedBytes <= NUDDC_KS_MAX_WAVERT_BYTES
+     * so checking RequestedSize > maxAlignedBytes prevents ULONG overflow on round-up.
      */
-    if (RequestedSize > NUDDC_KS_MAX_WAVERT_BYTES || RequestedSize > maxAlignedBytes) {
-        m_Adapter->ReleaseStreamLock();
-        return STATUS_INSUFFICIENT_RESOURCES;
+    if (RequestedSize > maxAlignedBytes) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Fail;
     }
 
     const ULONG roundedReq  = ((RequestedSize + alignBytes - 1UL) / alignBytes) * alignBytes;
-    ULONG       actualBytes = (roundedReq >= minFloorBytes) ? roundedReq : minFloorBytes;
-    if (actualBytes < RequestedSize || actualBytes > NUDDC_KS_MAX_WAVERT_BYTES) {
-        m_Adapter->ReleaseStreamLock();
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    const ULONG actualBytes = (roundedReq >= minFloorBytes) ? roundedReq : minFloorBytes;
 
     /* Round physical allocation up to full PAGE_SIZE multiples to prevent tail-page disclosure */
     const SIZE_T allocBytes = ROUND_TO_PAGES(static_cast<SIZE_T>(actualBytes));
@@ -349,61 +318,24 @@ CMiniportWaveRTStream::AllocateBufferInternal(
     PHYSICAL_ADDRESS boundary;
     lowAddr.QuadPart = 0LL;
 
-    PVOID   kernelVa     = NULL;
-    BOOLEAN isContiguous = FALSE;
-    BOOLEAN isBelow4GB   = FALSE;
-    BOOLEAN no64kSplit   = FALSE;
-    PMDL    portMdl      = NULL;
-    PMDL    dmaMdl       = NULL;
-    NTSTATUS status      = STATUS_SUCCESS;
-
     /*
      * 32-bit xHCI <4 GB physical contiguous preference + 64 KB physical
      * boundary guard (0% xHCI TRB splits on <= 64 KB WaveRT buffers).
      * Strictly PASSIVE_LEVEL allocation priority waterfall:
-     *   1. <4 GB contiguous (+ 64 KB boundary if allocBytes <= 64 KB)
-     *   2. Any-address contiguous + 64 KB boundary (if allocBytes <= 64 KB)
-     *   3. <4 GB contiguous, no 64 KB boundary (if allocBytes <= 64 KB; step 1 already tried otherwise)
-     *   4. Any-address contiguous, no 64 KB boundary
-     *   5. ExAllocatePool2(POOL_FLAG_NON_PAGED) non-contiguous fallback
+     *   tier 0: <4 GB + 64 KB boundary (when allocBytes <= 64 KB)
+     *   tier 1: Any   + 64 KB boundary (when allocBytes <= 64 KB)
+     *   tier 2: <4 GB, no 64 KB boundary
+     *   tier 3: Any,   no 64 KB boundary
+     *   fallback: ExAllocatePool2(POOL_FLAG_NON_PAGED)
      */
-    highAddr.QuadPart = 0xFFFFFFFFLL;
-    boundary.QuadPart = wantNo64kSplit ? 0x10000LL : 0LL;
-    kernelVa = MmAllocateContiguousNodeMemory(
-        allocBytes,
-        lowAddr,
-        highAddr,
-        boundary,
-        PAGE_READWRITE,
-        MM_ANY_NODE_OK
-    );
-    if (kernelVa != NULL) {
-        isContiguous = TRUE;
-        isBelow4GB   = TRUE;
-        no64kSplit   = wantNo64kSplit;
-    }
-
-    if (kernelVa == NULL && wantNo64kSplit) {
-        highAddr.QuadPart = -1LL;
-        boundary.QuadPart = 0x10000LL;
-        kernelVa = MmAllocateContiguousNodeMemory(
-            allocBytes,
-            lowAddr,
-            highAddr,
-            boundary,
-            PAGE_READWRITE,
-            MM_ANY_NODE_OK
-        );
-        if (kernelVa != NULL) {
-            isContiguous = TRUE;
-            isBelow4GB   = FALSE;
-            no64kSplit   = TRUE;
+    for (ULONG tier = 0UL; tier < 4UL; ++tier) {
+        const BOOLEAN use64k  = (tier < 2UL) ? TRUE : FALSE;
+        const BOOLEAN below4g = ((tier & 1UL) == 0UL) ? TRUE : FALSE;
+        if (use64k && !wantNo64kSplit) {
+            continue;
         }
-    }
-
-    if (kernelVa == NULL && wantNo64kSplit) {
-        highAddr.QuadPart = 0xFFFFFFFFLL;
-        boundary.QuadPart = 0LL;
+        highAddr.QuadPart = below4g ? 0xFFFFFFFFLL : -1LL;
+        boundary.QuadPart = use64k ? 0x10000LL : 0LL;
         kernelVa = MmAllocateContiguousNodeMemory(
             allocBytes,
             lowAddr,
@@ -414,35 +346,15 @@ CMiniportWaveRTStream::AllocateBufferInternal(
         );
         if (kernelVa != NULL) {
             isContiguous = TRUE;
-            isBelow4GB   = TRUE;
-            no64kSplit   = FALSE;
-        }
-    }
-
-    if (kernelVa == NULL) {
-        highAddr.QuadPart = -1LL;
-        boundary.QuadPart = 0LL;
-        kernelVa = MmAllocateContiguousNodeMemory(
-            allocBytes,
-            lowAddr,
-            highAddr,
-            boundary,
-            PAGE_READWRITE,
-            MM_ANY_NODE_OK
-        );
-        if (kernelVa != NULL) {
-            isContiguous = TRUE;
-            isBelow4GB   = FALSE;
-            no64kSplit   = FALSE;
+            isBelow4GB   = below4g;
+            no64kSplit   = use64k;
+            break;
         }
     }
 
     if (kernelVa != NULL) {
         RtlZeroMemory(kernelVa, allocBytes);
     } else {
-        isContiguous = FALSE;
-        isBelow4GB   = FALSE;
-        no64kSplit   = FALSE;
         kernelVa = ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
             allocBytes,
@@ -455,32 +367,34 @@ CMiniportWaveRTStream::AllocateBufferInternal(
         goto Fail;
     }
 
+    m_KernelVa     = kernelVa;
+    m_AllocBytes   = allocBytes;
+    m_IsContiguous = isContiguous;
+
     if ((reinterpret_cast<ULONG_PTR>(kernelVa) & (PAGE_SIZE - 1)) != 0) {
         NUDDC_KS_LOG_ERR("WaveRT buffer not page-aligned: %p", kernelVa);
         status = STATUS_INTERNAL_ERROR;
-        goto Fail;
+        goto FailFree;
     }
 
     /* Dual-MDL separation:
      *   PortMdl -> returned to portcls.sys exclusively for UserMode mapping
      *   DmaMdl  -> attached to parent nuddc_drv.sys exclusively for IoBuildPartialMdl DMA */
-    portMdl = IoAllocateMdl(kernelVa, actualBytes, FALSE, FALSE, NULL);
-    if (portMdl == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto Fail;
+    {
+        PMDL* mdls[2] = { &m_PortMdl, &m_DmaMdl };
+        for (ULONG m = 0UL; m < 2UL; ++m) {
+            *mdls[m] = IoAllocateMdl(kernelVa, actualBytes, FALSE, FALSE, NULL);
+            if (*mdls[m] == NULL) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                goto FailFree;
+            }
+            MmBuildMdlForNonPagedPool(*mdls[m]);
+        }
     }
-    MmBuildMdlForNonPagedPool(portMdl);
-
-    dmaMdl = IoAllocateMdl(kernelVa, actualBytes, FALSE, FALSE, NULL);
-    if (dmaMdl == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto Fail;
-    }
-    MmBuildMdlForNonPagedPool(dmaMdl);
 
     NUDDC_KS_BUFFER_DESC bufDesc;
     RtlZeroMemory(&bufDesc, sizeof(bufDesc));
-    bufDesc.DmaMdl             = dmaMdl;
+    bufDesc.DmaMdl             = m_DmaMdl;
     bufDesc.KernelVa           = kernelVa;
     bufDesc.ActualBytes        = actualBytes;
     bufDesc.NotificationCount  = NotificationCount;
@@ -492,20 +406,12 @@ CMiniportWaveRTStream::AllocateBufferInternal(
     status = m_Adapter->AttachWaveRtBuffer(m_StreamHandle, &bufDesc);
     if (!NT_SUCCESS(status)) {
         NUDDC_KS_LOG_ERR("Parent AttachWaveRtBuffer failed: 0x%08X", status);
-        goto Fail;
+        goto FailFree;
     }
 
-    m_KernelVa          = kernelVa;
-    m_AllocBytes        = allocBytes;
-    m_PortMdl           = portMdl;
-    m_DmaMdl            = dmaMdl;
-    m_IsContiguous      = isContiguous;
-    m_BufferAttached    = TRUE;
-
-    *AudioBufferMdl      = portMdl;
-    *ActualSize          = actualBytes;
-    *OffsetFromFirstPage = 0UL;
-    *CacheType           = MmCached;
+    m_BufferAttached = TRUE;
+    *AudioBufferMdl  = m_PortMdl;
+    *ActualSize      = actualBytes;
 
     m_Adapter->ReleaseStreamLock();
 
@@ -514,20 +420,9 @@ CMiniportWaveRTStream::AllocateBufferInternal(
         (unsigned)isContiguous, (unsigned)isBelow4GB, (unsigned)no64kSplit);
     return STATUS_SUCCESS;
 
+FailFree:
+    FreeBufferInternal();
 Fail:
-    if (dmaMdl != NULL) {
-        IoFreeMdl(dmaMdl);
-    }
-    if (portMdl != NULL) {
-        IoFreeMdl(portMdl);
-    }
-    if (kernelVa != NULL) {
-        if (isContiguous) {
-            MmFreeContiguousMemory(kernelVa);
-        } else {
-            ExFreePoolWithTag(kernelVa, NUDDC_KS_TAG_BUF);
-        }
-    }
     m_Adapter->ReleaseStreamLock();
     return status;
 }
@@ -692,45 +587,61 @@ CMiniportWaveRTStream::GetClockRegister(
     return STATUS_NOT_SUPPORTED;
 }
 
+static __forceinline VOID
+ZeroPairU64NoXmm(
+    _Out_writes_bytes_(16) PVOID Dst
+)
+{
+    volatile UINT64* p = reinterpret_cast<volatile UINT64*>(Dst);
+    p[0] = 0ULL;
+    p[1] = 0ULL;
+}
+
 #ifndef DBG
 #pragma optimize("t", on)
 #endif
+_Use_decl_annotations_
+__declspec(noinline)
+NTSTATUS
+CMiniportWaveRTStream::QueryBusPositionFast(
+    PNUDDC_KS_POSITION OutPos
+) const
+{
+    if (m_StreamHandle == NULL || ReadAcquire(m_pDeviceRemoved) != 0L) {
+        return STATUS_DEVICE_REMOVED;
+    }
+
+    NTSTATUS status = m_BusGetPosition(m_BusContext, m_StreamHandle, OutPos);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (OutPos->HardwarePresent == 0U) {
+        return STATUS_DEVICE_REMOVED;
+    }
+    if (ReadAcquire(&m_ResumeFailed) != 0L ||
+        (OutPos->StreamError != 0U && ReadAcquire(&m_RunningForPoll) != 0L)) {
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+    return STATUS_SUCCESS;
+}
+
 __declspec(safebuffers)
 STDMETHODIMP_(NTSTATUS)
 CMiniportWaveRTStream::GetPosition(
     _Out_ PKSAUDIO_POSITION Position
 )
 {
+    C_ASSERT(sizeof(KSAUDIO_POSITION) == 16U);
+
     if (Position == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (m_StreamHandle == NULL ||
-        m_BusGetPosition == NULL ||
-        m_pDeviceRemoved == NULL ||
-        ReadAcquire(m_pDeviceRemoved) != 0L) {
-        Position->PlayOffset  = 0ULL;
-        Position->WriteOffset = 0ULL;
-        return STATUS_DEVICE_REMOVED;
-    }
-
     NUDDC_KS_POSITION ksPos;
-    NTSTATUS status = m_BusGetPosition(m_BusContext, m_StreamHandle, &ksPos);
+    NTSTATUS status = QueryBusPositionFast(&ksPos);
     if (!NT_SUCCESS(status)) {
-        Position->PlayOffset  = 0ULL;
-        Position->WriteOffset = 0ULL;
+        ZeroPairU64NoXmm(Position);
         return status;
-    }
-    if (ksPos.HardwarePresent == 0U) {
-        Position->PlayOffset  = 0ULL;
-        Position->WriteOffset = 0ULL;
-        return STATUS_DEVICE_REMOVED;
-    }
-    if (ReadAcquire(&m_ResumeFailed) != 0L ||
-        (ksPos.StreamError != 0U && ReadAcquire(&m_RunningForPoll) != 0L)) {
-        Position->PlayOffset  = 0ULL;
-        Position->WriteOffset = 0ULL;
-        return STATUS_DEVICE_NOT_CONNECTED;
     }
 
     /* Exact non-interpolated DMA-completed PlayOffset & DMA-submitted WriteOffset */
@@ -781,6 +692,7 @@ CMiniportWaveRTStream::SetFormat(
     return STATUS_SUCCESS;
 }
 
+__declspec(safebuffers)
 STDMETHODIMP_(NTSTATUS)
 CMiniportWaveRTStream::SetState(
     _In_ KSSTATE State
@@ -795,31 +707,32 @@ CMiniportWaveRTStream::SetState(
     NTSTATUS status = STATUS_SUCCESS;
     m_Adapter->AcquireStreamLock();
 
+    if (State <= KSSTATE_RUN) {
+        WriteRelease(&m_ResumeFailed, 0L);
+    }
+
     switch (State) {
     case KSSTATE_RUN:
-        WriteRelease(&m_ResumeFailed, 0L);
         if (m_State == KSSTATE_RUN && !m_SuspendedForPower) {
-            NUDDC_KS_POSITION curPos;
-            NTSTATUS posStatus = m_Adapter->GetPosition(m_StreamHandle, &curPos);
-            if (NT_SUCCESS(posStatus) &&
-                curPos.HardwarePresent != 0U &&
-                curPos.StreamError == 0U &&
-                curPos.IsRunning != 0U) {
-                status = STATUS_SUCCESS;
-                break;
+            if (!m_Adapter->IsDeviceRemoved() && m_BusGetPosition != NULL) {
+                NUDDC_KS_POSITION curPos;
+                NTSTATUS posStatus = m_BusGetPosition(m_BusContext, m_StreamHandle, &curPos);
+                if (NT_SUCCESS(posStatus) &&
+                    curPos.HardwarePresent != 0U &&
+                    curPos.StreamError == 0U &&
+                    curPos.IsRunning != 0U) {
+                    break;
+                }
             }
-            /* Parent entered NUDDC_STATE_ERROR (or stopped unexpectedly): allow recovery restart */
-            WriteRelease(&m_RunningForPoll, 0L);
         }
+        WriteRelease(&m_RunningForPoll, 0L);
         if (m_Adapter->IsDeviceRemoved()) {
-            WriteRelease(&m_RunningForPoll, 0L);
             m_State             = KSSTATE_STOP;
             m_SuspendedForPower = FALSE;
             status              = STATUS_DEVICE_REMOVED;
             break;
         }
         if (!m_BufferAttached) {
-            WriteRelease(&m_RunningForPoll, 0L);
             if (m_State == KSSTATE_RUN) {
                 m_State             = KSSTATE_STOP;
                 m_SuspendedForPower = FALSE;
@@ -829,10 +742,8 @@ CMiniportWaveRTStream::SetState(
         }
         if (!m_Adapter->IsInD0()) {
             /* Deferred start until D0 resume */
-            WriteRelease(&m_RunningForPoll, 0L);
             m_State             = KSSTATE_RUN;
             m_SuspendedForPower = TRUE;
-            status              = STATUS_SUCCESS;
             break;
         }
         status = m_Adapter->StartWaveRtStream(
@@ -844,19 +755,16 @@ CMiniportWaveRTStream::SetState(
             m_State             = KSSTATE_RUN;
             m_SuspendedForPower = FALSE;
             WriteRelease(&m_RunningForPoll, 1L);
-        } else {
-            WriteRelease(&m_RunningForPoll, 0L);
-            if (m_State == KSSTATE_RUN) {
-                /* Keep KSSTATE_PAUSE (matching OnPowerResumeLocked) so wasNotStopped remains TRUE for a subsequent SetState(KSSTATE_STOP) position/buffer reset. */
-                m_State             = KSSTATE_PAUSE;
-                m_SuspendedForPower = FALSE;
-            }
+        } else if (m_State == KSSTATE_RUN) {
+            /* Keep KSSTATE_PAUSE (matching OnPowerResumeLocked) so wasNotStopped remains TRUE for a subsequent SetState(KSSTATE_STOP) position/buffer reset. */
+            m_State             = KSSTATE_PAUSE;
+            m_SuspendedForPower = FALSE;
         }
         break;
 
     case KSSTATE_PAUSE:
+    case KSSTATE_ACQUIRE:
         WriteRelease(&m_RunningForPoll, 0L);
-        WriteRelease(&m_ResumeFailed, 0L);
         if (m_State == KSSTATE_RUN) {
             if (!m_SuspendedForPower) {
                 /* Immediately stop URBs & release ActiveStreamOwner = NONE, preserving position */
@@ -864,21 +772,7 @@ CMiniportWaveRTStream::SetState(
             }
             m_SuspendedForPower = FALSE;
         }
-        m_State = KSSTATE_PAUSE;
-        status  = STATUS_SUCCESS;
-        break;
-
-    case KSSTATE_ACQUIRE:
-        WriteRelease(&m_RunningForPoll, 0L);
-        WriteRelease(&m_ResumeFailed, 0L);
-        if (m_State == KSSTATE_RUN) {
-            if (!m_SuspendedForPower) {
-                m_Adapter->StopWaveRtStream(m_StreamHandle, FALSE);
-            }
-            m_SuspendedForPower = FALSE;
-        }
-        m_State = KSSTATE_ACQUIRE;
-        status  = STATUS_SUCCESS;
+        m_State = State;
         break;
 
     case KSSTATE_STOP: {
@@ -890,14 +784,12 @@ CMiniportWaveRTStream::SetState(
          */
         const BOOLEAN wasNotStopped = (m_State != KSSTATE_STOP) ? TRUE : FALSE;
         WriteRelease(&m_RunningForPoll, 0L);
-        WriteRelease(&m_ResumeFailed, 0L);
         m_Adapter->StopWaveRtStream(m_StreamHandle, wasNotStopped);
         if (wasNotStopped && m_KernelVa != NULL && m_AllocBytes > 0) {
             RtlZeroMemory(m_KernelVa, m_AllocBytes);
         }
         m_SuspendedForPower = FALSE;
         m_State             = KSSTATE_STOP;
-        status              = STATUS_SUCCESS;
         break;
     }
 
@@ -960,8 +852,11 @@ CMiniportWaveRTStream::UntrackLocalNotifyEvent(
 }
 
 _Use_decl_annotations_
+__declspec(safebuffers)
 VOID
-CMiniportWaveRTStream::SignalLocalNotifyEvents()
+CMiniportWaveRTStream::ProcessLocalNotifyEvents(
+    BOOLEAN SignalAndKeep
+)
 {
     PKEVENT events[NUDDC_KS_MAX_NOTIFY_EVENTS];
     ULONG   count = 0UL;
@@ -969,38 +864,25 @@ CMiniportWaveRTStream::SignalLocalNotifyEvents()
 
     KeAcquireSpinLock(&m_EventLock, &oldIrql);
     for (ULONG i = 0UL; i < m_NotifyEventCount && i < NUDDC_KS_MAX_NOTIFY_EVENTS; ++i) {
-        if (m_NotifyEvents[i] != NULL) {
-            ObReferenceObject(m_NotifyEvents[i]);
-            events[count++] = m_NotifyEvents[i];
+        PKEVENT ev = m_NotifyEvents[i];
+        if (ev != NULL) {
+            if (SignalAndKeep) {
+                ObReferenceObject(ev);
+            } else {
+                m_NotifyEvents[i] = NULL;
+            }
+            events[count++] = ev;
         }
+    }
+    if (!SignalAndKeep) {
+        m_NotifyEventCount = 0UL;
     }
     KeReleaseSpinLock(&m_EventLock, oldIrql);
 
     for (ULONG i = 0UL; i < count; ++i) {
-        KeSetEvent(events[i], IO_NO_INCREMENT, FALSE);
-        ObDereferenceObjectDeferDelete(events[i]);
-    }
-}
-
-_Use_decl_annotations_
-VOID
-CMiniportWaveRTStream::ClearLocalNotifyEvents()
-{
-    PKEVENT events[NUDDC_KS_MAX_NOTIFY_EVENTS];
-    ULONG   count = 0UL;
-    KIRQL   oldIrql;
-
-    KeAcquireSpinLock(&m_EventLock, &oldIrql);
-    for (ULONG i = 0UL; i < m_NotifyEventCount && i < NUDDC_KS_MAX_NOTIFY_EVENTS; ++i) {
-        if (m_NotifyEvents[i] != NULL) {
-            events[count++] = m_NotifyEvents[i];
-            m_NotifyEvents[i] = NULL;
+        if (SignalAndKeep) {
+            KeSetEvent(events[i], IO_NO_INCREMENT, FALSE);
         }
-    }
-    m_NotifyEventCount = 0UL;
-    KeReleaseSpinLock(&m_EventLock, oldIrql);
-
-    for (ULONG i = 0UL; i < count; ++i) {
         ObDereferenceObjectDeferDelete(events[i]);
     }
 }
@@ -1048,10 +930,7 @@ CMiniportWaveRTStream::SetWritePacket(
     _In_ ULONG EosPacketLength
 )
 {
-    if (m_StreamHandle == NULL ||
-        m_BusSetWritePacket == NULL ||
-        m_pDeviceRemoved == NULL ||
-        ReadAcquire(m_pDeviceRemoved) != 0L) {
+    if (m_StreamHandle == NULL || ReadAcquire(m_pDeviceRemoved) != 0L) {
         return STATUS_DEVICE_REMOVED;
     }
     if (ReadAcquire(&m_ResumeFailed) != 0L) {
@@ -1077,32 +956,17 @@ CMiniportWaveRTStream::GetOutputStreamPresentationPosition(
     _Out_ KSAUDIO_PRESENTATION_POSITION* pPresentationPosition
 )
 {
+    C_ASSERT(sizeof(KSAUDIO_PRESENTATION_POSITION) == 16U);
+
     if (pPresentationPosition == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (m_StreamHandle == NULL ||
-        m_BusGetPosition == NULL ||
-        m_pDeviceRemoved == NULL ||
-        ReadAcquire(m_pDeviceRemoved) != 0L) {
-        RtlZeroMemory(pPresentationPosition, sizeof(*pPresentationPosition));
-        return STATUS_DEVICE_REMOVED;
-    }
-
     NUDDC_KS_POSITION ksPos;
-    NTSTATUS status = m_BusGetPosition(m_BusContext, m_StreamHandle, &ksPos);
+    NTSTATUS status = QueryBusPositionFast(&ksPos);
     if (!NT_SUCCESS(status)) {
-        RtlZeroMemory(pPresentationPosition, sizeof(*pPresentationPosition));
+        ZeroPairU64NoXmm(pPresentationPosition);
         return status;
-    }
-    if (ksPos.HardwarePresent == 0U) {
-        RtlZeroMemory(pPresentationPosition, sizeof(*pPresentationPosition));
-        return STATUS_DEVICE_REMOVED;
-    }
-    if (ReadAcquire(&m_ResumeFailed) != 0L ||
-        (ksPos.StreamError != 0U && ReadAcquire(&m_RunningForPoll) != 0L)) {
-        RtlZeroMemory(pPresentationPosition, sizeof(*pPresentationPosition));
-        return STATUS_DEVICE_NOT_CONNECTED;
     }
 
     pPresentationPosition->u64PositionInBlocks = ksPos.CompletedFrames;
@@ -1125,28 +989,11 @@ CMiniportWaveRTStream::GetPacketCount(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (m_StreamHandle == NULL ||
-        m_BusGetPosition == NULL ||
-        m_pDeviceRemoved == NULL ||
-        ReadAcquire(m_pDeviceRemoved) != 0L) {
-        *pPacketCount = 0UL;
-        return STATUS_DEVICE_REMOVED;
-    }
-
     NUDDC_KS_POSITION ksPos;
-    NTSTATUS status = m_BusGetPosition(m_BusContext, m_StreamHandle, &ksPos);
+    NTSTATUS status = QueryBusPositionFast(&ksPos);
     if (!NT_SUCCESS(status)) {
         *pPacketCount = 0UL;
         return status;
-    }
-    if (ksPos.HardwarePresent == 0U) {
-        *pPacketCount = 0UL;
-        return STATUS_DEVICE_REMOVED;
-    }
-    if (ReadAcquire(&m_ResumeFailed) != 0L ||
-        (ksPos.StreamError != 0U && ReadAcquire(&m_RunningForPoll) != 0L)) {
-        *pPacketCount = 0UL;
-        return STATUS_DEVICE_NOT_CONNECTED;
     }
 
     *pPacketCount = static_cast<ULONG>(ksPos.CompletedPackets);

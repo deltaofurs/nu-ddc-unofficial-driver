@@ -74,9 +74,6 @@ public:
         _Out_ PULONG        OutValidBitsPerSample
     ) const;
 
-    _IRQL_requires_(PASSIVE_LEVEL)
-    ULONG GetDefaultProposedRateHz() const;
-
     static ULONG RateHzToBit(_In_ ULONG RateHz);
 
     static VOID FillWaveFormatExtensible(
@@ -94,13 +91,9 @@ public:
 
 private:
     _IRQL_requires_(PASSIVE_LEVEL)
-    NTSTATUS HandleProposeDataFormat(
-        _In_ PPCPROPERTY_REQUEST PropertyRequest
-    );
-
-    _IRQL_requires_(PASSIVE_LEVEL)
-    NTSTATUS HandleProposeDataFormat2(
-        _In_ PPCPROPERTY_REQUEST PropertyRequest
+    NTSTATUS HandleProposeDataFormatCommon(
+        _In_ PPCPROPERTY_REQUEST PropertyRequest,
+        _In_ BOOLEAN             IsV2
     );
 
     _IRQL_requires_(PASSIVE_LEVEL)
@@ -109,8 +102,6 @@ private:
     PNUDDC_KS_ADAPTER   m_Adapter;
     PPORTWAVERT         m_Port;
     ULONG               m_SupportedRatesMask;
-    ULONG               m_HostDataRangeCount;
-    ULONG               m_HostDataRangePtrCount;
     KSDATARANGE_AUDIO   m_HostDataRanges[NUDDC_MAX_DISCRETE_RATES];
     PKSDATARANGE        m_HostDataRangePtrs[NUDDC_MAX_DISCRETE_RATES * 2U];
     PCPIN_DESCRIPTOR    m_PinDescriptors[2];

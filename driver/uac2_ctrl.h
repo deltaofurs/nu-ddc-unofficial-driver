@@ -24,6 +24,12 @@
 #define NUDDC_UAC2_FU_VOLUME_CTRL          0x02U
 
 _IRQL_requires_(PASSIVE_LEVEL)
+void
+NuddcCtrlClearActivePipes(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 NuddcCtrlInitDevice(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
@@ -52,4 +58,13 @@ NuddcCtrlVerifyClockValid(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_ uint32_t RateHz,
     _Out_ PBOOLEAN IsValid
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+NuddcCtrlEnsureClockAndAlt(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ uint32_t SampleRateHz,
+    _In_ const NUDDC_ALT_CAP* TargetAltCap,
+    _In_ BOOLEAN SelectActiveAlt
 );

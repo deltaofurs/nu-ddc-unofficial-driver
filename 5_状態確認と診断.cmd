@@ -29,7 +29,6 @@ pause
 endlocal & exit /b %RC%
 
 :missing_ctl
-chcp 65001 >nul 2>&1
 echo.
 echo [ERROR] nuddc-ctl.exe not found.
 echo ZIP ファイルをすべて展開（右クリック→すべて展開）してから実行してください。

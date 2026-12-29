@@ -37,12 +37,10 @@ NuddcInvalidatePpmCacheLocked(
     }
 
     KeAcquireSpinLock(&DevCtx->Hot->LockLine.SpinLock, &oldIrql);
-    RtlZeroMemory(
-        &DevCtx->CachedRate16_48[0],
-        (FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedFamilyValid) +
-         sizeof(DevCtx->CachedFamilyValid)) -
-        FIELD_OFFSET(NUDDC_DEVICE_CONTEXT, CachedRate16_48)
-    );
+    RtlZeroMemory(DevCtx->CachedRate16_48, sizeof(DevCtx->CachedRate16_48));
+    RtlZeroMemory(DevCtx->CachedRateValid, sizeof(DevCtx->CachedRateValid));
+    RtlZeroMemory(DevCtx->CachedFamilyBase16_48, sizeof(DevCtx->CachedFamilyBase16_48));
+    RtlZeroMemory(DevCtx->CachedFamilyValid, sizeof(DevCtx->CachedFamilyValid));
     DevCtx->Hot->Engine.PpmCacheHit             = 0U;
     DevCtx->Hot->Engine.FbSparseFallbackLatched = 0U;
     DevCtx->Hot->Engine.FbSparseConsecZeroLen   = 0U;
@@ -96,6 +94,9 @@ NuddcEvtDeviceContextDestroy(
     }
 }
 
+static const UNICODE_STRING kDeviceSddl        = RTL_CONSTANT_STRING(NUDDC_DEVICE_SDDL);
+static const UNICODE_STRING kPowerReasonString = RTL_CONSTANT_STRING(L"NU-DDC Unofficial Audio Streaming");
+
 _Use_decl_annotations_
 NTSTATUS
 NuddcEvtDeviceAdd(
@@ -112,7 +113,6 @@ NuddcEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
     WDF_FILEOBJECT_CONFIG        fileConfig;
     WDF_IO_QUEUE_CONFIG          queueConfig;
-    UNICODE_STRING               sddlString;
     LARGE_INTEGER                qpcFreq;
     uint32_t                     s;
 
@@ -134,8 +134,7 @@ NuddcEvtDeviceAdd(
         TRUE
     );
 
-    RtlInitUnicodeString(&sddlString, NUDDC_DEVICE_SDDL);
-    status = WdfDeviceInitAssignSDDLString(DeviceInit, &sddlString);
+    status = WdfDeviceInitAssignSDDLString(DeviceInit, &kDeviceSddl);
     if (!NT_SUCCESS(status)) {
         NUDDC_LOG_ERR("WdfDeviceInitAssignSDDLString failed: 0x%08X", status);
         return status;
@@ -334,13 +333,7 @@ NuddcEvtDevicePrepareHardware(
     /* 4. Bind only IF 0 (AC) and IF 1 (AS OUT); IF 2 (DFU) is strictly untouched */
     devCtx->AcInterface         = NULL;
     devCtx->AsOutInterface      = NULL;
-    devCtx->OutIsochPipe        = NULL;
-    devCtx->FbIsochPipe         = NULL;
-    devCtx->OutPipeHandle       = NULL;
-    devCtx->OutIoTarget         = NULL;
-    devCtx->FbPipeHandle        = NULL;
-    devCtx->FbIoTarget          = NULL;
-    devCtx->CurrentAsAltSetting = 0U;
+    NuddcCtrlClearActivePipes(devCtx);
     devCtx->HardwareClockRateHz = 0U;
 
     numIfs = WdfUsbTargetDeviceGetNumInterfaces(devCtx->UsbDevice);
@@ -394,9 +387,9 @@ NuddcEvtDevicePrepareHardware(
         NTSTATUS               prStatus;
 
         RtlZeroMemory(&reasonCtx, sizeof(reasonCtx));
-        reasonCtx.Version = DIAGNOSTIC_REASON_VERSION;
-        reasonCtx.Flags   = DIAGNOSTIC_REASON_SIMPLE_STRING;
-        RtlInitUnicodeString(&reasonCtx.SimpleString, L"NU-DDC Unofficial Audio Streaming");
+        reasonCtx.Version      = DIAGNOSTIC_REASON_VERSION;
+        reasonCtx.Flags        = DIAGNOSTIC_REASON_SIMPLE_STRING;
+        reasonCtx.SimpleString = kPowerReasonString;
 
         prStatus = PoCreatePowerRequest(
             &devCtx->PowerRequest,
@@ -459,13 +452,7 @@ NuddcEvtDeviceD0Entry(
                 NUDDC_LOG_INFO("D0Entry resume from state %d: re-normalizing UAC2 controls",
                     (int)PreviousState);
                 initStatus = NuddcCtrlInitDevice(devCtx);
-                devCtx->CurrentAsAltSetting            = 0U;
-                devCtx->OutIsochPipe                   = NULL;
-                devCtx->FbIsochPipe                    = NULL;
-                devCtx->OutPipeHandle                  = NULL;
-                devCtx->OutIoTarget                    = NULL;
-                devCtx->FbPipeHandle                   = NULL;
-                devCtx->FbIoTarget                     = NULL;
+                NuddcCtrlClearActivePipes(devCtx);
                 devCtx->HardwareClockRateHz            = 0U;
                 devCtx->LastClockVerifiedQpc           = 0ULL;
                 devCtx->LastClockVerifiedRateHz        = 0U;
@@ -608,15 +595,9 @@ NuddcEvtDeviceReleaseHardware(
         devCtx->HasBusInterface = FALSE;
     }
 
-    devCtx->AcInterface          = NULL;
-    devCtx->AsOutInterface       = NULL;
-    devCtx->OutIsochPipe         = NULL;
-    devCtx->FbIsochPipe          = NULL;
-    devCtx->OutPipeHandle        = NULL;
-    devCtx->OutIoTarget          = NULL;
-    devCtx->FbPipeHandle         = NULL;
-    devCtx->FbIoTarget           = NULL;
-    devCtx->CurrentAsAltSetting     = 0U;
+    devCtx->AcInterface             = NULL;
+    devCtx->AsOutInterface          = NULL;
+    NuddcCtrlClearActivePipes(devCtx);
     devCtx->HardwareClockRateHz     = 0U;
     devCtx->LastClockVerifiedQpc    = 0ULL;
     devCtx->LastClockVerifiedRateHz = 0U;

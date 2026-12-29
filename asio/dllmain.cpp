@@ -115,7 +115,7 @@ HMODULE DllGetModuleHandle() noexcept
 
 } // namespace nuddc::asio
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
+BOOL WINAPI DllMain(_In_ HINSTANCE hinstDLL, _In_ DWORD fdwReason, _In_opt_ LPVOID lpReserved)
 {
     (void)lpReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
@@ -126,12 +126,14 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
     return TRUE;
 }
 
+_Use_decl_annotations_
 STDAPI DllCanUnloadNow(void)
 {
     return (nuddc::asio::DllGetRefCount() <= 0) ? S_OK : S_FALSE;
 }
 
-STDAPI DllGetClassObject(_In_ REFCLSID rclsid, _In_ REFIID riid, _Outptr_ LPVOID* ppv)
+_Use_decl_annotations_
+STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
 {
     if (ppv == nullptr) {
         return E_POINTER;

@@ -160,13 +160,10 @@ CreateMiniportWaveRT(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    obj->AddRef();
-    NTSTATUS status = obj->QueryInterface(
-        IID_IMiniportWaveRT,
-        reinterpret_cast<PVOID*>(OutUnknown)
-    );
-    obj->Release();
-    return status;
+    PUNKNOWN unk = static_cast<PUNKNOWN>(static_cast<PMINIPORTWAVERT>(obj));
+    unk->AddRef();
+    *OutUnknown = unk;
+    return STATUS_SUCCESS;
 }
 
 CMiniportWaveRT::CMiniportWaveRT(
@@ -176,8 +173,6 @@ CMiniportWaveRT::CMiniportWaveRT(
     , m_Adapter(NULL)
     , m_Port(NULL)
     , m_SupportedRatesMask(0UL)
-    , m_HostDataRangeCount(0UL)
-    , m_HostDataRangePtrCount(0UL)
 {
     PAGED_CODE();
     RtlZeroMemory(m_HostDataRanges, sizeof(m_HostDataRanges));
@@ -190,14 +185,8 @@ CMiniportWaveRT::~CMiniportWaveRT()
 {
     PAGED_CODE();
 
-    if (m_Port != NULL) {
-        m_Port->Release();
-        m_Port = NULL;
-    }
-    if (m_Adapter != NULL) {
-        m_Adapter->Release();
-        m_Adapter = NULL;
-    }
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Port));
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Adapter));
 }
 
 STDMETHODIMP
@@ -208,25 +197,13 @@ CMiniportWaveRT::NonDelegatingQueryInterface(
 {
     PAGED_CODE();
 
-    if (Object == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
-        *Object = static_cast<PVOID>(static_cast<PUNKNOWN>(static_cast<PMINIPORTWAVERT>(this)));
-    } else if (IsEqualGUIDAligned(Interface, IID_IMiniport)) {
-        *Object = static_cast<PVOID>(static_cast<PMINIPORT>(this));
-    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRT)) {
-        *Object = static_cast<PVOID>(static_cast<PMINIPORTWAVERT>(this));
-    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportAudioSignalProcessing)) {
-        *Object = static_cast<PVOID>(static_cast<IMiniportAudioSignalProcessing*>(this));
-    } else {
-        *Object = NULL;
-        return STATUS_NOINTERFACE;
-    }
-
-    static_cast<PUNKNOWN>(*Object)->AddRef();
-    return STATUS_SUCCESS;
+    const NUDDC_QI_ENTRY entries[4] = {
+        { &IID_IUnknown,                       static_cast<PUNKNOWN>(static_cast<PMINIPORTWAVERT>(this)) },
+        { &IID_IMiniport,                      static_cast<PMINIPORT>(this) },
+        { &IID_IMiniportWaveRT,                static_cast<PMINIPORTWAVERT>(this) },
+        { &IID_IMiniportAudioSignalProcessing, static_cast<IMiniportAudioSignalProcessing*>(this) }
+    };
+    return NuddcQueryInterfaceTable(entries, ARRAYSIZE(entries), Interface, Object);
 }
 
 ULONG
@@ -264,9 +241,7 @@ CMiniportWaveRT::FillWaveFormatExtensible(
     const ULONG blockAlign = (containerBits / 8UL) * NUDDC_CHANNELS;
 
     OutFormat->DataFormat.FormatSize  = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
-    OutFormat->DataFormat.Flags       = 0UL;
     OutFormat->DataFormat.SampleSize  = blockAlign;
-    OutFormat->DataFormat.Reserved    = 0UL;
     OutFormat->DataFormat.MajorFormat = KSDATAFORMAT_TYPE_AUDIO;
     OutFormat->DataFormat.SubFormat   = KSDATAFORMAT_SUBTYPE_PCM;
     OutFormat->DataFormat.Specifier   = KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
@@ -286,41 +261,22 @@ CMiniportWaveRT::FillWaveFormatExtensible(
 }
 
 _Use_decl_annotations_
-ULONG
-CMiniportWaveRT::GetDefaultProposedRateHz() const
-{
-    PAGED_CODE();
-
-    if ((m_SupportedRatesMask & NUDDC_RATE_BIT_48000) != 0UL) {
-        return 48000UL;
-    }
-    for (ULONG i = 0UL; i < ARRAYSIZE(g_V1DiscreteRates); ++i) {
-        if ((m_SupportedRatesMask & g_V1DiscreteRates[i].RateBit) != 0UL) {
-            return g_V1DiscreteRates[i].RateHz;
-        }
-    }
-    return 48000UL;
-}
-
-_Use_decl_annotations_
 VOID
 CMiniportWaveRT::BuildDynamicDescriptors()
 {
     PAGED_CODE();
 
-    m_HostDataRangeCount    = 0UL;
-    m_HostDataRangePtrCount = 0UL;
+    ULONG hostDataRangeCount    = 0UL;
+    ULONG hostDataRangePtrCount = 0UL;
     for (ULONG i = 0UL; i < ARRAYSIZE(g_V1DiscreteRates); ++i) {
         if ((m_SupportedRatesMask & g_V1DiscreteRates[i].RateBit) == 0UL) {
             continue;
         }
 
-        KSDATARANGE_AUDIO* dr = &m_HostDataRanges[m_HostDataRangeCount];
+        KSDATARANGE_AUDIO* dr = &m_HostDataRanges[hostDataRangeCount];
         RtlZeroMemory(dr, sizeof(*dr));
         dr->DataRange.FormatSize   = sizeof(KSDATARANGE_AUDIO);
         dr->DataRange.Flags        = KSDATARANGE_ATTRIBUTES;
-        dr->DataRange.SampleSize   = 0UL;
-        dr->DataRange.Reserved     = 0UL;
         dr->DataRange.MajorFormat  = KSDATAFORMAT_TYPE_AUDIO;
         dr->DataRange.SubFormat    = KSDATAFORMAT_SUBTYPE_PCM;
         dr->DataRange.Specifier    = KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
@@ -330,48 +286,31 @@ CMiniportWaveRT::BuildDynamicDescriptors()
         dr->MinimumSampleFrequency = g_V1DiscreteRates[i].RateHz;
         dr->MaximumSampleFrequency = g_V1DiscreteRates[i].RateHz;
 
-        m_HostDataRangePtrs[m_HostDataRangePtrCount++] = reinterpret_cast<PKSDATARANGE>(dr);
-        m_HostDataRangePtrs[m_HostDataRangePtrCount++] =
+        m_HostDataRangePtrs[hostDataRangePtrCount++] = reinterpret_cast<PKSDATARANGE>(dr);
+        m_HostDataRangePtrs[hostDataRangePtrCount++] =
             reinterpret_cast<PKSDATARANGE>(&g_PinDataRangeAttributeList);
-        ++m_HostDataRangeCount;
+        ++hostDataRangeCount;
     }
 
     RtlZeroMemory(m_PinDescriptors, sizeof(m_PinDescriptors));
 
     /* Pin 0: Host render sink pin (MaxGlobal=1, single active WASAPI WaveRT pin) */
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].MaxGlobalInstanceCount  = 1UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].MaxFilterInstanceCount  = 1UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].MinFilterInstanceCount  = 0UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].AutomationTable         = NULL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.InterfacesCount = 0UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.Interfaces      = NULL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.MediumsCount    = 0UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.Mediums         = NULL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.DataRangesCount = m_HostDataRangePtrCount;
+    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].MaxGlobalInstanceCount          = 1UL;
+    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].MaxFilterInstanceCount          = 1UL;
+    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.DataRangesCount = hostDataRangePtrCount;
     m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.DataRanges      = m_HostDataRangePtrs;
     m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.DataFlow        = KSPIN_DATAFLOW_IN;
     m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.Communication   = KSPIN_COMMUNICATION_SINK;
     m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.Category        = &KSCATEGORY_AUDIO;
-    m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].KsPinDescriptor.Name            = NULL;
 
     /* Pin 1: Hardwired bridge output pin to Topology filter Pin 0 */
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].MaxGlobalInstanceCount  = 0UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].MaxFilterInstanceCount  = 0UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].MinFilterInstanceCount  = 0UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].AutomationTable         = NULL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.InterfacesCount = 0UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.Interfaces      = NULL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.MediumsCount    = 0UL;
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.Mediums         = NULL;
     m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.DataRangesCount = ARRAYSIZE(g_WaveBridgeDataRangePtrs);
     m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.DataRanges      = g_WaveBridgeDataRangePtrs;
     m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.DataFlow        = KSPIN_DATAFLOW_OUT;
     m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.Communication   = KSPIN_COMMUNICATION_NONE;
     m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.Category        = &KSCATEGORY_AUDIO;
-    m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.Name            = NULL;
 
     RtlZeroMemory(&m_FilterDescriptor, sizeof(m_FilterDescriptor));
-    m_FilterDescriptor.Version         = 0UL;
     m_FilterDescriptor.AutomationTable = &g_WaveFilterAutomation;
     m_FilterDescriptor.PinSize         = sizeof(PCPIN_DESCRIPTOR);
     m_FilterDescriptor.PinCount        = ARRAYSIZE(m_PinDescriptors);
@@ -399,14 +338,8 @@ CMiniportWaveRT::Init(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (m_Port != NULL) {
-        m_Port->Release();
-        m_Port = NULL;
-    }
-    if (m_Adapter != NULL) {
-        m_Adapter->Release();
-        m_Adapter = NULL;
-    }
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Port));
+    NuddcReleaseUnknown(reinterpret_cast<PUNKNOWN*>(&m_Adapter));
 
     NTSTATUS status = UnknownAdapter->QueryInterface(
         IID_INuddcKsAdapter,
@@ -549,7 +482,7 @@ CMiniportWaveRT::ValidateDataFormat(
 
     const ULONG containerBits = static_cast<ULONG>(wfx->wBitsPerSample);
     if (wfx->nChannels != NUDDC_CHANNELS ||
-        (containerBits != 32UL && containerBits != 24UL && containerBits != 16UL)) {
+        containerBits < 16UL || containerBits > 32UL || (containerBits & 7UL) != 0UL) {
         return STATUS_NO_MATCH;
     }
 
@@ -568,6 +501,7 @@ CMiniportWaveRT::ValidateDataFormat(
         return STATUS_NO_MATCH;
     }
 
+    ULONG validBits = containerBits;
     if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
         if (DataFormat->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE) ||
             wfx->cbSize < static_cast<WORD>(sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) {
@@ -586,29 +520,18 @@ CMiniportWaveRT::ValidateDataFormat(
             return STATUS_NO_MATCH;
         }
 
-        const ULONG validBits = static_cast<ULONG>(wfext->Samples.wValidBitsPerSample);
-        if ((validBits != 32UL && validBits != 24UL && validBits != 16UL) ||
-            validBits > containerBits) {
+        validBits = static_cast<ULONG>(wfext->Samples.wValidBitsPerSample);
+        if (validBits < 16UL || validBits > containerBits || (validBits & 7UL) != 0UL) {
             return STATUS_NO_MATCH;
         }
-
-        *OutSampleRateHz           = rateHz;
-        *OutContainerBitsPerSample = containerBits;
-        *OutValidBitsPerSample     = validBits;
-        return STATUS_SUCCESS;
+    } else if (wfx->wFormatTag != WAVE_FORMAT_PCM || wfx->cbSize != 0U) {
+        return STATUS_NO_MATCH;
     }
 
-    if (wfx->wFormatTag == WAVE_FORMAT_PCM) {
-        if (wfx->cbSize != 0U) {
-            return STATUS_NO_MATCH;
-        }
-        *OutSampleRateHz           = rateHz;
-        *OutContainerBitsPerSample = containerBits;
-        *OutValidBitsPerSample     = containerBits;
-        return STATUS_SUCCESS;
-    }
-
-    return STATUS_NO_MATCH;
+    *OutSampleRateHz           = rateHz;
+    *OutContainerBitsPerSample = containerBits;
+    *OutValidBitsPerSample     = validBits;
+    return STATUS_SUCCESS;
 }
 
 STDMETHODIMP_(NTSTATUS)
@@ -671,13 +594,15 @@ CMiniportWaveRT::DataRangeIntersection(
             return STATUS_NO_MATCH;
         }
         /* Strictly prefer 32-bit (100% Zero-Copy Partial-MDL DMA) -> 24-bit packed -> 16-bit */
-        if (clientAudio->MinimumBitsPerSample <= 32UL && clientAudio->MaximumBitsPerSample >= 32UL) {
-            chosenBits = 32UL;
-        } else if (clientAudio->MinimumBitsPerSample <= 24UL && clientAudio->MaximumBitsPerSample >= 24UL) {
-            chosenBits = 24UL;
-        } else if (clientAudio->MinimumBitsPerSample <= 16UL && clientAudio->MaximumBitsPerSample >= 16UL) {
-            chosenBits = 16UL;
-        } else {
+        chosenBits = 0UL;
+        for (ULONG bits = 32UL; bits >= 16UL; bits -= 8UL) {
+            if (clientAudio->MinimumBitsPerSample <= bits &&
+                clientAudio->MaximumBitsPerSample >= bits) {
+                chosenBits = bits;
+                break;
+            }
+        }
+        if (chosenBits == 0UL) {
             return STATUS_NO_MATCH;
         }
     }
@@ -757,22 +682,23 @@ CMiniportWaveRT::NewStream(
 
 _Use_decl_annotations_
 NTSTATUS
-CMiniportWaveRT::HandleProposeDataFormat(
-    PPCPROPERTY_REQUEST PropertyRequest
+CMiniportWaveRT::HandleProposeDataFormatCommon(
+    PPCPROPERTY_REQUEST PropertyRequest,
+    BOOLEAN             IsV2
 )
 {
     PAGED_CODE();
 
     if ((PropertyRequest->Verb & KSPROPERTY_TYPE_BASICSUPPORT) != 0UL) {
         if (PropertyRequest->Instance != NULL && PropertyRequest->InstanceSize >= sizeof(ULONG)) {
-            const ULONG pinId = *reinterpret_cast<const ULONG*>(PropertyRequest->Instance);
-            if (pinId != NUDDC_WAVE_PIN_HOST_SINK) {
+            if (*reinterpret_cast<const ULONG*>(PropertyRequest->Instance) != NUDDC_WAVE_PIN_HOST_SINK) {
                 return STATUS_NOT_SUPPORTED;
             }
         }
         return NuddcPropertyHandlerBasicSupport(
             PropertyRequest,
-            KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT,
+            IsV2 ? (KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT)
+                 : (KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT),
             0xFFFFUL /* VT_ILLEGAL */
         );
     }
@@ -781,20 +707,16 @@ CMiniportWaveRT::HandleProposeDataFormat(
         return STATUS_INVALID_PARAMETER;
     }
 
-    const ULONG pinId = *reinterpret_cast<const ULONG*>(PropertyRequest->Instance);
-    if (pinId != NUDDC_WAVE_PIN_HOST_SINK) {
+    if (*reinterpret_cast<const ULONG*>(PropertyRequest->Instance) != NUDDC_WAVE_PIN_HOST_SINK) {
         return STATUS_NOT_SUPPORTED;
     }
 
-    if ((PropertyRequest->Verb & KSPROPERTY_TYPE_SET) != 0UL) {
+    if (!IsV2 && (PropertyRequest->Verb & KSPROPERTY_TYPE_SET) != 0UL) {
         /*
          * AudioEndpointBuilder / MMDevApi CKsFormatSupport::IsFormatSupported probes
          * Wave Pin 0 with a header-only 64-byte KSDATAFORMAT (no WAVEFORMATEX payload).
-         * Returning STATUS_NO_MATCH causes MMDevApi to short-circuit as "PCM unsupported"
-         * and skip DATARANGES/DATAINTERSECTION, leaving the endpoint stuck in
-         * DEVICE_STATE_NOTPRESENT (4). Return STATUS_BUFFER_TOO_SMALL /
-         * STATUS_INVALID_PARAMETER for incomplete structs so MMDevApi falls through
-         * cleanly to DATARANGES.
+         * Return STATUS_BUFFER_TOO_SMALL / STATUS_INVALID_PARAMETER for incomplete structs
+         * so MMDevApi falls through cleanly to DATARANGES.
          */
         if (PropertyRequest->ValueSize < kMinWaveFormatExSize) {
             return STATUS_BUFFER_TOO_SMALL;
@@ -819,127 +741,71 @@ CMiniportWaveRT::HandleProposeDataFormat(
         );
     }
 
-    if ((PropertyRequest->Verb & KSPROPERTY_TYPE_GET) != 0UL) {
-        const ULONG cbNeeded = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
-        if (PropertyRequest->ValueSize == 0UL) {
-            PropertyRequest->ValueSize = cbNeeded;
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        if (PropertyRequest->ValueSize < cbNeeded) {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        if (PropertyRequest->Value == NULL) {
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        FillWaveFormatExtensible(
-            reinterpret_cast<PKSDATAFORMAT_WAVEFORMATEXTENSIBLE>(PropertyRequest->Value),
-            GetDefaultProposedRateHz(),
-            32UL,
-            32UL
-        );
-        PropertyRequest->ValueSize = cbNeeded;
-        return STATUS_SUCCESS;
-    }
-
-    return STATUS_INVALID_DEVICE_REQUEST;
-}
-
-_Use_decl_annotations_
-NTSTATUS
-CMiniportWaveRT::HandleProposeDataFormat2(
-    PPCPROPERTY_REQUEST PropertyRequest
-)
-{
-    PAGED_CODE();
-
-    const ULONG kspPinTailSize =
-        static_cast<ULONG>(sizeof(KSP_PIN) - RTL_SIZEOF_THROUGH_FIELD(KSP_PIN, Property));
-
-    if ((PropertyRequest->Verb & KSPROPERTY_TYPE_BASICSUPPORT) != 0UL) {
-        if (PropertyRequest->Instance != NULL && PropertyRequest->InstanceSize >= sizeof(ULONG)) {
-            const ULONG pinId = *reinterpret_cast<const ULONG*>(PropertyRequest->Instance);
-            if (pinId != NUDDC_WAVE_PIN_HOST_SINK) {
-                return STATUS_NOT_SUPPORTED;
-            }
-        }
-        return NuddcPropertyHandlerBasicSupport(
-            PropertyRequest,
-            KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT,
-            0xFFFFUL /* VT_ILLEGAL */
-        );
-    }
-
     if ((PropertyRequest->Verb & KSPROPERTY_TYPE_GET) == 0UL) {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    if (PropertyRequest->Instance == NULL || PropertyRequest->InstanceSize < sizeof(ULONG)) {
-        return STATUS_INVALID_PARAMETER;
-    }
+    if (IsV2) {
+        const ULONG kspPinTailSize =
+            static_cast<ULONG>(sizeof(KSP_PIN) - RTL_SIZEOF_THROUGH_FIELD(KSP_PIN, Property));
+        GUID    requestedMode = AUDIO_SIGNALPROCESSINGMODE_DEFAULT;
+        BOOLEAN hasModeAttr   = FALSE;
 
-    const ULONG pinId = *reinterpret_cast<const ULONG*>(PropertyRequest->Instance);
-    if (pinId != NUDDC_WAVE_PIN_HOST_SINK) {
-        return STATUS_NOT_SUPPORTED;
-    }
-
-    /* Parse optional KSMULTIPLE_ITEM attribute list immediately following KSP_PIN in Instance */
-    GUID    requestedMode = AUDIO_SIGNALPROCESSINGMODE_DEFAULT;
-    BOOLEAN hasModeAttr   = FALSE;
-
-    if (PropertyRequest->InstanceSize > kspPinTailSize) {
-        const ULONG attrRegionBytes = PropertyRequest->InstanceSize - kspPinTailSize;
-        if (attrRegionBytes < sizeof(KSMULTIPLE_ITEM)) {
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        const KSMULTIPLE_ITEM* attrList = reinterpret_cast<const KSMULTIPLE_ITEM*>(
-            reinterpret_cast<const UCHAR*>(PropertyRequest->Instance) + kspPinTailSize
-        );
-        if (attrList->Size < sizeof(KSMULTIPLE_ITEM) || attrList->Size > attrRegionBytes) {
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        ULONG offset = sizeof(KSMULTIPLE_ITEM);
-        for (ULONG i = 0UL; i < attrList->Count; ++i) {
-            if (offset > attrList->Size || (attrList->Size - offset) < sizeof(KSATTRIBUTE)) {
+        /* Parse optional KSMULTIPLE_ITEM attribute list immediately following KSP_PIN in Instance */
+        if (PropertyRequest->InstanceSize > kspPinTailSize) {
+            const ULONG attrRegionBytes = PropertyRequest->InstanceSize - kspPinTailSize;
+            if (attrRegionBytes < sizeof(KSMULTIPLE_ITEM)) {
                 return STATUS_INVALID_PARAMETER;
             }
 
-            const KSATTRIBUTE* attr = reinterpret_cast<const KSATTRIBUTE*>(
-                reinterpret_cast<const UCHAR*>(attrList) + offset
+            const KSMULTIPLE_ITEM* attrList = reinterpret_cast<const KSMULTIPLE_ITEM*>(
+                reinterpret_cast<const UCHAR*>(PropertyRequest->Instance) + kspPinTailSize
             );
-            if (attr->Size < sizeof(KSATTRIBUTE) || attr->Size > (attrList->Size - offset)) {
+            if (attrList->Size < sizeof(KSMULTIPLE_ITEM) || attrList->Size > attrRegionBytes) {
                 return STATUS_INVALID_PARAMETER;
             }
 
-            if (IsEqualGUIDAligned(attr->Attribute, KSATTRIBUTEID_AUDIOSIGNALPROCESSING_MODE)) {
-                if (attr->Size < sizeof(KSATTRIBUTE_AUDIOSIGNALPROCESSING_MODE)) {
+            ULONG offset = sizeof(KSMULTIPLE_ITEM);
+            for (ULONG i = 0UL; i < attrList->Count; ++i) {
+                if (offset > attrList->Size || (attrList->Size - offset) < sizeof(KSATTRIBUTE)) {
                     return STATUS_INVALID_PARAMETER;
                 }
-                const KSATTRIBUTE_AUDIOSIGNALPROCESSING_MODE* modeAttr =
-                    reinterpret_cast<const KSATTRIBUTE_AUDIOSIGNALPROCESSING_MODE*>(attr);
-                requestedMode = modeAttr->SignalProcessingMode;
-                hasModeAttr   = TRUE;
-            }
 
-            if ((i + 1UL) < attrList->Count) {
-                ULONG alignedSize = 0UL;
-                if (!NT_SUCCESS(RtlULongAdd(attr->Size, FILE_QUAD_ALIGNMENT, &alignedSize))) {
+                const KSATTRIBUTE* attr = reinterpret_cast<const KSATTRIBUTE*>(
+                    reinterpret_cast<const UCHAR*>(attrList) + offset
+                );
+                if (attr->Size < sizeof(KSATTRIBUTE) || attr->Size > (attrList->Size - offset)) {
                     return STATUS_INVALID_PARAMETER;
                 }
-                alignedSize &= ~static_cast<ULONG>(FILE_QUAD_ALIGNMENT);
-                if (!NT_SUCCESS(RtlULongAdd(offset, alignedSize, &offset))) {
-                    return STATUS_INVALID_PARAMETER;
+
+                if (IsEqualGUIDAligned(attr->Attribute, KSATTRIBUTEID_AUDIOSIGNALPROCESSING_MODE)) {
+                    if (attr->Size < sizeof(KSATTRIBUTE_AUDIOSIGNALPROCESSING_MODE)) {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                    const KSATTRIBUTE_AUDIOSIGNALPROCESSING_MODE* modeAttr =
+                        reinterpret_cast<const KSATTRIBUTE_AUDIOSIGNALPROCESSING_MODE*>(attr);
+                    requestedMode = modeAttr->SignalProcessingMode;
+                    hasModeAttr   = TRUE;
+                }
+
+                if ((i + 1UL) < attrList->Count) {
+                    ULONG alignedSize = 0UL;
+                    if (!NT_SUCCESS(RtlULongAdd(attr->Size, FILE_QUAD_ALIGNMENT, &alignedSize))) {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                    alignedSize &= ~static_cast<ULONG>(FILE_QUAD_ALIGNMENT);
+                    if (!NT_SUCCESS(RtlULongAdd(offset, alignedSize, &offset))) {
+                        return STATUS_INVALID_PARAMETER;
+                    }
                 }
             }
         }
-    }
 
-    if (hasModeAttr &&
-        !IsEqualGUIDAligned(requestedMode, AUDIO_SIGNALPROCESSINGMODE_DEFAULT) &&
-        !IsEqualGUIDAligned(requestedMode, AUDIO_SIGNALPROCESSINGMODE_RAW)) {
-        return STATUS_NOT_SUPPORTED;
+        if (hasModeAttr &&
+            !IsEqualGUIDAligned(requestedMode, AUDIO_SIGNALPROCESSINGMODE_DEFAULT) &&
+            !IsEqualGUIDAligned(requestedMode, AUDIO_SIGNALPROCESSINGMODE_RAW)) {
+            return STATUS_NOT_SUPPORTED;
+        }
     }
 
     const ULONG cbNeeded = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
@@ -954,9 +820,19 @@ CMiniportWaveRT::HandleProposeDataFormat2(
         return STATUS_INVALID_PARAMETER;
     }
 
+    ULONG defaultRate = 48000UL;
+    if ((m_SupportedRatesMask & NUDDC_RATE_BIT_48000) == 0UL) {
+        for (ULONG i = 0UL; i < ARRAYSIZE(g_V1DiscreteRates); ++i) {
+            if ((m_SupportedRatesMask & g_V1DiscreteRates[i].RateBit) != 0UL) {
+                defaultRate = g_V1DiscreteRates[i].RateHz;
+                break;
+            }
+        }
+    }
+
     FillWaveFormatExtensible(
         reinterpret_cast<PKSDATAFORMAT_WAVEFORMATEXTENSIBLE>(PropertyRequest->Value),
-        GetDefaultProposedRateHz(),
+        defaultRate,
         32UL,
         32UL
     );
@@ -984,11 +860,13 @@ CMiniportWaveRT::PropertyHandlerWaveFilter(
     );
 
     if (IsEqualGUIDAligned(*PropertyRequest->PropertyItem->Set, KSPROPSETID_Pin)) {
-        if (PropertyRequest->PropertyItem->Id == KSPROPERTY_PIN_PROPOSEDATAFORMAT) {
-            return self->HandleProposeDataFormat(PropertyRequest);
-        }
-        if (PropertyRequest->PropertyItem->Id == KSPROPERTY_PIN_PROPOSEDATAFORMAT2) {
-            return self->HandleProposeDataFormat2(PropertyRequest);
+        const ULONG propId = PropertyRequest->PropertyItem->Id;
+        if (propId == KSPROPERTY_PIN_PROPOSEDATAFORMAT ||
+            propId == KSPROPERTY_PIN_PROPOSEDATAFORMAT2) {
+            return self->HandleProposeDataFormatCommon(
+                PropertyRequest,
+                (propId == KSPROPERTY_PIN_PROPOSEDATAFORMAT2) ? TRUE : FALSE
+            );
         }
     }
 

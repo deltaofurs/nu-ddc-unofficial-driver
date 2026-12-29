@@ -92,41 +92,51 @@ typedef struct NUDDC_ALIGN64 _NUDDC_ZC_LINE {
 } NUDDC_ZC_LINE;
 C_ASSERT(sizeof(NUDDC_ZC_LINE) == 64);
 
-/* Single Isoch OUT URB slot (192B = 3 cache lines; CL0 holds all hot mutable + key RO fields; CL1/CL2 100% RO) */
+/* Paired Isoch OUT URB variant (16B: keeps Mem & Ptr strictly on the same 64B cache line) */
+typedef struct _NUDDC_OUT_URB_VARIANT {
+    WDFMEMORY Mem;
+    PURB      Ptr;
+} NUDDC_OUT_URB_VARIANT;
+C_ASSERT(sizeof(NUDDC_OUT_URB_VARIANT) == 16);
+
+/* Single Isoch OUT URB slot (192B = 3 cache lines; CL0 is 100% self-contained for steady-state non-wrap Zero-Copy) */
 typedef struct NUDDC_ALIGN64 _NUDDC_OUT_URB_SLOT {
-    /* --- CL0 (0..63): Hot per-URB mutable fields (0..31) + key hot-read RO pointers (32..63) --- */
+    /* --- CL0 (0..63): All steady-state non-wrap Zero-Copy hot mutable + cached RO handles --- */
     ULONG_PTR             SubmitSp;            /*  0.. 7: Stack ptr at WdfRequestSend (0-call guard) */
-    uint32_t              SubmittedFrames;     /*  8..11 */
-    uint32_t              SubmittedPackets;    /* 12..15 */
-    uint32_t              UrbMsInFlight;       /* 16..19 */
-    uint32_t              DmaBufBytes;         /* 20..23 */
-    uint8_t               InUse;               /* 24 */
-    uint8_t               UsedZeroCopy;        /* 25: 1 if PartialMdl is active */
-    uint8_t               UsedChainedMdl;      /* 26: 1 if PartialMdl->Next=PartialMdl2 is active */
-    uint8_t               UsedPreroll;         /* 27: 1 if rate-change digital-zero pre-roll URB */
-    uint8_t               PoolIdxInFlight;     /* 28: Direct index into UrbMem[]/UrbPtr[] */
-    uint8_t               UsedPostroll;        /* 29: 1 if graceful click-free stop post-roll URB */
-    uint8_t               SyncRecursionDepth;  /* 30: Sync completion nesting depth (0 in async DPC) */
-    uint8_t               UsedExplicitFrame;   /* 31: 1 if submitted with Explicit StartFrame */
-    PNUDDC_DEVICE_CONTEXT DevCtx;              /* 32..39 */
-    WDFREQUEST            Request;             /* 40..47 */
-    PMDL                  PartialMdl;          /* 48..55: Primary Zero-Copy partial MDL */
-    uint32_t              SlotIndex;           /* 56..59 */
-    uint8_t               DmaBufIsContiguous;  /* 60: 1 if DmaBuf allocated contiguously */
-    uint8_t               DmaBufIsBelow4GB;    /* 61: 1 if DmaBuf physically < 4 GB */
-    uint16_t              Reserved1;           /* 62..63 */
-    /* --- CL1 & CL2 (64..191): Read-only after pool allocation (0 steady-state writes) --- */
-    WDFMEMORY             UrbMem[NUDDC_URB_SIZE_VARIANTS]; /* 64..103: 8,16,32,64,128-pkt URBs */
-    PURB                  UrbPtr[NUDDC_URB_SIZE_VARIANTS]; /* 104..143: Cached URB pointers */
+    PNUDDC_DEVICE_CONTEXT DevCtx;              /*  8..15 */
+    WDFREQUEST            Request;             /* 16..23 */
+    PMDL                  PartialMdl;          /* 24..31: Primary Zero-Copy partial MDL */
+    WDFMEMORY             ActiveUrbMem;        /* 32..39: Cached Urb[PoolIdxInFlight].Mem (0 CL1/CL2 reads steady-state) */
+    PURB                  ActiveUrbPtr;        /* 40..47: Cached Urb[PoolIdxInFlight].Ptr (0 CL1/CL2 reads steady-state) */
+    uint16_t              SubmittedFrames;     /* 48..49: <= 12288 (768 kHz * 16 ms) */
+    uint8_t               SubmittedPackets;    /* 50:     <= 128 */
+    uint8_t               UrbMsInFlight;       /* 51:     1..16 */
+    uint8_t               SlotIndex;           /* 52:     0..5 */
+    uint8_t               PoolIdxInFlight;     /* 53:     0..4 (variant cached in ActiveUrbMem/Ptr) */
+    uint8_t               InUse;               /* 54 */
+    uint8_t               UsedZeroCopy;        /* 55: 1 if PartialMdl is active */
+    uint8_t               UsedChainedMdl;      /* 56: 1 if PartialMdl->Next=PartialMdl2 is active */
+    uint8_t               UsedPreroll;         /* 57: 1 if rate-change digital-zero pre-roll URB */
+    uint8_t               UsedPostroll;        /* 58: 1 if graceful click-free stop post-roll URB */
+    uint8_t               SyncRecursionDepth;  /* 59: Sync completion nesting depth (0 in async DPC) */
+    uint8_t               UsedExplicitFrame;   /* 60: 1 if submitted with Explicit StartFrame */
+    uint8_t               ActiveUrbValid;      /* 61: 1 when ActiveUrbMem/Ptr match PoolIdxInFlight */
+    uint8_t               DmaBufPages;         /* 62: Fallback DmaBuf size in 512B units (DmaBufPages << 9; 0 cold PoolOutBufBytes reads) */
+    uint8_t               ReservedCl0;         /* 63: Exact 64B CL0 */
+    /* --- CL1 & CL2 (64..191): Read-only after pool allocation (0 steady-state non-wrap ZC touches) --- */
+    NUDDC_OUT_URB_VARIANT Urb[NUDDC_URB_SIZE_VARIANTS]; /* 64..143: 8,16,32,64,128-pkt paired URBs */
     PMDL                  PartialMdl2;         /* 144..151: Secondary wraparound chained partial MDL */
     PVOID                 DmaBuf;              /* 152..159: Rate-adaptive fallback copy buffer */
     PMDL                  DmaMdl;              /* 160..167: MDL for fallback DmaBuf */
-    uint8_t               CacheLinePad[24];    /* 168..191: Pad to 192B (3 cache lines) */
+    uint8_t               DmaBufIsContiguous;  /* 168: 1 if DmaBuf allocated contiguously (FreePools only) */
+    uint8_t               CacheLinePad[23];    /* 169..191: Pad to 192B (3 cache lines) */
 } NUDDC_OUT_URB_SLOT, *PNUDDC_OUT_URB_SLOT;
 C_ASSERT(sizeof(NUDDC_OUT_URB_SLOT) == 192);
 C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, SubmitSp) == 0);
-C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, UsedExplicitFrame) < 64);
-C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, UrbMem) == 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, ActiveUrbValid) < 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, DmaBufPages) < 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, Urb) == 64);
+C_ASSERT(FIELD_OFFSET(NUDDC_OUT_URB_SLOT, DmaBufIsContiguous) == 168);
 
 /* Single Feedback IN URB slot (128B = 2 cache lines; CL0 is 100% self-contained for Sparse 1-pkt FB) */
 typedef struct NUDDC_ALIGN64 _NUDDC_FB_URB_SLOT {
@@ -186,19 +196,15 @@ typedef struct _NUDDC_SHM_STATE {
 /* Child PortCls WaveRT bus & stream bridge state (hot PosSnap & ProdLine live in Hot runtime) */
 typedef struct _NUDDC_KS_STATE {
     /* ControlLock-protected lifetime state */
-    WDFDEVICE      ChildPdo;           /* Static child PDO (NULL when EnableWasapiChild == 0) */
     BOOLEAN        WasapiChildEnabled; /* TRUE when Hardware Key EnableWasapiChild != 0 */
     volatile LONG  KsChildConnected;   /* 1 while nuddc_ks.sys holds active bus interface */
     BOOLEAN        StreamOpen;         /* TRUE while a WaveRT pin stream is open */
     uint32_t       StreamToken;        /* Non-zero cookie identifying active WaveRT stream */
-    uint32_t       StreamRateHz;       /* Active WaveRT sample rate */
-    uint32_t       StreamValidBits;    /* 16, 24, or 32 (always 32-bit container on wire) */
 
     /* SpinLock-protected WaveRT buffer, position & notification state (single writer) */
-    PMDL           WaveRtDmaMdl;       /* Dedicated DMA source MDL (KernelVa..BufferBytes) */
+    PMDL           WaveRtDmaMdl;       /* Dedicated DMA source MDL (KernelVa..ActualBytes) */
     PVOID          WaveRtKernelVa;     /* Page-aligned non-paged WaveRT cyclic buffer VA */
-    uint32_t       BufferBytes;        /* Exact cyclic byte length */
-    uint32_t       BufferFrames;       /* BufferBytes / FrameStrideBytes */
+    uint32_t       BufferFrames;       /* Exact cyclic frame count */
     uint32_t       NotificationCount;  /* 0=Push, 1..8=Event-driven */
     uint32_t       PacketFrames;       /* BufferFrames / NotificationCount (0 when Push) */
     uint8_t        BufferAttached;     /* 1 while WaveRtDmaMdl/WaveRtKernelVa are valid */
@@ -443,6 +449,7 @@ typedef struct _NUDDC_DEVICE_CONTEXT {
     uint8_t                    RateChangedSinceLastPlay; /* 1 when clock rate changed since last START */
     uint64_t                   LastClockVerifiedQpc;     /* QPC tick of last successful CS_CLOCK_VALID */
     uint32_t                   LastClockVerifiedRateHz;  /* RateHz validated at LastClockVerifiedQpc */
+    volatile LONG              StreamingEp0ControlCount; /* Physical EP0 transfers while RUNNING (PAGE-only) */
 
     /* Parsed descriptors & cached capabilities */
     USB_DEVICE_DESCRIPTOR      UsbDeviceDesc;

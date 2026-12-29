@@ -5,13 +5,13 @@
 
 #include "ctl_core.h"
 
-#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 namespace nuddc {
@@ -44,19 +44,19 @@ HANDLE EnsureManualEvent(std::atomic<HANDLE>& slot, BOOL initialState) noexcept 
     return created;
 }
 
-std::string WideToUtf8(const std::wstring& wide) {
-    if (wide.empty()) {
+std::string WideToUtf8Len(const wchar_t* wide, size_t len) {
+    if (wide == nullptr || len == 0U) {
         return {};
     }
     const int needed = WideCharToMultiByte(
-        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+        CP_UTF8, 0, wide, static_cast<int>(len),
         nullptr, 0, nullptr, nullptr);
     if (needed <= 0) {
         return {};
     }
     std::string result(static_cast<size_t>(needed), '\0');
     WideCharToMultiByte(
-        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+        CP_UTF8, 0, wide, static_cast<int>(len),
         result.data(), needed, nullptr, nullptr);
     return result;
 }
@@ -69,43 +69,165 @@ bool StartsWithI(const char* s, const char* prefix) noexcept {
     return _strnicmp(s, prefix, std::strlen(prefix)) == 0;
 }
 
-bool ContainsAsciiCaseInsensitive(const wchar_t* haystack, const wchar_t* needle) noexcept {
-    if (haystack == nullptr || needle == nullptr || *needle == L'\0') {
+std::string FormatAsioBatchSummaryCore(const NUDDC_TUNING_PARAMS& tuning,
+                                       uint32_t sampleRateHz,
+                                       uint32_t bufFrames,
+                                       uint32_t ringCap,
+                                       const char* snapLabel) {
+    const uint32_t batchCode = NUDDC_EXT_GET_BATCH_CODE(tuning.ExtFlags);
+    const uint32_t reqMult   = NUDDC_ASIO_BATCH_CODE_TO_MULT(batchCode);
+    if (reqMult <= 1U) {
+        return "1x";
+    }
+    if (sampleRateHz > 0U && bufFrames > 0U && ringCap > 0U) {
+        uint32_t urbMs = tuning.EffectiveUrbMs;
+        if (urbMs < NUDDC_MIN_URB_MS || urbMs > NUDDC_MAX_URB_MS) {
+            urbMs = (tuning.UrbMs >= NUDDC_MIN_URB_MS && tuning.UrbMs <= NUDDC_MAX_URB_MS)
+                ? tuning.UrbMs
+                : ((sampleRateHz >= 352800U) ? 4U : 16U);
+        }
+        uint32_t queueCount = tuning.EffectiveQueueCount;
+        if (queueCount < NUDDC_MIN_QUEUE_COUNT || queueCount > NUDDC_MAX_QUEUE_COUNT) {
+            queueCount = (tuning.UrbQueueCount >= NUDDC_MIN_QUEUE_COUNT &&
+                          tuning.UrbQueueCount <= NUDDC_MAX_QUEUE_COUNT)
+                ? tuning.UrbQueueCount
+                : 3U;
+        }
+        const uint32_t effMult = ComputeEffectiveAsioBatchMultiplier(
+            bufFrames, urbMs, sampleRateHz, ringCap, queueCount, reqMult);
+        if (effMult < reqMult) {
+            char buf[128]{};
+            std::snprintf(buf, sizeof(buf),
+                          "%ux -> eff %ux (%s; playback-only, DAW not recommended)",
+                          reqMult, effMult, snapLabel);
+            return buf;
+        }
+    }
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "%ux (playback-only; DAW not recommended)", reqMult);
+    return buf;
+}
+
+/* [RT6-1 / C2] Zero-DLL QueryDosDeviceW 2-pass discovery with single-CreateFileW direct open. */
+bool TryFindAndOpenDeviceViaQueryDosDevice(uint32_t deviceIndex,
+                                           DWORD access,
+                                           HANDLE& outHandle,
+                                           std::wstring& outPath,
+                                           DWORD& outHardError) {
+    outHandle    = INVALID_HANDLE_VALUE;
+    outPath.clear();
+    outHardError = ERROR_SUCCESS;
+
+    static constexpr size_t kCapTiersChars[4] = {
+        16384U,   /* 32 KiB */
+        65536U,   /* 128 KiB */
+        262144U,  /* 512 KiB */
+        524288U   /* 1024 KiB */
+    };
+
+    std::vector<wchar_t> dosBuf;
+    size_t usedCap      = 0U;
+    size_t writtenChars = 0U;
+
+    for (size_t tier = 0U; tier < 4U; ++tier) {
+        const size_t capChars = kCapTiersChars[tier];
+        dosBuf.assign(capChars, L'\0');
+        const DWORD res = QueryDosDeviceW(nullptr, dosBuf.data(), static_cast<DWORD>(capChars));
+        if (res > 0U) {
+            usedCap      = capChars;
+            writtenChars = (static_cast<size_t>(res) <= capChars) ? static_cast<size_t>(res) : capChars;
+            dosBuf[usedCap - 1U] = L'\0';
+            break;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_INSUFFICIENT_BUFFER) {
+            return false;
+        }
+    }
+
+    if (usedCap == 0U || writtenChars == 0U) {
         return false;
     }
-    for (const wchar_t* h = haystack; *h != L'\0'; ++h) {
-        const wchar_t* a = h;
-        const wchar_t* b = needle;
-        while (*a != L'\0' && *b != L'\0') {
-            wchar_t ca = *a;
-            wchar_t cb = *b;
-            if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca - L'A' + L'a');
-            if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb - L'A' + L'a');
-            if (ca != cb) {
+
+    const size_t limit = (writtenChars <= usedCap) ? writtenChars : usedCap;
+    uint64_t seenOffsets[64]{};
+    size_t   seenCount = 0U;
+    uint32_t liveIdx   = 0U;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t pos = 0U;
+        while (pos < limit) {
+            if (dosBuf[pos] == L'\0') {
                 break;
             }
-            ++a;
-            ++b;
-        }
-        if (*b == L'\0') {
-            return true;
+            size_t end = pos;
+            while (end < limit && dosBuf[end] != L'\0') {
+                ++end;
+            }
+            if (end >= limit) {
+                break;
+            }
+            const size_t   entryPos = pos;
+            const size_t   entryLen = end - pos;
+            const wchar_t* entry    = dosBuf.data() + entryPos;
+            pos = end + 1U;
+
+            if (entryLen == 0U ||
+                !ContainsAsciiCaseInsensitiveLen(entry, entryLen, kNuddcDosDeviceGuidSuffix)) {
+                continue;
+            }
+            const bool isPriority =
+                ContainsAsciiCaseInsensitiveLen(entry, entryLen, kNuddcPriorityVidPid);
+            if ((pass == 0 && !isPriority) || (pass == 1 && isPriority)) {
+                continue;
+            }
+            if (!InsertSortedUniqueU64(seenOffsets, seenCount, 64U, static_cast<uint64_t>(entryPos))) {
+                continue;
+            }
+
+            wchar_t candidate[512];
+            if (4U + entryLen >= (sizeof(candidate) / sizeof(candidate[0]))) {
+                continue;
+            }
+            candidate[0] = L'\\';
+            candidate[1] = L'\\';
+            candidate[2] = L'?';
+            candidate[3] = L'\\';
+            std::wmemcpy(candidate + 4U, entry, entryLen);
+            candidate[4U + entryLen] = L'\0';
+
+            HANDLE h = CreateFileW(
+                candidate,
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                if (liveIdx == deviceIndex) {
+                    outHandle = h;
+                    outPath.assign(candidate, 4U + entryLen);
+                    return true;
+                }
+                CloseHandle(h);
+                ++liveIdx;
+                continue;
+            }
+
+            const DWORD openErr = GetLastError();
+            if (IsNuddcAccessConflictError(openErr)) {
+                if (liveIdx == deviceIndex) {
+                    outHardError = openErr;
+                    outPath.assign(candidate, 4U + entryLen);
+                    return false;
+                }
+                ++liveIdx;
+            }
+            /* Stale/unplugged PnP symlink: skip and continue scanning. */
         }
     }
     return false;
-}
-
-bool ParseUint32Strict(const std::string& text, uint32_t& outVal) {
-    if (text.empty() || !std::isdigit(static_cast<unsigned char>(text[0]))) {
-        return false;
-    }
-    errno = 0;
-    char* end = nullptr;
-    unsigned long long parsed = std::strtoull(text.c_str(), &end, 10);
-    if (errno == ERANGE || end == text.c_str() || *end != '\0' || parsed > 0xFFFFFFFFULL) {
-        return false;
-    }
-    outVal = static_cast<uint32_t>(parsed);
-    return true;
 }
 
 /* Read-only probe to distinguish unplugged vs vendor/OEM driver vs Windows inbox vs stopped driver. */
@@ -152,6 +274,53 @@ std::string DiagnoseMissingInterface(uint32_t deviceIndex) {
 }
 
 }  // namespace
+
+std::string WideToUtf8(const wchar_t* wide) {
+    return (wide != nullptr) ? WideToUtf8Len(wide, std::wcslen(wide)) : std::string();
+}
+
+std::string WideToUtf8(const std::wstring& wide) {
+    return WideToUtf8Len(wide.c_str(), wide.size());
+}
+
+bool ContainsAsciiCaseInsensitive(const wchar_t* haystack, const wchar_t* needle) noexcept {
+    if (haystack == nullptr || needle == nullptr || *needle == L'\0') {
+        return false;
+    }
+    for (const wchar_t* h = haystack; *h != L'\0'; ++h) {
+        const wchar_t* a = h;
+        const wchar_t* b = needle;
+        while (*a != L'\0' && *b != L'\0') {
+            wchar_t ca = *a;
+            wchar_t cb = *b;
+            if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca - L'A' + L'a');
+            if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb - L'A' + L'a');
+            if (ca != cb) {
+                break;
+            }
+            ++a;
+            ++b;
+        }
+        if (*b == L'\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ParseUint32Strict(const char* text, uint32_t& outVal) noexcept {
+    if (text == nullptr || text[0] == '\0' || !std::isdigit(static_cast<unsigned char>(text[0]))) {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long parsed = std::strtoull(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || parsed > 0xFFFFFFFFULL) {
+        return false;
+    }
+    outVal = static_cast<uint32_t>(parsed);
+    return true;
+}
 
 /* =========================================================================
  * Cooperative Ctrl+C & Console-Close Cleanup Guard
@@ -277,6 +446,28 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
     Close();
     lastWin32Error_ = ERROR_SUCCESS;
 
+    const DWORD access = writeAccess ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+
+    /* [RT6-1 / C2] Try zero-DLL QueryDosDeviceW + single-CreateFileW direct open first
+     * (keeps delay-loaded cfgmgr32.dll unloaded on the live hot path). */
+    HANDLE       dosHandle = INVALID_HANDLE_VALUE;
+    std::wstring dosPath;
+    DWORD        dosHardErr = ERROR_SUCCESS;
+    if (TryFindAndOpenDeviceViaQueryDosDevice(deviceIndex, access, dosHandle, dosPath, dosHardErr)) {
+        handle_     = dosHandle;
+        devicePath_ = WideToUtf8(dosPath);
+        return true;
+    }
+    if (dosHardErr != ERROR_SUCCESS) {
+        lastWin32Error_ = dosHardErr;
+        outError = "CreateFileW(" + WideToUtf8(dosPath) + ") failed: " + FormatWin32Error(lastWin32Error_);
+        if (IsDeviceDisconnectError(lastWin32Error_)) {
+            outError += " [device disconnected or reset]";
+        }
+        return false;
+    }
+
+    /* Cold fallback to delay-loaded cfgmgr32.dll only on 0 live QueryDosDeviceW hits. */
     GUID ifaceGuid = kNuddcDevInterfaceGuid;
     std::vector<wchar_t> ifaceList;
     ULONG listChars = 0UL;
@@ -343,7 +534,6 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
         return false;
     }
 
-    const DWORD access = writeAccess ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
     HANDLE h = CreateFileW(
         wPath.c_str(),
         access,
@@ -374,35 +564,53 @@ void NuddcClient::Close() {
     devicePath_.clear();
 }
 
-bool NuddcClient::GetCaps(NUDDC_CAPS_OUT& outCaps, std::string& outError) const {
+bool NuddcClient::DeviceIoControlChecked(DWORD ioctlCode,
+                                         const char* ioctlName,
+                                         const void* inBuf,
+                                         DWORD inSize,
+                                         void* outBuf,
+                                         DWORD outSize,
+                                         std::string& outError) const {
     lastWin32Error_ = ERROR_SUCCESS;
     if (!IsOpen()) {
         lastWin32Error_ = ERROR_INVALID_HANDLE;
         outError = "Device handle is not open.";
         return false;
     }
-    NUDDC_CAPS_OUT caps{};
     DWORD bytesReturned = 0;
     if (!DeviceIoControl(
             handle_,
-            IOCTL_NUDDC_GET_CAPS,
-            nullptr, 0,
-            &caps, static_cast<DWORD>(sizeof(caps)),
+            ioctlCode,
+            const_cast<void*>(inBuf), inSize,
+            outBuf, outSize,
             &bytesReturned,
             nullptr)) {
         lastWin32Error_ = GetLastError();
-        outError = "IOCTL_NUDDC_GET_CAPS failed: " + FormatWin32Error(lastWin32Error_);
+        outError = std::string(ioctlName) + " failed: " + FormatWin32Error(lastWin32Error_);
         if (IsDeviceDisconnectError(lastWin32Error_)) {
             outError += " [device disconnected or reset]";
         }
         return false;
     }
-    if (bytesReturned != sizeof(caps)) {
+    if (outSize > 0U && bytesReturned != outSize) {
         char buf[128]{};
         std::snprintf(buf, sizeof(buf),
-                      "IOCTL_NUDDC_GET_CAPS returned unexpected size %lu (expected %zu).",
-                      static_cast<unsigned long>(bytesReturned), sizeof(caps));
+                      "%s returned unexpected size %lu (expected %lu).",
+                      ioctlName,
+                      static_cast<unsigned long>(bytesReturned),
+                      static_cast<unsigned long>(outSize));
         outError = buf;
+        return false;
+    }
+    return true;
+}
+
+bool NuddcClient::GetCaps(NUDDC_CAPS_OUT& outCaps, std::string& outError) const {
+    NUDDC_CAPS_OUT caps{};
+    if (!DeviceIoControlChecked(IOCTL_NUDDC_GET_CAPS, "IOCTL_NUDDC_GET_CAPS",
+                                nullptr, 0U,
+                                &caps, static_cast<DWORD>(sizeof(caps)),
+                                outError)) {
         return false;
     }
     outCaps = caps;
@@ -410,36 +618,13 @@ bool NuddcClient::GetCaps(NUDDC_CAPS_OUT& outCaps, std::string& outError) const 
 }
 
 bool NuddcClient::GetStats(bool resetInterval, NUDDC_STATS_OUT& outStats, std::string& outError) const {
-    lastWin32Error_ = ERROR_SUCCESS;
-    if (!IsOpen()) {
-        lastWin32Error_ = ERROR_INVALID_HANDLE;
-        outError = "Device handle is not open.";
-        return false;
-    }
     NUDDC_STATS_IN in{};
     in.Flags = resetInterval ? NUDDC_STATS_FLAG_RESET : 0U;
     NUDDC_STATS_OUT stats{};
-    DWORD bytesReturned = 0;
-    if (!DeviceIoControl(
-            handle_,
-            IOCTL_NUDDC_GET_STATS,
-            &in, static_cast<DWORD>(sizeof(in)),
-            &stats, static_cast<DWORD>(sizeof(stats)),
-            &bytesReturned,
-            nullptr)) {
-        lastWin32Error_ = GetLastError();
-        outError = "IOCTL_NUDDC_GET_STATS failed: " + FormatWin32Error(lastWin32Error_);
-        if (IsDeviceDisconnectError(lastWin32Error_)) {
-            outError += " [device disconnected or reset]";
-        }
-        return false;
-    }
-    if (bytesReturned != sizeof(stats)) {
-        char buf[128]{};
-        std::snprintf(buf, sizeof(buf),
-                      "IOCTL_NUDDC_GET_STATS returned unexpected size %lu (expected %zu).",
-                      static_cast<unsigned long>(bytesReturned), sizeof(stats));
-        outError = buf;
+    if (!DeviceIoControlChecked(IOCTL_NUDDC_GET_STATS, "IOCTL_NUDDC_GET_STATS",
+                                &in, static_cast<DWORD>(sizeof(in)),
+                                &stats, static_cast<DWORD>(sizeof(stats)),
+                                outError)) {
         return false;
     }
     outStats = stats;
@@ -449,35 +634,12 @@ bool NuddcClient::GetStats(bool resetInterval, NUDDC_STATS_OUT& outStats, std::s
 bool NuddcClient::SetTuningLive(const NUDDC_TUNING_PARAMS& requested,
                                 NUDDC_TUNING_PARAMS& outEffective,
                                 std::string& outError) const {
-    lastWin32Error_ = ERROR_SUCCESS;
-    if (!IsOpen()) {
-        lastWin32Error_ = ERROR_INVALID_HANDLE;
-        outError = "Device handle is not open.";
-        return false;
-    }
     NUDDC_TUNING_PARAMS inParams = requested;
     NUDDC_TUNING_PARAMS outParams{};
-    DWORD bytesReturned = 0;
-    if (!DeviceIoControl(
-            handle_,
-            IOCTL_NUDDC_SET_TUNING_LIVE,
-            &inParams, static_cast<DWORD>(sizeof(inParams)),
-            &outParams, static_cast<DWORD>(sizeof(outParams)),
-            &bytesReturned,
-            nullptr)) {
-        lastWin32Error_ = GetLastError();
-        outError = "IOCTL_NUDDC_SET_TUNING_LIVE failed: " + FormatWin32Error(lastWin32Error_);
-        if (IsDeviceDisconnectError(lastWin32Error_)) {
-            outError += " [device disconnected or reset]";
-        }
-        return false;
-    }
-    if (bytesReturned != sizeof(outParams)) {
-        char buf[128]{};
-        std::snprintf(buf, sizeof(buf),
-                      "IOCTL_NUDDC_SET_TUNING_LIVE returned unexpected size %lu (expected %zu).",
-                      static_cast<unsigned long>(bytesReturned), sizeof(outParams));
-        outError = buf;
+    if (!DeviceIoControlChecked(IOCTL_NUDDC_SET_TUNING_LIVE, "IOCTL_NUDDC_SET_TUNING_LIVE",
+                                &inParams, static_cast<DWORD>(sizeof(inParams)),
+                                &outParams, static_cast<DWORD>(sizeof(outParams)),
+                                outError)) {
         return false;
     }
     outEffective = outParams;
@@ -485,61 +647,20 @@ bool NuddcClient::SetTuningLive(const NUDDC_TUNING_PARAMS& requested,
 }
 
 bool NuddcClient::SetTelemetryLease(bool enable, std::string& outError) const {
-    lastWin32Error_ = ERROR_SUCCESS;
-    if (!IsOpen()) {
-        lastWin32Error_ = ERROR_INVALID_HANDLE;
-        outError = "Device handle is not open.";
-        return false;
-    }
     NUDDC_TELEMETRY_LEASE_IN inReq{};
     inReq.Enable = enable ? 1U : 0U;
-    DWORD bytesReturned = 0;
-    if (!DeviceIoControl(
-            handle_,
-            IOCTL_NUDDC_SET_TELEMETRY_LEASE,
-            &inReq, static_cast<DWORD>(sizeof(inReq)),
-            nullptr, 0,
-            &bytesReturned,
-            nullptr)) {
-        lastWin32Error_ = GetLastError();
-        outError = "IOCTL_NUDDC_SET_TELEMETRY_LEASE failed: " + FormatWin32Error(lastWin32Error_);
-        if (IsDeviceDisconnectError(lastWin32Error_)) {
-            outError += " [device disconnected or reset]";
-        }
-        return false;
-    }
-    return true;
+    return DeviceIoControlChecked(IOCTL_NUDDC_SET_TELEMETRY_LEASE, "IOCTL_NUDDC_SET_TELEMETRY_LEASE",
+                                  &inReq, static_cast<DWORD>(sizeof(inReq)),
+                                  nullptr, 0U,
+                                  outError);
 }
 
 bool NuddcClient::GetAsioInfo(NUDDC_ASIO_INFO_OUT& outInfo, std::string& outError) const {
-    lastWin32Error_ = ERROR_SUCCESS;
-    if (!IsOpen()) {
-        lastWin32Error_ = ERROR_INVALID_HANDLE;
-        outError = "Device handle is not open.";
-        return false;
-    }
     NUDDC_ASIO_INFO_OUT info{};
-    DWORD bytesReturned = 0;
-    if (!DeviceIoControl(
-            handle_,
-            IOCTL_NUDDC_GET_ASIO_INFO,
-            nullptr, 0,
-            &info, static_cast<DWORD>(sizeof(info)),
-            &bytesReturned,
-            nullptr)) {
-        lastWin32Error_ = GetLastError();
-        outError = "IOCTL_NUDDC_GET_ASIO_INFO failed: " + FormatWin32Error(lastWin32Error_);
-        if (IsDeviceDisconnectError(lastWin32Error_)) {
-            outError += " [device disconnected or reset]";
-        }
-        return false;
-    }
-    if (bytesReturned != sizeof(info)) {
-        char buf[128]{};
-        std::snprintf(buf, sizeof(buf),
-                      "IOCTL_NUDDC_GET_ASIO_INFO returned unexpected size %lu (expected %zu).",
-                      static_cast<unsigned long>(bytesReturned), sizeof(info));
-        outError = buf;
+    if (!DeviceIoControlChecked(IOCTL_NUDDC_GET_ASIO_INFO, "IOCTL_NUDDC_GET_ASIO_INFO",
+                                nullptr, 0U,
+                                &info, static_cast<DWORD>(sizeof(info)),
+                                outError)) {
         return false;
     }
     outInfo = info;
@@ -661,7 +782,7 @@ uint32_t ResolvePreferredBufferFramesForRate(uint32_t prefFrames, uint32_t sampl
 }
 
 uint32_t ComputeCompactAsioRingCapForCtl(uint32_t sampleRateHz, uint32_t asioBufFrames, uint32_t batchMult) {
-    const uint32_t effBatch       = (batchMult >= 1U && batchMult <= 8U) ? batchMult : 1U;
+    const uint32_t effBatch       = (batchMult >= 2U) ? batchMult : 1U;
     const uint32_t liveBatch      = (effBatch < 8U) ? 8U : effBatch;
     const uint32_t maxUrbMs       = (sampleRateHz >= 705600U) ? 1U : (sampleRateHz >= 352800U) ? 4U : 16U;
     const uint32_t maxQ           = (sampleRateHz >= 352800U) ? 4U : 6U;
@@ -741,87 +862,28 @@ std::string FormatAsioBatchSummary(const NUDDC_TUNING_PARAMS& tuning,
                                    uint32_t sampleRateHz,
                                    bool hasPrefBuf,
                                    uint32_t prefBufFrames) {
-    const uint32_t batchCode = NUDDC_EXT_GET_BATCH_CODE(tuning.ExtFlags);
-    const uint32_t reqMult   = NUDDC_ASIO_BATCH_CODE_TO_MULT(batchCode);
-    if (reqMult <= 1U) {
-        return "1x";
-    }
-
+    uint32_t bufFrames = 0U;
+    uint32_t ringCap   = 0U;
     if (sampleRateHz > 0U) {
-        uint32_t urbMs = tuning.EffectiveUrbMs;
-        if (urbMs < NUDDC_MIN_URB_MS || urbMs > NUDDC_MAX_URB_MS) {
-            urbMs = (tuning.UrbMs >= NUDDC_MIN_URB_MS && tuning.UrbMs <= NUDDC_MAX_URB_MS)
-                ? tuning.UrbMs
-                : ((sampleRateHz >= 352800U) ? 4U : 16U);
-        }
-        uint32_t queueCount = tuning.EffectiveQueueCount;
-        if (queueCount < NUDDC_MIN_QUEUE_COUNT || queueCount > NUDDC_MAX_QUEUE_COUNT) {
-            queueCount = (tuning.UrbQueueCount >= NUDDC_MIN_QUEUE_COUNT &&
-                          tuning.UrbQueueCount <= NUDDC_MAX_QUEUE_COUNT)
-                ? tuning.UrbQueueCount
-                : 3U;
-        }
-        const uint32_t bufFrames = ResolvePreferredBufferFramesForRate(
+        const uint32_t reqMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_EXT_GET_BATCH_CODE(tuning.ExtFlags));
+        bufFrames = ResolvePreferredBufferFramesForRate(
             hasPrefBuf ? prefBufFrames : NUDDC_PREF_BUF_AUTO, sampleRateHz);
         const bool compactRing =
             (tuning.ZeroCopyMode != 0U) &&
             ((tuning.ExtFlags & NUDDC_EXT_REQ_CHAINED_MDL) != 0U) &&
             ((tuning.ExtFlags & NUDDC_EXT_STAT_CHAINED_MDL_FALLBACK) == 0U);
-        const uint32_t ringCap = compactRing
+        ringCap = compactRing
             ? ComputeCompactAsioRingCapForCtl(sampleRateHz, bufFrames, reqMult)
             : NUDDC_RING_CAPACITY_FRAMES;
-        const uint32_t effMult = ComputeEffectiveAsioBatchMultiplier(
-            bufFrames, urbMs, sampleRateHz, ringCap, queueCount, reqMult);
-        if (effMult < reqMult) {
-            char buf[128]{};
-            std::snprintf(buf, sizeof(buf),
-                          "%ux -> eff %ux (ring headroom snap; playback-only, DAW not recommended)",
-                          reqMult, effMult);
-            return buf;
-        }
     }
-
-    char buf[96]{};
-    std::snprintf(buf, sizeof(buf), "%ux (playback-only; DAW not recommended)", reqMult);
-    return buf;
+    return FormatAsioBatchSummaryCore(tuning, sampleRateHz, bufFrames, ringCap, "ring headroom snap");
 }
 
 std::string FormatAsioBatchSummaryLive(const NUDDC_TUNING_PARAMS& tuning,
                                        uint32_t sampleRateHz,
                                        uint32_t activeBufFrames,
                                        uint32_t activeRingCap) {
-    const uint32_t batchCode = NUDDC_EXT_GET_BATCH_CODE(tuning.ExtFlags);
-    const uint32_t reqMult   = NUDDC_ASIO_BATCH_CODE_TO_MULT(batchCode);
-    if (reqMult <= 1U) {
-        return "1x";
-    }
-    if (sampleRateHz > 0U && activeBufFrames > 0U && activeRingCap > 0U) {
-        uint32_t urbMs = tuning.EffectiveUrbMs;
-        if (urbMs < NUDDC_MIN_URB_MS || urbMs > NUDDC_MAX_URB_MS) {
-            urbMs = (tuning.UrbMs >= NUDDC_MIN_URB_MS && tuning.UrbMs <= NUDDC_MAX_URB_MS)
-                ? tuning.UrbMs
-                : ((sampleRateHz >= 352800U) ? 4U : 16U);
-        }
-        uint32_t queueCount = tuning.EffectiveQueueCount;
-        if (queueCount < NUDDC_MIN_QUEUE_COUNT || queueCount > NUDDC_MAX_QUEUE_COUNT) {
-            queueCount = (tuning.UrbQueueCount >= NUDDC_MIN_QUEUE_COUNT &&
-                          tuning.UrbQueueCount <= NUDDC_MAX_QUEUE_COUNT)
-                ? tuning.UrbQueueCount
-                : 3U;
-        }
-        const uint32_t effMult = ComputeEffectiveAsioBatchMultiplier(
-            activeBufFrames, urbMs, sampleRateHz, activeRingCap, queueCount, reqMult);
-        if (effMult < reqMult) {
-            char buf[128]{};
-            std::snprintf(buf, sizeof(buf),
-                          "%ux -> eff %ux (live ring headroom; playback-only, DAW not recommended)",
-                          reqMult, effMult);
-            return buf;
-        }
-    }
-    char buf[96]{};
-    std::snprintf(buf, sizeof(buf), "%ux (playback-only; DAW not recommended)", reqMult);
-    return buf;
+    return FormatAsioBatchSummaryCore(tuning, sampleRateHz, activeBufFrames, activeRingCap, "live ring headroom");
 }
 
 bool IsValidPreferredBufferFrames(uint32_t frames) {
@@ -1109,6 +1171,22 @@ bool ParseTuneArgs(int argc,
         const char* val = nullptr;
         uint32_t num = 0U;
 
+        auto applyExtBoolBit = [&](uint16_t bit,
+                                   const char* altOff,
+                                   const char* altOn,
+                                   const char* errMsg) -> bool {
+            if (EqI(val, "0") || EqI(val, "off") || (altOff != nullptr && EqI(val, altOff))) {
+                working.ExtFlags = static_cast<uint16_t>(working.ExtFlags & ~bit);
+            } else if (EqI(val, "1") || EqI(val, "on") || (altOn != nullptr && EqI(val, altOn))) {
+                working.ExtFlags = static_cast<uint16_t>(working.ExtFlags | bit);
+            } else {
+                outError = errMsg;
+                return false;
+            }
+            modified = true;
+            return true;
+        };
+
         if (std::strcmp(opt, "--urb") == 0) {
             if (!needVal(val)) return false;
             if (!ParseUint32Strict(val, num) ||
@@ -1174,43 +1252,22 @@ bool ParseTuneArgs(int argc,
             modified = true;
         } else if (std::strcmp(opt, "--fb-sparse") == 0) {
             if (!needVal(val)) return false;
-            uint16_t reqBits = static_cast<uint16_t>(working.ExtFlags & NUDDC_EXT_REQ_MASK);
-            if (EqI(val, "0") || EqI(val, "off") || EqI(val, "contiguous")) {
-                reqBits = static_cast<uint16_t>(reqBits & ~NUDDC_EXT_REQ_FB_SPARSE_1PKT);
-            } else if (EqI(val, "1") || EqI(val, "on") || EqI(val, "sparse")) {
-                reqBits = static_cast<uint16_t>(reqBits | NUDDC_EXT_REQ_FB_SPARSE_1PKT);
-            } else {
-                outError = "--fb-sparse must be 0 or 1.";
+            if (!applyExtBoolBit(NUDDC_EXT_REQ_FB_SPARSE_1PKT, "contiguous", "sparse",
+                                 "--fb-sparse must be 0 or 1.")) {
                 return false;
             }
-            working.ExtFlags = reqBits;
-            modified = true;
         } else if (std::strcmp(opt, "--chained-mdl") == 0) {
             if (!needVal(val)) return false;
-            uint16_t reqBits = static_cast<uint16_t>(working.ExtFlags & NUDDC_EXT_REQ_MASK);
-            if (EqI(val, "0") || EqI(val, "off")) {
-                reqBits = static_cast<uint16_t>(reqBits & ~NUDDC_EXT_REQ_CHAINED_MDL);
-            } else if (EqI(val, "1") || EqI(val, "on")) {
-                reqBits = static_cast<uint16_t>(reqBits | NUDDC_EXT_REQ_CHAINED_MDL);
-            } else {
-                outError = "--chained-mdl must be 0 or 1.";
+            if (!applyExtBoolBit(NUDDC_EXT_REQ_CHAINED_MDL, nullptr, nullptr,
+                                 "--chained-mdl must be 0 or 1.")) {
                 return false;
             }
-            working.ExtFlags = reqBits;
-            modified = true;
         } else if (std::strcmp(opt, "--ppm-cache") == 0) {
             if (!needVal(val)) return false;
-            uint16_t reqBits = static_cast<uint16_t>(working.ExtFlags & NUDDC_EXT_REQ_MASK);
-            if (EqI(val, "0") || EqI(val, "off")) {
-                reqBits = static_cast<uint16_t>(reqBits & ~NUDDC_EXT_REQ_PPM_CACHE);
-            } else if (EqI(val, "1") || EqI(val, "on")) {
-                reqBits = static_cast<uint16_t>(reqBits | NUDDC_EXT_REQ_PPM_CACHE);
-            } else {
-                outError = "--ppm-cache must be 0 or 1.";
+            if (!applyExtBoolBit(NUDDC_EXT_REQ_PPM_CACHE, nullptr, nullptr,
+                                 "--ppm-cache must be 0 or 1.")) {
                 return false;
             }
-            working.ExtFlags = reqBits;
-            modified = true;
         } else if (std::strcmp(opt, "--preroll") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "off")) {
@@ -1223,8 +1280,7 @@ bool ParseTuneArgs(int argc,
                 return false;
             }
             working.RateChangePrerollMs = static_cast<uint16_t>(num);
-            working.ExtFlags = static_cast<uint16_t>(
-                (working.ExtFlags & NUDDC_EXT_REQ_MASK) | NUDDC_EXT_REQ_PREROLL_EXPLICIT);
+            working.ExtFlags = static_cast<uint16_t>(working.ExtFlags | NUDDC_EXT_REQ_PREROLL_EXPLICIT);
             modified = true;
         } else if (std::strcmp(opt, "--pacing") == 0) {
             if (!needVal(val)) return false;
@@ -1344,8 +1400,7 @@ bool ParseTuneArgs(int argc,
                 outError = "--batch must be 1, 2, 4, or 8 (or 1x, 2x, 4x, 8x).";
                 return false;
             }
-            const uint16_t reqBits = static_cast<uint16_t>(working.ExtFlags & NUDDC_EXT_REQ_MASK);
-            working.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(reqBits, batchCode);
+            working.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(working.ExtFlags, batchCode);
             modified = true;
             touchedAsioOnly = true;
         } else if (std::strcmp(opt, "--telem") == 0) {
@@ -1398,14 +1453,20 @@ double Fixed32_32ToDouble(uint64_t val) {
     return static_cast<double>(val) / 4294967296.0;
 }
 
+double PpmFromNominal(double samplesPerUframe, uint32_t sampleRateHz) noexcept {
+    if (sampleRateHz == 0U || samplesPerUframe <= 0.0) {
+        return 0.0;
+    }
+    const double nominal = static_cast<double>(sampleRateHz) / 8000.0;
+    return ((samplesPerUframe - nominal) / nominal) * 1.0e6;
+}
+
 std::string FormatPpmTag(double samplesPerUframe, uint32_t sampleRateHz) {
     if (sampleRateHz == 0U || samplesPerUframe <= 0.0) {
         return "(N/A)";
     }
-    const double nominal = static_cast<double>(sampleRateHz) / 8000.0;
-    const double ppm = ((samplesPerUframe - nominal) / nominal) * 1.0e6;
     char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "(%.1f ppm)", ppm);
+    std::snprintf(buf, sizeof(buf), "(%.1f ppm)", PpmFromNominal(samplesPerUframe, sampleRateHz));
     return buf;
 }
 
@@ -1720,8 +1781,115 @@ TelemetryModeDiagResult ClassifyTelemetryModeDiag(const NUDDC_TUNING_PARAMS& tun
 }
 
 /* =========================================================================
- * [S-1] CfgMgr32 Multi-SZ / USB Device-ID List Helpers
+ * [S-1 / RT6-1] QueryDosDeviceW & CfgMgr32 Multi-SZ / USB Device-ID Helpers
  * ========================================================================= */
+
+bool InsertSortedUniqueU64(uint64_t* arr, size_t& count, size_t cap, uint64_t val) noexcept {
+    if (arr == nullptr || cap == 0U) {
+        return false;
+    }
+    size_t lo = 0U;
+    size_t hi = count;
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if (arr[mid] < val) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < count && arr[lo] == val) {
+        return false;
+    }
+    if (count >= cap) {
+        return false;
+    }
+    for (size_t i = count; i > lo; --i) {
+        arr[i] = arr[i - 1U];
+    }
+    arr[lo] = val;
+    ++count;
+    return true;
+}
+
+bool ContainsAsciiCaseInsensitiveLen(const wchar_t* haystack,
+                                     size_t haystackLen,
+                                     const wchar_t* needle) noexcept {
+    if (haystack == nullptr || needle == nullptr || needle[0] == L'\0') {
+        return false;
+    }
+    const size_t needleLen = std::wcslen(needle);
+    if (needleLen == 0U || needleLen > haystackLen) {
+        return false;
+    }
+    const size_t limit = haystackLen - needleLen;
+    for (size_t i = 0U; i <= limit; ++i) {
+        bool match = true;
+        for (size_t j = 0U; j < needleLen; ++j) {
+            wchar_t ca = haystack[i + j];
+            wchar_t cb = needle[j];
+            if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca - L'A' + L'a');
+            if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb - L'A' + L'a');
+            if (ca != cb) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SelectNuddcDosDeviceFromQueryBufferW(const wchar_t* dosBuf,
+                                          size_t writtenChars,
+                                          size_t bufCap,
+                                          uint32_t targetIndex,
+                                          std::wstring& outPath) {
+    outPath.clear();
+    if (dosBuf == nullptr || bufCap == 0U || writtenChars == 0U) {
+        return false;
+    }
+    const size_t limit = (writtenChars <= bufCap) ? writtenChars : bufCap;
+    uint32_t seenIdx = 0U;
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t pos = 0U;
+        while (pos < limit) {
+            if (dosBuf[pos] == L'\0') {
+                break;
+            }
+            size_t end = pos;
+            while (end < limit && dosBuf[end] != L'\0') {
+                ++end;
+            }
+            if (end >= limit) {
+                break;
+            }
+            const size_t   entryLen = end - pos;
+            const wchar_t* entry    = dosBuf + pos;
+            pos = end + 1U;
+
+            if (entryLen == 0U ||
+                !ContainsAsciiCaseInsensitiveLen(entry, entryLen, kNuddcDosDeviceGuidSuffix)) {
+                continue;
+            }
+            const bool isPriority =
+                ContainsAsciiCaseInsensitiveLen(entry, entryLen, kNuddcPriorityVidPid);
+            if ((pass == 0 && !isPriority) || (pass == 1 && isPriority)) {
+                continue;
+            }
+            if (seenIdx == targetIndex) {
+                outPath.reserve(4U + entryLen);
+                outPath.assign(L"\\\\?\\", 4U);
+                outPath.append(entry, entryLen);
+                return true;
+            }
+            ++seenIdx;
+        }
+    }
+    return false;
+}
 
 bool IsCmListSizeValid(ULONG listChars) noexcept {
     return listChars > 0UL && listChars <= kCmMaxListChars;

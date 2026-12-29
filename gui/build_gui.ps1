@@ -52,9 +52,11 @@ if (-not (Test-Path -LiteralPath $srcPath)) {
 
 $cscArgs = New-Object System.Collections.Generic.List[string]
 $cscArgs.Add('/nologo')
+$cscArgs.Add('/noconfig')
 $cscArgs.Add('/target:winexe')
 $cscArgs.Add('/platform:x64')
 $cscArgs.Add('/optimize+')
+$cscArgs.Add('/highentropyva+')
 if ($EmitSymbols) {
     if (-not (Test-Path -LiteralPath $symDir)) {
         [void][System.IO.Directory]::CreateDirectory($symDir)
@@ -69,7 +71,6 @@ $cscArgs.Add('/warnaserror+')
 $cscArgs.Add('/utf8output')
 $cscArgs.Add('/codepage:65001')
 $cscArgs.Add('/r:System.dll')
-$cscArgs.Add('/r:System.Core.dll')
 $cscArgs.Add('/r:System.Xaml.dll')
 $cscArgs.Add(("/r:{0}" -f $wpfWindowsBase))
 $cscArgs.Add(("/r:{0}" -f $wpfPresCore))
