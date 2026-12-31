@@ -1,9 +1,40 @@
-# Changelog / パッチノート（`v1.0.0.0` → `v1.2.4`）
+# Changelog / パッチノート（`v1.0.0.0` → `v1.2.5`）
 
-WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.4`）までの全更新履歴です。  
+WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.5`）までの全更新履歴です。  
 USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0）であり、XMOS / Thesycon / JLsounds 製ドライバのコードやバイナリは一切含みません。
 
 > `v1.0.0.0` 〜 `v1.1.0.21` は個人開発フェーズの更新履歴、`v1.2.0` 以降が一般公開向け **Public Edition** です。
+
+---
+
+## `v1.2.5`（2026-12-31 — 安定版 / Latest 推奨版・バグ修正）
+
+カーネルドライバ（`.sys`）・ASIO DLL・CLI・GUI の動作ロジックおよび音質・静粛性プロファイルは `v1.2.4` と完全同一のまま、**導入・切替・アンインストール用スクリプト（`scripts\`）の不具合修正と安全性強化**のみを実施した安定版バグ修正アップデートです。
+
+### バグ修正（導入・切替・アンインストール）
+- **Hybrid ⇔ Direct 切替・アンインストール時にゾンビ再生デバイスが増殖する不具合を修正**：稼働中の WaveRT 子ドライバ（`nuddc_ks.inf`）に対する `/uninstall` 削除を完全廃止し、Hybrid 更新時はインプレース更新で Windows の既定再生デバイス GUID・音量設定を維持。Direct 切替およびアンインストール時は親ドライバ先行切替・子 PDO 消滅確認後に `/force` のみでパージする順序へ修正し、切替後の `SWD\MMDEVAPI` 状態検証（WMI ゼロ）を追加しました。
+- **DriverStore のキャッシュにより旧 `.sys` が残留したまま更新完了扱いになる不具合を修正**：`pnputil /add-driver` の終了コード `259`（既存パッケージ再利用）時も含め、署名済み `.inf` / `.sys` の SHA-256（ロック中 `.sys` 対応・FIPS 準拠 `SHA256Cng`）を DriverStore 実体と厳密照合するよう修正。実機バインド後の SHA-256 検証および `SWD\MMDEVAPI` 検証の両方が通過した後にのみ旧パッケージをパージし、不一致や失敗時は旧パッケージを保持したまま自動ロールバックします。
+- **既存ゾンビや無効化済み再生デバイスがある環境で切替が失敗する不具合を修正**：過去版でゾンビ再生デバイスが残っていた PC でも、新規増加がなければ `Hybrid ⇔ Direct` 切替を阻害せず警告付きで完了するよう改善。Windows のサウンド設定で NU-DDC を無効化（`DeviceState=0x10000001` / `2`）している環境でも Hybrid 更新が失敗しないよう修正しました。
+- **アンインストール・エラー表示・特殊パス環境の細かな不具合を修正**：
+  - 親ドライバの離脱が未完了（使用中など）のまま `nuddc_ks.inf`・削除スクリプト・公開テスト証明書を誤消去しない保護（`UNINSTALL INCOMPLETE (3010)` 明示）を追加。
+  - コントロールパネル（`NuddcPanel.exe`）がログ内の文言で Code 52 やファイルロック等の実エラーを WASAPI 接続エラーへ誤分類しないよう出力表記を整理。
+  - 出現が遅い USB ハブ環境での Hybrid 子 PDO 更新打ち切り修正、相対パス／`[ ]` を含むフォルダでの CWD ズレ修正、Step 11（ASIO 登録等）失敗時の不要なカーネルロールバック抑止、パージ失敗時の終了コード整合を修正しました。
+
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+- **ゼロゾンビ KS 切替 ＆ WMI ゼロ `SWD\MMDEVAPI` 検証**（`scripts\_nuddc_public_common.ps1` / `scripts\install_or_switch.ps1` / `scripts\uninstall.ps1`）：
+  - `Remove-NuddcPublicPublishedCustomInfsOrdered` を導入し、`nuddc_ks.inf` への `/uninstall` を完全禁止（`/delete-driver <oem> /force` のみ＋稼働中 `NUDDC_ENUM\VID_20B1&PID_3066&KS` バインド時の削除拒否ガード）。
+  - `NuddcPublicInterop` へ `NeedRestart`（`DN_NEED_RESTART` / `CM_PROB_NEED_RESTART`）と `ReenumerateInstance()`（`CM_Reenumerate_DevNode`）を追加。
+  - `Get-NuddcPublicKsMmdevapiEndpointReport` / `Wait-NuddcPublicKsMmdevapiReady` / `Test-NuddcPublicKsMmdevapiEndpoints` を追加（`HKLM\...\MMDevices\Audio\Render` 直接読取＋`cfgmgr32.dll` 突合、`NUDDC_ENUM\VID_20B1&PID_3066&KS` 厳格スコープ、`DisabledPresentCount` 追跡、切替前ベースライン＋`-PriorKsChildPresent` / `-PriorParentCount` による既存ゾンビ非増加判定）。
+- **DriverStore SHA-256 整合保護 ＆ 安全ロールバック**：
+  - `Resolve-NuddcPublicFullPath`（PS 5.1 基準・`[ ]` 含むフォルダ安全）＋`Get-NuddcPublicFileSha256`（`FileShare.ReadWrite | FileShare.Delete`＋FIPS 準拠 `SHA256Cng`）を導入。
+  - `Get-NuddcPublicDriverStorePackageInfo` / `Get-NuddcPublicBoundCustomOemInfSet` / `Remove-NuddcPublicStaleUnboundPackages` / `Invoke-NuddcPublicStageDriverInf` / `Resolve-NuddcPublicStagedOemInf`（`0 / 259 / 3010`＋総当たり SHA-256 解決） / `Test-NuddcPublicKsChildMatchesStaged` / `Assert-NuddcPublicLiveDriverStorePackageMatches` / `Wait-NuddcPublicKsChildAbsent` / `Invoke-NuddcPublicSafeRollbackRestore` を実装。
+  - 実行順序を `Assert-NuddcPublicLiveDriverStorePackageMatches` → `Test-NuddcPublicKsMmdevapiEndpoints` → 旧パッケージパージ（ライブバインド OEM＋`$staged*OemInf` 除外）へ厳格化し、Step 10 検証完了後に `$driverBindingMutated = $false` として Step 11 失敗時の不要ロールバックを防止。
+  - Hybrid 子 PDO 待機ループの動的上限拡張（初回検出 `+12`・`ForceBind` 後 `+10`、上限 64）、`uninstall.ps1` の `-PreserveScripts:$driverRemovalIncomplete` ＆証明書保全、`NuddcPanel.cs` `FormatFriendlySwitchError` 非衝突表記統一、Direct/Hybrid パージ失敗時の `3010` 伝播を実施。
+- **検証ゲート全通過**：PS 5.1 AST `0` エラー、Pure 7-bit ASCII・0 BOM・100% CRLF、WMI/CIM `0`、`nuddc_ks.inf` `/uninstall` `0`、クロスファイル呼び出し `70/70` 一致、PS 5.1 `StrictMode` 非破壊単体テスト `43/43 PASS`、CTest `6/6`・GUI `--self-test`・`InfVerif 6/6 VALID`・`ApiValidator 2/2 Universal`・`Inf2Cat 3/3 PASS`・静的 CRT `3/3`・パス漏洩 `0`。
+
+</details>
 
 ---
 

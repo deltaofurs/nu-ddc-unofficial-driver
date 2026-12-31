@@ -14,7 +14,7 @@ namespace {
 
 using namespace nuddc;
 
-constexpr char    kCtlVersionStr[]   = "1.2.4.0";
+constexpr char    kCtlVersionStr[]   = "1.2.5.0";
 constexpr wchar_t kRegSubKey[]       = L"Software\\NuddcUnofficial";
 constexpr wchar_t kRegPrefBufValue[] = L"PreferredBufferFrames";
 constexpr wchar_t kAsioClsidRegKey[] = L"SOFTWARE\\Classes\\CLSID\\" NUDDC_ASIO_CLSID_STR L"\\InprocServer32";

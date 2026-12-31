@@ -4,7 +4,7 @@ WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向けの、**非公�
 
 > [!NOTE]
 > **リリースチャンネル（安定版 / 先行版）**
-> - **安定版（Stable / おすすめ）**：[`v1.2.4` (Latest)](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases/latest) — 通常利用はこちらをおすすめします（旧安定版 `v1.2.0` を置き換える最新推奨版です）。
+> - **安定版（Stable / おすすめ）**：[`v1.2.5` (Latest)](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases/latest) — 通常利用はこちらをおすすめします（導入・切替・アンインストールスクリプトのバグ修正を含む最新安定版です）。
 > - **先行版・過去版（Releases 一覧）**：[Releases 一覧](https://github.com/deltaofurs/nu-ddc-unofficial-driver/releases) — 先行検証版（`Pre-release` ラベル付き）や過去バージョンを確認できます。
 
 > [!WARNING]
