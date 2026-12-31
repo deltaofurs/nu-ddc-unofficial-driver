@@ -4,7 +4,7 @@
 .SYNOPSIS
     Clean build, full QA gate, disposable test-signing (zero LocalMachine pollution;
     private key immediately shredded), and release ZIP generator for
-    NU-DDC Unofficial Minimal Driver v1.2.6 (Public Edition).
+    NU-DDC Unofficial Minimal Driver v1.2.7 (Public Edition).
 .PARAMETER AsioSdkDir
     Path to unpacked Steinberg ASIO SDK (must contain common\iasiodrv.h).
 .PARAMETER Clean
@@ -12,8 +12,8 @@
 .PARAMETER CreateDisposableSignedRelease
     Generate a one-time disposable RSA-2048/SHA-256 test certificate, sign binaries
     and Win10/Win11 catalogs, immediately destroy the private key, and emit:
-      - release\NU-DDC_Unofficial_Driver_v1.2.6_win64.zip
-      - release\NU-DDC_Unofficial_Driver_v1.2.6_source.zip
+      - release\NU-DDC_Unofficial_Driver_v1.2.7_win64.zip
+      - release\NU-DDC_Unofficial_Driver_v1.2.7_source.zip
       - release\SHA256SUMS.txt
 .NOTES
     Windows PowerShell 5.1 compatible. UTF-8 with BOM (references Japanese README filename).
@@ -25,7 +25,7 @@ param(
     [switch]$Clean,
     [switch]$CreateDisposableSignedRelease,
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$ReleaseVersion = '1.2.6'
+    [string]$ReleaseVersion = '1.2.7'
 )
 
 Set-StrictMode -Version Latest

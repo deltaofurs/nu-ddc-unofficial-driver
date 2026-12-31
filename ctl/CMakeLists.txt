@@ -2,7 +2,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cmake_minimum_required(VERSION 3.21)
     cmake_policy(SET CMP0091 NEW)
     project(nuddc_ctl
-        VERSION 1.2.6.0
+        VERSION 1.2.7.0
         DESCRIPTION "NU-DDC Unofficial Driver Control and Diagnostics CLI"
         LANGUAGES CXX
     )

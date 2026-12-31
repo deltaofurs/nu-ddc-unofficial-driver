@@ -40,8 +40,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyCompany("NU-DDC Unofficial Driver Project")]
 [assembly: AssemblyProduct("NU-DDC Unofficial Minimal Driver")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 NU-DDC Unofficial Driver Project (GPL-3.0-only)")]
-[assembly: AssemblyVersion("1.2.6.0")]
-[assembly: AssemblyFileVersion("1.2.6.0")]
+[assembly: AssemblyVersion("1.2.7.0")]
+[assembly: AssemblyFileVersion("1.2.7.0")]
 
 namespace NuddcPanel
 {
@@ -1978,7 +1978,7 @@ namespace NuddcPanel
                 if (v != null) { return v.ToString(4); }
             }
             catch (Exception) { }
-            return "1.2.6.0";
+            return "1.2.7.0";
         }
 
         public static string GetEmbeddedShortVersion()
@@ -9115,12 +9115,12 @@ namespace NuddcPanel
                 // 2. Diagnostics Window (1140 x 590 @ 144 DPI = 1710 x 885 px)
                 DiagnosticsWindow dw = new DiagnosticsWindow(mw);
                 string diagSample =
-                    "=== NU-DDC Unofficial Minimal Diagnostic Report (nuddc-ctl v1.2.6.0) ===\r\n" +
+                    "=== NU-DDC Unofficial Minimal Diagnostic Report (nuddc-ctl v1.2.7.0) ===\r\n" +
                     "[OK]   Kernel IOCTLs: TelemetryLease (0x807) + Live ASIO Info (0x808) ACTIVE.\r\n" +
                     "[OK]   Windows TESTSIGNING boot option: ACTIVE.\r\n" +
                     "[OK]   ASIO COM InprocServer32: x64=OK | x86=OK.\r\n" +
                     "[OK]   Installed ASIO DLL directory clean (0 leftover *.old.* stale DLLs).\r\n" +
-                    "[OK]   Live PnP Driver: v1.2.6.0 (nuddc_hybrid.inf).\r\n" +
+                    "[OK]   Live PnP Driver: v1.2.7.0 (nuddc_hybrid.inf).\r\n" +
                     "[OK]   NU-DDC USB selective-suspend / D3-idle flags: DISABLED (0).\r\n" +
                     "[OK]   Edition: Hybrid (ASIO + WASAPI | KS Child: CONNECTED).\r\n" +
                     "[OK]   USB ID matches WATERFALL NU-DDC (VID_20B1&PID_3066).\r\n" +
@@ -11111,10 +11111,10 @@ namespace NuddcPanel
             snap.CustomDriverResponding = true;
             snap.Pnp.FoundPresent = true;
             snap.Pnp.Service = "nuddc_drv";
-            snap.Pnp.DriverVersion = "1.2.6.0";
-            snap.Pnp.DriverDate = "12-31-2026";
+            snap.Pnp.DriverVersion = "1.2.7.0";
+            snap.Pnp.DriverDate = "01-01-2027";
             snap.Pnp.InfPath = "oem23.inf";
-            snap.PackagedDriverVersion = "1.2.6.0";
+            snap.PackagedDriverVersion = "1.2.7.0";
             snap.Pnp.EnableWasapiChild = 1;
             snap.Pnp.KsChildPresent = ksAttached;
             snap.Pnp.KsChildProblemCode = 0U;
@@ -11478,7 +11478,7 @@ namespace NuddcPanel
             s.NoMmcssDedicatedCore = true;
             DriverStatusSnapshot carried = new DriverStatusSnapshot();
             DriverService.CarryForwardLiveTickContext(s, carried);
-            if (carried.PackagedDriverVersion != "1.2.6.0")
+            if (carried.PackagedDriverVersion != "1.2.7.0")
             {
                 failures.Add("CarryForwardLiveTickContext failed to preserve PackagedDriverVersion (got '" + carried.PackagedDriverVersion + "').");
             }
@@ -11868,31 +11868,31 @@ namespace NuddcPanel
                 {
                     failures.Add("8192 ASIO buffer normalization or combo selection failed (got '" + mw.SelectedAsioBufferComboValue + "').");
                 }
-                if (DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/31/2026,9.9.9.9\r\nDriverVer = 12/31/2026,1.2.6.0 ; comment\r\n") != "1.2.6.0" ||
-                    DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/31/2026,9.9.9.9\r\n") != string.Empty ||
-                    !DriverService.IsNewerDriverVersion("1.2.5.0", "1.2.6.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.6.0", "1.2.6.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.7.0", "1.2.6.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.6", "1.2.6.0") ||
-                    DriverService.IsNewerDriverVersion("1.10.0.0", "1.2.6.0") ||
-                    !DriverService.IsNewerDriverVersion("1.2.6.0", "1.10.0.0") ||
-                    mw.CurrentHeaderVersionText != "v1.2.6.0")
+                if (DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 01/01/2027,9.9.9.9\r\nDriverVer = 01/01/2027,1.2.7.0 ; comment\r\n") != "1.2.7.0" ||
+                    DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 01/01/2027,9.9.9.9\r\n") != string.Empty ||
+                    !DriverService.IsNewerDriverVersion("1.2.6.0", "1.2.7.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.7.0", "1.2.7.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.8.0", "1.2.7.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.7", "1.2.7.0") ||
+                    DriverService.IsNewerDriverVersion("1.10.0.0", "1.2.7.0") ||
+                    !DriverService.IsNewerDriverVersion("1.2.7.0", "1.10.0.0") ||
+                    mw.CurrentHeaderVersionText != "v1.2.7.0")
                 {
                     failures.Add("Header version badge / ParseInfDriverVersion / IsNewerDriverVersion check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.5.0";
+                snap.Pnp.DriverVersion = "1.2.6.0";
                 mw.ApplyStatusToUi(snap);
-                if (mw.CurrentHeaderVersionText != "v1.2.5.0 (最新 v1.2.6.0)")
+                if (mw.CurrentHeaderVersionText != "v1.2.6.0 (最新 v1.2.7.0)")
                 {
                     failures.Add("Header version badge update-available check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.7.0";
+                snap.Pnp.DriverVersion = "1.2.8.0";
                 mw.ApplyStatusToUi(snap);
-                if (mw.CurrentHeaderVersionText != "v1.2.7.0")
+                if (mw.CurrentHeaderVersionText != "v1.2.8.0")
                 {
                     failures.Add("Header version badge newer-live-than-pkg check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.6.0";
+                snap.Pnp.DriverVersion = "1.2.7.0";
                 mw.ApplyStatusToUi(snap);
 
                 // Verify quiet-mode DiagnosticsWindow snapshot strip (zero timers, shows SHM 64b-SG / Pool<4GB)
@@ -11915,14 +11915,14 @@ namespace NuddcPanel
                     string fakeHybridInf = System.IO.Path.Combine(tempCtlRoot, "drivers", "hybrid", "nuddc_hybrid.inf");
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(fakeHybridCtl));
                     File.WriteAllText(fakeHybridCtl, "dummy", Encoding.ASCII);
-                    File.WriteAllText(fakeHybridInf, "[Version]\r\nDriverVer = 12/31/2026,1.2.6.0\r\n", Encoding.ASCII);
+                    File.WriteAllText(fakeHybridInf, "[Version]\r\nDriverVer = 01/01/2027,1.2.7.0\r\n", Encoding.ASCII);
                     string resolvedCtl = PathResolver.FindCtlExe(tempCtlRoot);
                     if (!string.Equals(resolvedCtl, fakeHybridCtl, StringComparison.OrdinalIgnoreCase))
                     {
                         failures.Add("PathResolver.FindCtlExe did not prefer repo drivers\\hybrid over Program Files (got '" + resolvedCtl + "').");
                     }
                     string pkgVer = DriverService.ReadPackagedDriverVersion(tempCtlRoot);
-                    if (pkgVer != "1.2.6.0")
+                    if (pkgVer != "1.2.7.0")
                     {
                         failures.Add("DriverService.ReadPackagedDriverVersion failed on drivers\\hybrid\\nuddc_hybrid.inf (got '" + pkgVer + "').");
                     }
