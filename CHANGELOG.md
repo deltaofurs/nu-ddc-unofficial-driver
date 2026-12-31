@@ -9,14 +9,30 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
 
 ## `v1.2.6`（2026-12-31 — 安定版 / Latest 推奨版）
 
-PCM 専用・常時 100% ビットパーフェクトおよび ABI 構造体互換（`NUDDC_ABI_VERSION = 0x00010000`）を完全維持したまま、**`352.8 / 384 kHz` の `8 ms × Q3` 解禁・共有メモリ（SHM）の単一バースト集約・ASIO ホットコアの追加軽量化**による音質・静粛性改善と、**ASIO／カーネル／WaveRT／GUI／CLI の不具合修正**を実施した最新安定版です。
+`v1.2.4` と `v1.2.5` から止まっていた音質に関わる改善とバグ修正をまとめた最新安定版です。常時 100% ビットパーフェクト再生と従来の設定互換を維持したまま、**ハイレゾ（352.8 / 384 kHz）再生の静粛化・再生中のムダな裏処理の削減** による音質面の改善と、**ASIO／WASAPI／コントロールパネルの不具合修正** を行っています。
 
-### 音質・静粛性・同期精度への寄与
+### 音質・静粛性への寄与
+- **352.8 / 384 kHz 再生をより静かに・音切れしにくく改善**：高レート再生時の USB 転送を `4 ms × 4 本` から `8 ms × 3 本` へ拡大しました。PC 側の割り込み回数を **半分（毎秒 250 回 → 125 回）** に減らしつつ、音切れに対する余裕も **1.5 倍（16 ms → 24 ms）** に広げています。
+- **再生中のムダなメモリやり取りを削減**：ドライバ本体と ASIO 再生処理の間で再生位置や設定を共有する手順をひとまとめに整理し、毎回の USB 転送ごとに起きていた余計なメモリの読み込みや CPU コア間のやり取りを減らしました。
+- **ASIO 再生の心臓部をさらに軽量化**：再生中に繰り返し動く中核部分から、普段使わない処理を外へ分離してさらに小型化しました（64-bit / 32-bit ともによりスリムに動作します）。
+
+### バグ修正 ＆ 安定性・表示の改善
+- **352.8 / 384 kHz の ASIO 再生で設定が強制上書きされていた不具合を修正**：ASIO 側が転送間隔を古い `4 ms` に固定してしまっていた問題を直し、新しい `8 ms × 3 本` 設定を正しく使って待機時間や遅延計算がズレないようにしました。
+- **高レート WASAPI 停止後に設定変更すると制限が残る不具合を修正**：高レートで WASAPI 再生を止めた直後に待機状態で設定を変えた際、前の再生レートが残って設定が誤って制限される不具合を解消しました。
+- **スリープ復帰トラブルや WASAPI 開始失敗時に固まる不具合を修正**：スリープ復帰時に機器を見失った場合や WASAPI の再生開始に失敗した場合でも、再生ソフトや Windows の音声機能が固まったり、前回の状態が残ったりしないよう安全化しました。
+- **コントロールパネルと診断画面の誤表示・誤警告を修正**：`352.8 / 384 kHz` で「極限静音」を選んだときに誤って「カスタム」と表示される不具合や、正常な安全動作が診断画面で誤って警告扱いになる不具合を解消しました。あわせて上級者向け設定（`NO-MMCSS`）が実際に効いているかも確認しやすくしました。
+
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+PCM 専用・常時 100% ビットパーフェクトおよび ABI 構造体互換（`NUDDC_ABI_VERSION = 0x00010000`）を完全維持したまま、`352.8 / 384 kHz` の `8 ms × Q3` 解禁・共有メモリ（SHM）の単一バースト集約・ASIO ホットコアの追加軽量化による音質・静粛性改善と、ASIO／カーネル／WaveRT／GUI／CLI の不具合修正を実施しています。
+
+#### 音質・静粛性・同期精度への寄与（詳細）
 - **`352.8 / 384 kHz` 再生時の USB 転送を `4 ms × Q4` → `8 ms × Q3` へ拡張（割り込み半減・余裕 1.5 倍）**：高レート PCM 再生時の USB 割り込み・DPC 頻度を **250 Hz → 125 Hz（-50%）** へ半減しつつ、インフライト余裕を `16 ms → 24 ms`（**+50%**）へ拡大。静的 DMA スラブも `24 / 28 KiB`（64 KiB 境界未満）に収めたまま、汎用 PC 環境での静粛性と音切れ耐性を同時に引き上げました（`<= 4 ms` 明示指定時は従来どおり `Q4` を維持、`352.8 kHz` の URB 同期時は手動 `ASIO Batch=2x`［`40 ms = 5×8 ms`］で完全整数同期に対応）。
 - **カーネル共有メモリ（SHM）の更新を単一バーストへ集約し、コア間キャッシュ競合を削減**：毎 OUT URB で共有メモリ CL 2 へ 3 回行っていたメタデータ読取をホット領域内の **1 バイト判定（`ShmUrbMetaDirty`）** へ置換し、位置・時刻公開（4-store `TimingSeq`）も `KeMemoryBarrier()` 直前の **単一 CL 2 バースト** へ統合。xHCI DPC コアと ASIO ワーカースレッド間の無駄なキャッシュライン往復（MESI 競合）を削減しました。
 - **ASIO 再生ホットコア（`.text$01hot`）をさらに小型・軽量化**：コールド経路の外出し・サイズ最適化とプリフィル重複排除により、x64 / x86 ともに ASIO 再生ループ中枢を **単一 1 ページ（4 KB）内へさらに圧縮**（`nuddc_asio64.dll` `.text$01hot -192 B`・`RunLoop -10 命令`・`ReadInterpolatedPosition -57 命令`、`nuddc_asio32.dll` `.text$01hot -304 B`・`ReadInterpolatedPosition -91 命令`、全 10 種 `0-SIMD*` カーネル XMM・`memcpy`・`memset` すべて **0** 維持）。
 
-### バグ修正 ＆ 安定性・診断の改善
+#### バグ修正 ＆ 安定性・診断の改善（詳細）
 - **ASIO DLL が `352.8 / 384 kHz` の転送間隔を強制 `4 ms` へ上書きしていた不具合を修正**：全 7 箇所のキャッシュ・フォールバック処理がカーネル実効値（`8 ms × Q3` および旧 4 ms カーネル互換）をそのまま採用するよう修正し、プリロール・レイテンシ計算のズレを解消しました。
 - **高レート WASAPI 停止後の待機中に設定変更すると旧レートで誤クランプされる不具合を修正**：WASAPI 停止後のアイドル時に `SET_TUNING_LIVE` を行うと停止済み WASAPI のサンプルレートが残って誤制限される問題を解消し、ASIO 未構成時は 44.1 kHz 基準・ASIO 構成済み時は SpinLock 同期済み ASIO レート基準で正しく評価するよう修正しました。
 - **スリープ異常復帰・WASAPI 開始失敗時のハングおよび状態残留を修正**：
@@ -27,9 +43,7 @@ PCM 専用・常時 100% ビットパーフェクトおよび ABI 構造体互�
   - `nuddc-ctl diag` で高レート時の正常な安全クランプ（`8 ms Q4→3` 等）を `[INFO]`、`352.8 / 384 kHz` WASAPI の正常クランプを `[OK]` と判定するよう改善し、偽 `[WARN]` を解消（異常クランプや `<= 192 kHz` でのクランプは引き続き `[WARN]`）。
   - `nuddc-ctl stats` / `diag` に隔離コア限定 `NO-MMCSS` の実稼働状態（`NO-MMCSS` / `MMCSS`・ABI 互換維持）および `HKCU NoMmcssDedicatedCore`（ASIO／GUI と同一の厳密 `REG_DWORD == 1` 判定）の表示を追加しました。
 
-<details>
-<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
-
+#### 内部実装 ＆ 実測値（モジュール別）
 - **親カーネルドライバ（`driver/` — `stream_logic.h` 新規追加）**：
   - `driver/pacing_core.h`：`NuddcTuningApplyClamp`（`352.8/384 kHz` `maxUrbMs=8`、`effUrb>=8` で `maxQueue=3`、`<=4` で `maxQueue=4`、`>=705.6 kHz` は `1 ms × Q4` 維持、小数ペーシング／IIR／Crystal Lock 演算は 0 行変更）・`NuddcCalcCompactAsioRingCap`（`>= 352800` `maxUrbMs=8`）を更新（公開版の要求値不変既定 `16 ms / Q3 / K=6` は維持）。
   - `driver/stream_logic.h` / `driver/stream_engine.c`：`NuddcCalcRatePoolLimits`（`352.8/384 kHz -> maxUrbMs=8, maxSlots=4, maxFbMs=16` でライブ `8ms×Q3 ⇔ 4ms×Q4` 切替保証）＆ `NuddcCalcOutPoolBytes`（`352.8k: 24 KiB`, `384k: 28 KiB <= 64 KiB`）、`NuddcPublishTimingSeq4Store` ＆ `NuddcSyncShmUrbMetaAndClearDirty`（`NUDDC_STREAM_ENGINE +0x15D` 1 B `ShmUrbMetaDirty`・全 7 遷移セット・`NuddcPrepareOutSlotLocked` `KeMemoryBarrier()` 直前収束＋retire/失敗/preroll コールド回収）、`NuddcShouldSignalWaveRtOnD0Resume`（`driver/driver.c`）、`NuddcShouldSignalWaveRtOnStartFail`（`driver/ks_bus.c`）、`NuddcResolveIdleTuningRateHz`（`driver/stream_engine.c`・`driver/shm_ring.c` SpinLock 同期 `FormatConfigured`/`ConfiguredRateHz`）、`NuddcComposeAsioInfoFlags`（IOCTL `0x808` bit 3 → bit 5 転送）を実装。
