@@ -827,18 +827,24 @@ public:
     // Releases VirtualLock and calls VirtualFree(MEM_RELEASE) on the backing VA.
     void ReleaseAndFree() noexcept;
 
-    void*  Data() const noexcept           { return m_base; }
-    size_t ActiveBytes() const noexcept    { return m_activeBytes; }
-    size_t CommittedBytes() const noexcept { return m_committedBytes; }
-    size_t ReservedBytes() const noexcept  { return m_reservedBytes; }
-    bool   IsLocked() const noexcept       { return m_locked; }
+    void*  Data() const noexcept           { return m_pod.base; }
+    size_t ActiveBytes() const noexcept    { return m_pod.activeBytes; }
+    size_t CommittedBytes() const noexcept { return m_pod.committedBytes; }
+    size_t ReservedBytes() const noexcept  { return m_pod.reservedBytes; }
+    bool   IsLocked() const noexcept       { return m_pod.locked; }
 
 private:
-    void*  m_base;
-    size_t m_reservedBytes;
-    size_t m_committedBytes;
-    size_t m_activeBytes;
-    bool   m_locked;
+    struct PodState {
+        void*  base;
+        size_t reservedBytes;
+        size_t committedBytes;
+        size_t activeBytes;
+        bool   locked;
+    };
+    static_assert(std::is_trivial_v<PodState> && std::is_standard_layout_v<PodState>,
+                  "PersistentVaBuffer::PodState must remain trivial standard-layout POD");
+
+    PodState m_pod;
 };
 
 static_assert(
@@ -948,15 +954,21 @@ public:
     // Idempotent: unlocks objAddr and releases codePin ref if held.
     void Release() noexcept;
 
-    bool IsObjectLocked() const noexcept { return m_objLocked; }
-    bool IsCodePinned() const noexcept   { return m_codePinned; }
+    bool IsObjectLocked() const noexcept { return m_pod.objLocked; }
+    bool IsCodePinned() const noexcept   { return m_pod.codePinned; }
 
 private:
-    RefcountedCodePin* m_codePin;
-    void*              m_objAddr;
-    size_t             m_objBytes;
-    bool               m_objLocked;
-    bool               m_codePinned;
+    struct PodState {
+        RefcountedCodePin* codePin;
+        void*              objAddr;
+        size_t             objBytes;
+        bool               objLocked;
+        bool               codePinned;
+    };
+    static_assert(std::is_trivial_v<PodState> && std::is_standard_layout_v<PodState>,
+                  "PersistentObjectAndCodePin::PodState must remain trivial standard-layout POD");
+
+    PodState m_pod;
 };
 
 // Queries current process ProcessMemoryPriority (MEMORY_PRIORITY_*) via kernel32 dynamic lookup.
@@ -1075,7 +1087,7 @@ public:
 
     NUDDC_FORCEINLINE bool IsRunning() const noexcept
     {
-        return m_running.load(std::memory_order_acquire) && (m_hThread != nullptr);
+        return m_running.load(std::memory_order_acquire) && (m_pod.hThread != nullptr);
     }
 
     NUDDC_FORCEINLINE bool IsOnWorkerThread() const noexcept
@@ -1096,11 +1108,11 @@ public:
         if (!IsOnWorkerThread()) {
             return;
         }
-        if (!m_inBufferSwitch || m_blockCommitted || !m_running.load(std::memory_order_acquire)) {
+        if (!m_pod.inBufferSwitch || m_pod.blockCommitted || !m_running.load(std::memory_order_acquire)) {
             return;
         }
-        m_blockCommitted = true;
-        CommitBufferBlock(m_pendingBufferIndex);
+        m_pod.blockCommitted = true;
+        CommitBufferBlock(m_pod.pendingBufferIndex);
     }
 
     // Hot-path output-reference timing reader (0 XMM, 0 STLF, monotonic non-decreasing).
@@ -1192,33 +1204,39 @@ private:
                                 uint32_t& lastRequestedCpu,
                                 uint32_t& currentAppliedCpu) noexcept;
 
-    // Pure non-atomic POD prefix [0 .. offsetof(MmcssAudioThread, m_running)):
-    // zeroed in a single cold ZeroBytesNoSimd() call in MmcssAudioThread::MmcssAudioThread().
-    MmcssThreadConfig           m_cfg;
-    HANDLE                      m_hThread;
+    // Pure non-atomic POD prefix encapsulated in a trivial standard-layout struct at offset 0:
+    // zeroed in a single cold ZeroBytesNoSimd(&m_pod, sizeof(m_pod)) call in MmcssAudioThread().
+    struct PodState {
+        MmcssThreadConfig           cfg;
+        HANDLE                      hThread;
 
-    // Active bufferSwitch commit coordination (accessed exclusively on worker thread
-    // after ReadCurrentThreadIdFast() == m_workerThreadId guard; plain bool avoids LOCK XCHG).
-    // Isolated on its own 64B cache line so UI-polled m_running/m_workerThreadId never
-    // false-share with audio worker writes on either x86 or x64.
-    alignas(64) bool            m_inBufferSwitch;
-    bool                        m_blockCommitted;
-    int32_t                     m_pendingBufferIndex;
+        // Active bufferSwitch commit coordination (accessed exclusively on worker thread
+        // after ReadCurrentThreadIdFast() == m_workerThreadId guard; plain bool avoids LOCK XCHG).
+        // Isolated on its own 64B cache line so UI-polled m_running/m_workerThreadId never
+        // false-share with audio worker writes on either x86 or x64.
+        alignas(64) bool            inBufferSwitch;
+        bool                        blockCommitted;
+        int32_t                     pendingBufferIndex;
 
-    // Producer-side state owned exclusively by the worker thread while running
-    StereoInterleaveFn          m_activeInterleaveFn;
-    uint64_t                    m_writeFrameIndex;
-    uint64_t                    m_blocksDone;
-    uint32_t                    m_activeSimdMode;
+        // Producer-side state owned exclusively by the worker thread while running
+        StereoInterleaveFn          activeInterleaveFn;
+        uint64_t                    writeFrameIndex;
+        uint64_t                    blocksDone;
+        uint32_t                    activeSimdMode;
 
-    // Off-stack cold live-tuning state & reusable ASIOTime buffer (worker-thread-only;
-    // isolated from both the hot commit line and UI-shared m_lastReportedSamplePos line).
-    alignas(64) RunLoopLiveState m_liveTuning;
-    ASIOTime                     m_asioTime;
-    HANDLE                       m_hAvrt;
-    uint32_t                     m_prePinnedCpu;
+        // Off-stack cold live-tuning state & reusable ASIOTime buffer (worker-thread-only;
+        // isolated from both the hot commit line and UI-shared m_lastReportedSamplePos line).
+        alignas(64) RunLoopLiveState liveTuning;
+        ASIOTime                     asioTime;
+        HANDLE                       hAvrt;
+        uint32_t                     prePinnedCpu;
+    };
+    static_assert(std::is_trivial_v<PodState> && std::is_standard_layout_v<PodState>,
+                  "MmcssAudioThread::PodState must remain trivial standard-layout POD");
 
-    // Read-mostly lifecycle atomics placed strictly AFTER the pure POD block (NEVER touched
+    PodState                       m_pod;
+
+    // Read-mostly lifecycle atomics placed strictly AFTER m_pod (NEVER touched
     // by ZeroBytesNoSimd) and isolated on their own 64B cache line.
     alignas(64) std::atomic<bool>  m_running;
     std::atomic<DWORD>             m_workerThreadId;
@@ -1235,13 +1253,13 @@ inline constexpr MmcssAudioThread::CacheLineOffsets
 MmcssAudioThread::GetCacheLineOffsets() noexcept
 {
     return CacheLineOffsets{
-        offsetof(MmcssAudioThread, m_cfg),
+        offsetof(MmcssAudioThread, m_pod) + offsetof(PodState, cfg),
         offsetof(MmcssAudioThread, m_running),
         offsetof(MmcssAudioThread, m_workerThreadId),
-        offsetof(MmcssAudioThread, m_inBufferSwitch),
-        offsetof(MmcssAudioThread, m_blocksDone),
-        offsetof(MmcssAudioThread, m_liveTuning),
-        offsetof(MmcssAudioThread, m_asioTime),
+        offsetof(MmcssAudioThread, m_pod) + offsetof(PodState, inBufferSwitch),
+        offsetof(MmcssAudioThread, m_pod) + offsetof(PodState, blocksDone),
+        offsetof(MmcssAudioThread, m_pod) + offsetof(PodState, liveTuning),
+        offsetof(MmcssAudioThread, m_pod) + offsetof(PodState, asioTime),
         offsetof(MmcssAudioThread, m_lastReportedSamplePos),
     };
 }

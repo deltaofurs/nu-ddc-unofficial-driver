@@ -30,6 +30,7 @@
 #include <cstring>
 #include <cwchar>
 #include <malloc.h>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -5706,6 +5707,109 @@ NUDDC_TEST(V128_A2_A3_FallbackQueueMatrixAndPodCtorSafety) {
         NUDDC_EXPECT_EQ(off.running % 64U, static_cast<size_t>(0U));
         NUDDC_EXPECT_NE(off.running / 64U, off.inBufferSwitch / 64U);
         NUDDC_EXPECT_NE(off.running / 64U, off.lastReportedSamplePos / 64U);
+    }
+
+    /* 3. 0xAA-poisoned aligned placement-new POD constructor verification */
+    {
+        /* PersistentVaBuffer: all 5 POD fields zeroed from 0xAA storage */
+        alignas(PersistentVaBuffer) uint8_t rawVa[sizeof(PersistentVaBuffer)];
+        std::memset(rawVa, 0xAA, sizeof(rawVa));
+        auto* pVa = new (rawVa) PersistentVaBuffer();
+        NUDDC_EXPECT_TRUE(pVa->Data() == nullptr);
+        NUDDC_EXPECT_EQ(pVa->ActiveBytes(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(pVa->CommittedBytes(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(pVa->ReservedBytes(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_FALSE(pVa->IsLocked());
+        pVa->ZeroActive();
+        pVa->ReleaseActiveKeepVa();
+        NUDDC_EXPECT_TRUE(pVa->Acquire(4096U));
+        NUDDC_EXPECT_TRUE(pVa->Data() != nullptr);
+        NUDDC_EXPECT_EQ(pVa->ActiveBytes(), static_cast<size_t>(4096U));
+        pVa->~PersistentVaBuffer();
+
+        /* PersistentObjectAndCodePin: default ctor & custom RefcountedCodePin& ctor from 0xAA storage */
+        alignas(PersistentObjectAndCodePin) uint8_t rawPinDef[sizeof(PersistentObjectAndCodePin)];
+        std::memset(rawPinDef, 0xAA, sizeof(rawPinDef));
+        auto* pPinDef = new (rawPinDef) PersistentObjectAndCodePin();
+        NUDDC_EXPECT_FALSE(pPinDef->IsObjectLocked());
+        NUDDC_EXPECT_FALSE(pPinDef->IsCodePinned());
+        pPinDef->Release();
+        pPinDef->~PersistentObjectAndCodePin();
+
+        RefcountedCodePin localCodePin;
+        NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 0U);
+        HMODULE hSelf = GetModuleHandleW(nullptr);
+        NUDDC_ASSERT_TRUE(hSelf != nullptr);
+
+        alignas(PersistentObjectAndCodePin) uint8_t rawPinCustom[sizeof(PersistentObjectAndCodePin)];
+        std::memset(rawPinCustom, 0xAA, sizeof(rawPinCustom));
+        auto* pPinCustom = new (rawPinCustom) PersistentObjectAndCodePin(localCodePin);
+        NUDDC_EXPECT_FALSE(pPinCustom->IsObjectLocked());
+        NUDDC_EXPECT_FALSE(pPinCustom->IsCodePinned());
+        pPinCustom->Acquire(nullptr, 0U, hSelf);
+        NUDDC_EXPECT_FALSE(pPinCustom->IsObjectLocked());
+        NUDDC_EXPECT_TRUE(pPinCustom->IsCodePinned());
+        NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 1U);
+        pPinCustom->~PersistentObjectAndCodePin();
+        NUDDC_EXPECT_EQ(localCodePin.GetRefCount(), 0U);
+
+        /* MmcssAudioThread: POD prefix zeroed + non-zero sentinels restored + all 5 atomics intact */
+        alignas(MmcssAudioThread) uint8_t rawWorker[sizeof(MmcssAudioThread)];
+        std::memset(rawWorker, 0xAA, sizeof(rawWorker));
+        auto* pWorker = new (rawWorker) MmcssAudioThread();
+
+        NUDDC_EXPECT_FALSE(pWorker->IsRunning());
+        NUDDC_EXPECT_FALSE(pWorker->IsOnWorkerThread());
+        NUDDC_EXPECT_FALSE(pWorker->HasThreadHandle());
+        NUDDC_EXPECT_FALSE(pWorker->HasActiveWorkerId());
+        NUDDC_EXPECT_FALSE(pWorker->IsUsingNoMmcss());
+
+        /* Verify exact non-zero POD sentinels & zeroed flags in PodState layout */
+        constexpr auto off = MmcssAudioThread::GetCacheLineOffsets();
+        NUDDC_EXPECT_EQ(off.cfg, static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(off.inBufferSwitch % 64U, static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(off.liveTuning % 64U, static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(off.running % 64U, static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(off.lastReportedSamplePos % 64U, static_cast<size_t>(0U));
+        NUDDC_EXPECT_NE(off.running / 64U, off.inBufferSwitch / 64U);
+        NUDDC_EXPECT_NE(off.running / 64U, off.lastReportedSamplePos / 64U);
+
+        const auto* workerBytes = reinterpret_cast<const uint8_t*>(pWorker);
+        bool     inSwitchVal       = true;
+        bool     blockCommittedVal = false;
+        uint32_t activeSimdVal     = 0U;
+        uint32_t prePinnedVal      = 0U;
+        constexpr size_t kAvrtOff =
+            (off.asioTime + sizeof(ASIOTime) + alignof(HANDLE) - 1U) & ~(alignof(HANDLE) - 1U);
+        constexpr size_t kPrePinnedOff = kAvrtOff + sizeof(HANDLE);
+        static_assert(kPrePinnedOff + sizeof(uint32_t) <= off.running,
+                      "prePinnedCpu must lie strictly before m_running");
+        std::memcpy(&inSwitchVal,       workerBytes + off.inBufferSwitch, sizeof(inSwitchVal));
+        std::memcpy(&blockCommittedVal, workerBytes + off.inBufferSwitch + sizeof(bool), sizeof(blockCommittedVal));
+        std::memcpy(&activeSimdVal,     workerBytes + off.blocksDone + sizeof(uint64_t), sizeof(activeSimdVal));
+        std::memcpy(&prePinnedVal,      workerBytes + kPrePinnedOff, sizeof(prePinnedVal));
+
+        NUDDC_EXPECT_FALSE(inSwitchVal);
+        NUDDC_EXPECT_TRUE(blockCommittedVal);
+        NUDDC_EXPECT_EQ(activeSimdVal, static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT));
+        NUDDC_EXPECT_EQ(prePinnedVal, static_cast<uint32_t>(NUDDC_CPU_UNCHANGED));
+
+        /* Verify m_lastReportedSamplePos == 0 and m_cachedQpcFreqHz == 0 (not 0xAA) */
+        TestShm shm;
+        NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+        shm.hdr->Meta.QpcFrequencyHz = 10000000ULL;
+        ShmStoreRelease32(&shm.hdr->Consumer.TimingSeq, 2U);
+        ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 123ULL);
+        ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, 0ULL);
+        const TimingSnapshot snap = pWorker->ReadInterpolatedPosition(shm.hdr, 48000U);
+        NUDDC_EXPECT_EQ(snap.samplePosition, 123ULL);
+        NUDDC_EXPECT_LT(0ULL, snap.systemTimeNs);
+
+        /* Safe no-op calls on poisoned-constructed worker (m_pod.cfg / m_pod.hThread == nullptr) */
+        pWorker->OnHostOutputReady();
+        pWorker->RequestAsyncStop();
+        pWorker->Stop();
+        pWorker->~MmcssAudioThread();
     }
 }
 

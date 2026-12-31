@@ -1704,6 +1704,16 @@ std::string FormatPpmTag(double samplesPerUframe, uint32_t sampleRateHz) {
     return sb.ToString();
 }
 
+void FormatUsageDynamicBlockTo(StrBuf& out) noexcept {
+    out.PutU32(NUDDC_MAX_PREROLL_MS)
+       .PutStr("              Rate-change-only digital-zero pre-roll (ms)\n"
+               "        --pacing ds|simple|blk16      Packet length pacing algorithm\n"
+               "        --capture 1..16               Feedback capture window (valid packets)\n"
+               "        --k 0..")
+       .PutU32(NUDDC_MAX_IIR_SHIFT_K)
+       .PutStr("                      Feedback IIR shift k (2^-k)\n");
+}
+
 /* =========================================================================
  * Presets
  * ========================================================================= */

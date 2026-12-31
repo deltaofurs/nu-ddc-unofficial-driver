@@ -10,7 +10,7 @@
  *   6. Overflow-safe 64-bit ceil ms -> frames helper (352.8 kHz boundary QA)
  *   7. Idle SET_TUNING_LIVE rate resolution (prevents stale high-rate WASAPI clamp)
  *   8. Cold IOCTL_NUDDC_GET_ASIO_INFO (0x808) flag composition (incl. NO_MMCSS_ACTIVE)
- *   9. Stop-time PPM cache flush guard (Item B1)
+ *   9. Stop-time PPM cache flush guard & cross-mode FB recovery reset (Item B1)
  */
 #pragma once
 
@@ -300,6 +300,27 @@ static __inline uint32_t NuddcComposeAsioInfoFlags(
         }
     }
     return flags;
+}
+
+/*
+ * Clear both cross-mode FB degradation counters once a genuinely valid in-band
+ * feedback sample is committed by NuddcPacingUpdateFeedbackEx, so clean stop-time
+ * PPM cache flush is never permanently suppressed after Sparse <-> Contiguous
+ * mode transitions (while stopping immediately after fallback before a valid
+ * sample still preserves the non-zero counter and refuses flush).
+ */
+NUDDC_STREAM_FORCEINLINE void
+NuddcOnValidFeedbackCommitted(
+    uint8_t* ioFbContigConsecEmptyWin,
+    uint8_t* ioFbSparseConsecZeroLen
+)
+{
+    if (ioFbContigConsecEmptyWin != NULL) {
+        *ioFbContigConsecEmptyWin = 0U;
+    }
+    if (ioFbSparseConsecZeroLen != NULL) {
+        *ioFbSparseConsecZeroLen = 0U;
+    }
 }
 
 /*

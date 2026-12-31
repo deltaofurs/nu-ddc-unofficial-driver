@@ -929,6 +929,12 @@ NuddcCommitFeedbackSampleLocked(
     if (NuddcPacingUpdateFeedbackEx(&eng->Pacing, Fb16_16, effK, filterMode) != 0) {
         int8_t rateSlot = eng->ActiveRateSlot;
 
+        /* Clear stale cross-mode FB degradation counters once a valid in-band sample commits */
+        NuddcOnValidFeedbackCommitted(
+            &eng->FbContigConsecEmptyWin,
+            &eng->FbSparseConsecZeroLen
+        );
+
         /* Invalidate all stale sibling slots & family base immediately when 2-sample verify fails */
         if (eng->Pacing.SeedRejected != 0U) {
             eng->Pacing.SeedRejected = 0U;

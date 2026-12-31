@@ -810,15 +810,14 @@ MmcssAudioThread::MmcssAudioThread() noexcept
     , m_lastReportedSamplePos(0ULL)
     , m_cachedQpcFreqHz(0ULL)
 {
-    static_assert(offsetof(MmcssAudioThread, m_cfg) == 0U,
+    static_assert(offsetof(MmcssAudioThread, m_pod) == 0U,
                   "MmcssAudioThread POD prefix must start at offset 0");
-    static_assert(offsetof(MmcssAudioThread, m_prePinnedCpu) + sizeof(m_prePinnedCpu) <=
-                      offsetof(MmcssAudioThread, m_running),
+    static_assert(sizeof(PodState) <= offsetof(MmcssAudioThread, m_running),
                   "ZeroBytesNoSimd must stop strictly before std::atomic members");
-    ZeroBytesNoSimd(this, offsetof(MmcssAudioThread, m_running));
-    m_blockCommitted = true;
-    m_activeSimdMode = NUDDC_SIMD_SSE2_NT;
-    m_prePinnedCpu   = NUDDC_CPU_UNCHANGED;
+    ZeroBytesNoSimd(&m_pod, sizeof(m_pod));
+    m_pod.blockCommitted = true;
+    m_pod.activeSimdMode = NUDDC_SIMD_SSE2_NT;
+    m_pod.prePinnedCpu   = NUDDC_CPU_UNCHANGED;
 }
 
 MmcssAudioThread::~MmcssAudioThread() noexcept
@@ -831,15 +830,15 @@ NUDDC_NOINLINE bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noe
     if (m_running.load(std::memory_order_acquire)) {
         return false;
     }
-    if (m_hThread != nullptr) {
+    if (m_pod.hThread != nullptr) {
         // Clean up any stale exited thread handle (e.g., after re-entrant stop() inside
         // bufferSwitch() or asynchronous exit on NUDDC_STATE_ERROR). Never self-join.
         if (IsOnWorkerThread()) {
             return false;
         }
-        WaitForSingleObject(m_hThread, INFINITE);
-        CloseHandle(m_hThread);
-        m_hThread = nullptr;
+        WaitForSingleObject(m_pod.hThread, INFINITE);
+        CloseHandle(m_pod.hThread);
+        m_pod.hThread = nullptr;
         m_workerThreadId.store(0U, std::memory_order_release);
     }
     // Validate all ring invariants once at startup so hot CommitBufferBlock() can dispatch
@@ -855,17 +854,17 @@ NUDDC_NOINLINE bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noe
         return false;
     }
 
-    m_cfg                 = config;
-    m_activeInterleaveFn  = config.interleaveFn;
-    m_writeFrameIndex     = config.initialWriteFrameIndex;
-    m_blocksDone          = 0ULL;
-    m_activeSimdMode      = NUDDC_SIMD_SSE2_NT;
-    m_pendingBufferIndex  = 0;
-    m_inBufferSwitch      = false;
-    m_blockCommitted      = true;
-    m_hAvrt               = nullptr;
+    m_pod.cfg                 = config;
+    m_pod.activeInterleaveFn  = config.interleaveFn;
+    m_pod.writeFrameIndex     = config.initialWriteFrameIndex;
+    m_pod.blocksDone          = 0ULL;
+    m_pod.activeSimdMode      = NUDDC_SIMD_SSE2_NT;
+    m_pod.pendingBufferIndex  = 0;
+    m_pod.inBufferSwitch      = false;
+    m_pod.blockCommitted      = true;
+    m_pod.hAvrt               = nullptr;
     m_usingNoMmcss.store(false, std::memory_order_release);
-    m_prePinnedCpu        = NUDDC_CPU_UNCHANGED;
+    m_pod.prePinnedCpu        = NUDDC_CPU_UNCHANGED;
     m_lastReportedSamplePos.store(0ULL, std::memory_order_relaxed);
 
     uint64_t qpcFreq = config.shmHeader->Meta.QpcFrequencyHz;
@@ -887,9 +886,9 @@ NUDDC_NOINLINE bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noe
                                   &threadId);
     if (hThread == nullptr) {
         m_running.store(false, std::memory_order_release);
-        m_cfg.shmHeader    = nullptr;
-        m_cfg.ringBase     = nullptr;
-        m_cfg.hNotifyEvent = nullptr;
+        m_pod.cfg.shmHeader    = nullptr;
+        m_pod.cfg.ringBase     = nullptr;
+        m_pod.cfg.hNotifyEvent = nullptr;
         return false;
     }
 
@@ -901,30 +900,30 @@ NUDDC_NOINLINE bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noe
     if (initTargetCpu != NUDDC_CPU_UNCHANGED) {
         uint32_t preAppliedCpu = 0U;
         if (ApplyThreadCpuAffinity(hThread, initTargetCpu, preAppliedCpu)) {
-            m_prePinnedCpu = preAppliedCpu;
+            m_pod.prePinnedCpu = preAppliedCpu;
         }
     }
 
-    // Publish m_hThread, m_workerThreadId, and optional owner running flag BEFORE resuming
+    // Publish m_pod.hThread, m_workerThreadId, and optional owner running flag BEFORE resuming
     // so the worker thread can never race with Start() on IsOnWorkerThread(), getSamplePosition(),
     // re-entrant stop(), or DetachCurrentThreadHandle().
-    m_hThread = hThread;
+    m_pod.hThread = hThread;
     m_workerThreadId.store(threadId, std::memory_order_release);
-    if (m_cfg.externalRunningFlag != nullptr) {
-        m_cfg.externalRunningFlag->store(true, std::memory_order_release);
+    if (m_pod.cfg.externalRunningFlag != nullptr) {
+        m_pod.cfg.externalRunningFlag->store(true, std::memory_order_release);
     }
     if (ResumeThread(hThread) == static_cast<DWORD>(-1)) {
-        if (m_cfg.externalRunningFlag != nullptr) {
-            m_cfg.externalRunningFlag->store(false, std::memory_order_release);
+        if (m_pod.cfg.externalRunningFlag != nullptr) {
+            m_pod.cfg.externalRunningFlag->store(false, std::memory_order_release);
         }
         m_running.store(false, std::memory_order_release);
         m_workerThreadId.store(0U, std::memory_order_release);
         m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
-        m_hThread                 = nullptr;
-        m_cfg.shmHeader           = nullptr;
-        m_cfg.ringBase            = nullptr;
-        m_cfg.hNotifyEvent        = nullptr;
-        m_cfg.externalRunningFlag = nullptr;
+        m_pod.hThread                 = nullptr;
+        m_pod.cfg.shmHeader           = nullptr;
+        m_pod.cfg.ringBase            = nullptr;
+        m_pod.cfg.hNotifyEvent        = nullptr;
+        m_pod.cfg.externalRunningFlag = nullptr;
         // Thread was created CREATE_SUSPENDED and ResumeThread failed (never executed
         // any user/CRT code or acquired locks); TerminateThread reclaims the suspended handle.
 #if defined(_MSC_VER)
@@ -941,37 +940,37 @@ NUDDC_NOINLINE bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noe
 void MmcssAudioThread::RequestAsyncStop() noexcept
 {
     m_running.store(false, std::memory_order_release);
-    if (m_cfg.hNotifyEvent != nullptr) {
-        SetEvent(m_cfg.hNotifyEvent);
+    if (m_pod.cfg.hNotifyEvent != nullptr) {
+        SetEvent(m_pod.cfg.hNotifyEvent);
     }
 }
 
 void MmcssAudioThread::DetachCurrentThreadHandle() noexcept
 {
-    if (m_hThread != nullptr) {
-        CloseHandle(m_hThread);
-        m_hThread = nullptr;
+    if (m_pod.hThread != nullptr) {
+        CloseHandle(m_pod.hThread);
+        m_pod.hThread = nullptr;
     }
     m_running.store(false, std::memory_order_release);
     m_workerThreadId.store(0U, std::memory_order_release);
     m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
-    m_cfg.shmHeader           = nullptr;
-    m_cfg.ringBase            = nullptr;
-    m_cfg.hNotifyEvent        = nullptr;
-    m_cfg.externalRunningFlag = nullptr;
+    m_pod.cfg.shmHeader           = nullptr;
+    m_pod.cfg.ringBase            = nullptr;
+    m_pod.cfg.hNotifyEvent        = nullptr;
+    m_pod.cfg.externalRunningFlag = nullptr;
 }
 
 NUDDC_NOINLINE void MmcssAudioThread::Stop() noexcept
 {
-    if (m_hThread == nullptr) {
+    if (m_pod.hThread == nullptr) {
         m_running.store(false, std::memory_order_release);
         m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
         return;
     }
 
     m_running.store(false, std::memory_order_release);
-    if (m_cfg.hNotifyEvent != nullptr) {
-        SetEvent(m_cfg.hNotifyEvent);
+    if (m_pod.cfg.hNotifyEvent != nullptr) {
+        SetEvent(m_pod.cfg.hNotifyEvent);
     }
 
     // Wait until the worker thread exits completely so no host callback can fire after stop().
@@ -979,20 +978,20 @@ NUDDC_NOINLINE void MmcssAudioThread::Stop() noexcept
     if (IsOnWorkerThread()) {
         return;
     }
-    WaitForSingleObject(m_hThread, INFINITE);
-    CloseHandle(m_hThread);
-    m_hThread = nullptr;
+    WaitForSingleObject(m_pod.hThread, INFINITE);
+    CloseHandle(m_pod.hThread);
+    m_pod.hThread = nullptr;
     m_workerThreadId.store(0, std::memory_order_release);
     m_cachedQpcFreqHz.store(0ULL, std::memory_order_release);
-    m_cfg.shmHeader           = nullptr;
-    m_cfg.ringBase            = nullptr;
-    m_cfg.hNotifyEvent        = nullptr;
-    m_cfg.externalRunningFlag = nullptr;
+    m_pod.cfg.shmHeader           = nullptr;
+    m_pod.cfg.ringBase            = nullptr;
+    m_pod.cfg.hNotifyEvent        = nullptr;
+    m_pod.cfg.externalRunningFlag = nullptr;
 }
 
 bool MmcssAudioThread::HasThreadHandle() const noexcept
 {
-    return (m_hThread != nullptr);
+    return (m_pod.hThread != nullptr);
 }
 
 bool MmcssAudioThread::HasActiveWorkerId() const noexcept
@@ -1011,24 +1010,24 @@ __declspec(noinline) void MmcssAudioThread::FallbackEnrollMmcssCold() noexcept
         return;
     }
     m_usingNoMmcss.store(false, std::memory_order_release);
-    m_liveTuning.baseProdFlags &= ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE;
-    if (m_cfg.shmHeader != nullptr) {
-        const uint32_t curFlags   = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.ProducerFlags);
+    m_pod.liveTuning.baseProdFlags &= ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE;
+    if (m_pod.cfg.shmHeader != nullptr) {
+        const uint32_t curFlags   = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Producer.ProducerFlags);
         const uint32_t waitingBit = curFlags & NUDDC_PROD_FLAG_WAITING;
         const uint32_t newFlags   = (curFlags & ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE) | waitingBit;
-        m_liveTuning.baseProdFlags = newFlags & ~NUDDC_PROD_FLAG_WAITING;
-        ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, newFlags);
+        m_pod.liveTuning.baseProdFlags = newFlags & ~NUDDC_PROD_FLAG_WAITING;
+        ShmStoreRelease32(&m_pod.cfg.shmHeader->Producer.ProducerFlags, newFlags);
         if (waitingBit != 0U) {
             // Preserve Dekker StoreLoad ordering while WAITING remains armed.
             ShmStoreLoadFenceStackLocal();
         }
     }
-    if (m_hAvrt == nullptr) {
+    if (m_pod.hAvrt == nullptr) {
         DWORD taskIndex = 0;
         HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
         if (hAvrt != nullptr) {
             AvSetMmThreadPriority(hAvrt, AVRT_PRIORITY_CRITICAL);
-            m_hAvrt = hAvrt;
+            m_pod.hAvrt = hAvrt;
         } else {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         }
@@ -1239,25 +1238,25 @@ NUDDC_NOINLINE void MmcssAudioThread::ReadInterpolatedPositionInto(
 void MmcssAudioThread::CommitBufferBlock(int32_t doubleBufferIndex) noexcept
 {
     const uint32_t bufIdx = (doubleBufferIndex != 0) ? 1U : 0U;
-    const int32_t* ch0    = m_cfg.channelBuffers[0][bufIdx];
-    const int32_t* ch1    = m_cfg.channelBuffers[1][bufIdx];
+    const int32_t* ch0    = m_pod.cfg.channelBuffers[0][bufIdx];
+    const int32_t* ch1    = m_pod.cfg.channelBuffers[1][bufIdx];
 
-    WriteInterleavedToRingUnchecked(m_activeInterleaveFn,
-                                    m_cfg.ringBase,
-                                    m_cfg.ringCapacityFrames,
-                                    m_writeFrameIndex,
+    WriteInterleavedToRingUnchecked(m_pod.activeInterleaveFn,
+                                    m_pod.cfg.ringBase,
+                                    m_pod.cfg.ringCapacityFrames,
+                                    m_pod.writeFrameIndex,
                                     ch0,
                                     ch1,
-                                    m_cfg.asioBufferFrames);
+                                    m_pod.cfg.asioBufferFrames);
 
-    m_writeFrameIndex += static_cast<uint64_t>(m_cfg.asioBufferFrames);
-    m_blocksDone      += 1ULL;
+    m_pod.writeFrameIndex += static_cast<uint64_t>(m_pod.cfg.asioBufferFrames);
+    m_pod.blocksDone      += 1ULL;
 
     // Store ProducerBlocksDone BEFORE the single Release store to WriteFrameIndex so the
     // Producer cache line is published once per block (eliminates double MESI RFO bounce).
-    NUDDC_SHM_HEADER* const shmHeader = m_cfg.shmHeader;
-    ShmStoreRelaxed64(&shmHeader->Producer.ProducerBlocksDone, m_blocksDone);
-    ShmStoreRelease64(&shmHeader->Producer.WriteFrameIndex, m_writeFrameIndex);
+    NUDDC_SHM_HEADER* const shmHeader = m_pod.cfg.shmHeader;
+    ShmStoreRelaxed64(&shmHeader->Producer.ProducerBlocksDone, m_pod.blocksDone);
+    ShmStoreRelease64(&shmHeader->Producer.WriteFrameIndex, m_pod.writeFrameIndex);
 }
 
 #if defined(_MSC_VER)
@@ -1296,7 +1295,7 @@ void MmcssAudioThread::ApplyRequestedAffinity(uint32_t requestedCpu,
     }
     if (pinned || appliedCpu != currentAppliedCpu) {
         currentAppliedCpu = appliedCpu;
-        ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
+        ShmStoreRelease32(&m_pod.cfg.shmHeader->Producer.ActiveAsioCpuIndex, currentAppliedCpu);
     }
 }
 
@@ -1305,17 +1304,17 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
                                                             bool postMmcssApplied,
                                                             uint32_t postMmcssCpu) noexcept
 {
-    RunLoopLiveState& st = m_liveTuning;
+    RunLoopLiveState& st = m_pod.liveTuning;
     ZeroBytesNoSimd(&st, sizeof(st));
 
     // 1. Capture ActiveTuningGen FIRST with acquire semantics BEFORE reading any tuning
     //    field so a concurrent startup SET_TUNING_LIVE cannot slip past SyncLiveTuningCold().
-    st.lastTuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+    st.lastTuningGen = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.ActiveTuningGen);
 
     // 2. Apply initial target CPU affinity (public default: auto / OS scheduler; single-core
     //    host auto-follows that isolated core). Reuse ThreadEntryProc's post-MMCSS pin when
     //    RequestedAsioCpu did not change mid-startup to avoid a duplicate affinity round-trip.
-    st.lastRequestedCpu = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
+    st.lastRequestedCpu = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.RequestedAsioCpu);
     const uint32_t initialTargetCpu = (st.lastRequestedCpu == initReqCpu)
         ? initTargetCpu
         : ResolveEffectiveAsioTargetCpu(st.lastRequestedCpu);
@@ -1342,46 +1341,46 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
         }
         st.currentAppliedCpu = GetCurrentProcessorNumber();
     }
-    ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, st.currentAppliedCpu);
+    ShmStoreRelease32(&m_pod.cfg.shmHeader->Producer.ActiveAsioCpuIndex, st.currentAppliedCpu);
 
     // 2b. Publish live NO_MMCSS_ACTIVE state in ProducerFlags via single Release write
     //     and seed st.baseProdFlags so hot RunLoop() Dekker handshakes need zero SHM reads
     //     and remain consistent if FallbackEnrollMmcssCold() runs during SyncLiveTuningCold().
     {
-        const uint32_t initProdFlags = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.ProducerFlags);
+        const uint32_t initProdFlags = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Producer.ProducerFlags);
         const uint32_t baseClean =
             initProdFlags & ~(NUDDC_PROD_FLAG_WAITING | NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE);
         st.baseProdFlags = m_usingNoMmcss.load(std::memory_order_acquire)
             ? (baseClean | NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE)
             : baseClean;
         if (st.baseProdFlags != initProdFlags) {
-            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, st.baseProdFlags);
+            ShmStoreRelease32(&m_pod.cfg.shmHeader->Producer.ProducerFlags, st.baseProdFlags);
         }
     }
 
     // 3. Select initial SIMD interleave kernel and ASIO batch refill multiplier
     //    from packed Consumer.RequestedSimdMode.
-    st.lastPackedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
+    st.lastPackedAsioMode = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.RequestedSimdMode);
     const uint32_t initSimdMode = NUDDC_SHM_UNPACK_SIMD_MODE(st.lastPackedAsioMode);
     const uint32_t activeBatchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(
         NUDDC_SHM_UNPACK_BATCH_CODE(st.lastPackedAsioMode));
 
-    m_activeSimdMode     = initSimdMode;
-    m_activeInterleaveFn = ResolvePcmS32InterleaverForMode(initSimdMode);
+    m_pod.activeSimdMode     = initSimdMode;
+    m_pod.activeInterleaveFn = ResolvePcmS32InterleaverForMode(initSimdMode);
 
     // 4. Cache ActiveUrbMs / ActiveQueueCount / batchMult / targetFill / lowWaterMark
     //    so steady-state wakeups execute zero 64-bit divisions.
     st.defaultQueueCount =
-        (m_cfg.initialQueueCount >= NUDDC_MIN_QUEUE_COUNT && m_cfg.initialQueueCount <= NUDDC_MAX_QUEUE_COUNT)
-            ? m_cfg.initialQueueCount
+        (m_pod.cfg.initialQueueCount >= NUDDC_MIN_QUEUE_COUNT && m_pod.cfg.initialQueueCount <= NUDDC_MAX_QUEUE_COUNT)
+            ? m_pod.cfg.initialQueueCount
             : 3U;
-    uint32_t activeUrbMs = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
+    uint32_t activeUrbMs = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.ActiveUrbMs);
     if (activeUrbMs < NUDDC_MIN_URB_MS || activeUrbMs > NUDDC_MAX_URB_MS) {
-        activeUrbMs = (m_cfg.initialUrbMs >= NUDDC_MIN_URB_MS && m_cfg.initialUrbMs <= NUDDC_MAX_URB_MS)
-            ? m_cfg.initialUrbMs
+        activeUrbMs = (m_pod.cfg.initialUrbMs >= NUDDC_MIN_URB_MS && m_pod.cfg.initialUrbMs <= NUDDC_MAX_URB_MS)
+            ? m_pod.cfg.initialUrbMs
             : 8U;
     }
-    uint32_t activeQueueCount = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
+    uint32_t activeQueueCount = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.ActiveQueueCount);
     if (activeQueueCount < NUDDC_MIN_QUEUE_COUNT || activeQueueCount > NUDDC_MAX_QUEUE_COUNT) {
         activeQueueCount = st.defaultQueueCount;
     }
@@ -1389,37 +1388,37 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
     st.lastActiveUrbMs      = activeUrbMs;
     st.lastActiveQueueCount = activeQueueCount;
     st.lastBatchMult        = activeBatchMult;
-    const RingWatermarks wm = ComputeRingWatermarks(m_cfg.asioBufferFrames,
+    const RingWatermarks wm = ComputeRingWatermarks(m_pod.cfg.asioBufferFrames,
                                                     activeUrbMs,
-                                                    m_cfg.sampleRateHz,
-                                                    m_cfg.ringCapacityFrames,
+                                                    m_pod.cfg.sampleRateHz,
+                                                    m_pod.cfg.ringCapacityFrames,
                                                     activeQueueCount,
                                                     activeBatchMult);
     st.effBatchMult         = wm.effBatchMult;
     st.targetFill           = wm.targetFill;
     st.lowWaterMark         = wm.lowWaterMark;
-    st.lastNotifyThreshold  = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.NotifyThreshold);
+    st.lastNotifyThreshold  = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Producer.NotifyThreshold);
     if (st.lowWaterMark != st.lastNotifyThreshold) {
         st.lastNotifyThreshold = st.lowWaterMark;
-        ShmStoreRelease32(&m_cfg.shmHeader->Producer.NotifyThreshold, st.lowWaterMark);
+        ShmStoreRelease32(&m_pod.cfg.shmHeader->Producer.NotifyThreshold, st.lowWaterMark);
     }
 
-    st.blockMs = (m_cfg.sampleRateHz > 0U)
-        ? static_cast<uint32_t>((static_cast<uint64_t>(m_cfg.asioBufferFrames) * 1000ULL) /
-                                static_cast<uint64_t>(m_cfg.sampleRateHz))
+    st.blockMs = (m_pod.cfg.sampleRateHz > 0U)
+        ? static_cast<uint32_t>((static_cast<uint64_t>(m_pod.cfg.asioBufferFrames) * 1000ULL) /
+                                static_cast<uint64_t>(m_pod.cfg.sampleRateHz))
         : 20U;
     st.waitTimeoutMs          = CalcAsioWaitTimeoutMs(st.blockMs, st.effBatchMult);
     st.latencyChangedPending  = false;
     st.tuningGenCheckPrefBuf  = false;
-    st.hasPrefBufCheck        = (m_cfg.onCheckPrefBufChange != nullptr);
-    st.callTimeInfo           = (m_cfg.useTimeInfo || m_cfg.callbacks.bufferSwitch == nullptr) &&
-                                (m_cfg.callbacks.bufferSwitchTimeInfo != nullptr);
+    st.hasPrefBufCheck        = (m_pod.cfg.onCheckPrefBufChange != nullptr);
+    st.callTimeInfo           = (m_pod.cfg.useTimeInfo || m_pod.cfg.callbacks.bufferSwitch == nullptr) &&
+                                (m_pod.cfg.callbacks.bufferSwitchTimeInfo != nullptr);
     st.prefBufPollBlockStride =
-        (m_cfg.sampleRateHz > 0U && m_cfg.asioBufferFrames > 0U)
+        (m_pod.cfg.sampleRateHz > 0U && m_pod.cfg.asioBufferFrames > 0U)
             ? static_cast<uint32_t>(
-                  (static_cast<uint64_t>(m_cfg.sampleRateHz) +
-                   static_cast<uint64_t>(m_cfg.asioBufferFrames) - 1ULL) /
-                  static_cast<uint64_t>(m_cfg.asioBufferFrames))
+                  (static_cast<uint64_t>(m_pod.cfg.sampleRateHz) +
+                   static_cast<uint64_t>(m_pod.cfg.asioBufferFrames) - 1ULL) /
+                  static_cast<uint64_t>(m_pod.cfg.asioBufferFrames))
             : 1U;
     if (st.prefBufPollBlockStride == 0U) {
         st.prefBufPollBlockStride = 1U;
@@ -1429,27 +1428,27 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
 
     // 5. Prepare off-stack ASIOTime and pre-encoded IEEE-754 integer bit patterns ONCE
     //    outside RunLoop() so steady-state bufferSwitchTimeInfo uses zero XMM on x64.
-    ZeroBytesNoSimd(&m_asioTime, sizeof(m_asioTime));
+    ZeroBytesNoSimd(&m_pod.asioTime, sizeof(m_pod.asioTime));
     const double one   = 1.0;
-    const double srDbl = static_cast<double>(m_cfg.sampleRateHz);
+    const double srDbl = static_cast<double>(m_pod.cfg.sampleRateHz);
     std::memcpy(&st.speedBits, &one, sizeof(st.speedBits));
     std::memcpy(&st.sampleRateBits, &srDbl, sizeof(st.sampleRateBits));
-    std::memcpy(&m_asioTime.timeInfo.speed, &st.speedBits, sizeof(st.speedBits));
-    std::memcpy(&m_asioTime.timeInfo.sampleRate, &st.sampleRateBits, sizeof(st.sampleRateBits));
+    std::memcpy(&m_pod.asioTime.timeInfo.speed, &st.speedBits, sizeof(st.speedBits));
+    std::memcpy(&m_pod.asioTime.timeInfo.sampleRate, &st.sampleRateBits, sizeof(st.sampleRateBits));
 }
 
 __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGen) noexcept
 {
-    RunLoopLiveState& st = m_liveTuning;
+    RunLoopLiveState& st = m_pod.liveTuning;
     const bool genAdvanced = (tuningGen != 0U && tuningGen != st.lastTuningGen);
-    const uint32_t activeUrbRaw   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
-    const uint32_t activeQueueRaw = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
-    const uint32_t requestedCpu   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
-    const uint32_t packedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
+    const uint32_t activeUrbRaw   = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.ActiveUrbMs);
+    const uint32_t activeQueueRaw = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.ActiveQueueCount);
+    const uint32_t requestedCpu   = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.RequestedAsioCpu);
+    const uint32_t packedAsioMode = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.RequestedSimdMode);
 
     const uint32_t fallbackUrbMs =
-        (m_cfg.initialUrbMs >= NUDDC_MIN_URB_MS && m_cfg.initialUrbMs <= NUDDC_MAX_URB_MS)
-            ? m_cfg.initialUrbMs
+        (m_pod.cfg.initialUrbMs >= NUDDC_MIN_URB_MS && m_pod.cfg.initialUrbMs <= NUDDC_MAX_URB_MS)
+            ? m_pod.cfg.initialUrbMs
             : 8U;
     const uint32_t curUrbMs =
         (activeUrbRaw >= NUDDC_MIN_URB_MS && activeUrbRaw <= NUDDC_MAX_URB_MS)
@@ -1478,7 +1477,7 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
             FallbackEnrollMmcssCold();
             const uint32_t actualCpu = GetCurrentProcessorNumber();
             st.currentAppliedCpu = actualCpu;
-            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, actualCpu);
+            ShmStoreRelease32(&m_pod.cfg.shmHeader->Producer.ActiveAsioCpuIndex, actualCpu);
         }
     }
 
@@ -1493,9 +1492,9 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
         st.lastPackedAsioMode = packedAsioMode;
 
         const uint32_t newSimdMode = NUDDC_SHM_UNPACK_SIMD_MODE(packedAsioMode);
-        if (newSimdMode != m_activeSimdMode) {
-            m_activeSimdMode     = newSimdMode;
-            m_activeInterleaveFn = ResolvePcmS32InterleaverForMode(newSimdMode);
+        if (newSimdMode != m_pod.activeSimdMode) {
+            m_pod.activeSimdMode     = newSimdMode;
+            m_pod.activeInterleaveFn = ResolvePcmS32InterleaverForMode(newSimdMode);
         }
 
         curBatchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(
@@ -1514,10 +1513,10 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
         st.lastActiveUrbMs      = curUrbMs;
         st.lastActiveQueueCount = curQueueCount;
         st.lastBatchMult        = curBatchMult;
-        const RingWatermarks wm = ComputeRingWatermarks(m_cfg.asioBufferFrames,
+        const RingWatermarks wm = ComputeRingWatermarks(m_pod.cfg.asioBufferFrames,
                                                         curUrbMs,
-                                                        m_cfg.sampleRateHz,
-                                                        m_cfg.ringCapacityFrames,
+                                                        m_pod.cfg.sampleRateHz,
+                                                        m_pod.cfg.ringCapacityFrames,
                                                         curQueueCount,
                                                         curBatchMult);
         st.effBatchMult         = wm.effBatchMult;
@@ -1526,7 +1525,7 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
         st.waitTimeoutMs        = CalcAsioWaitTimeoutMs(st.blockMs, st.effBatchMult);
         if (st.lowWaterMark != st.lastNotifyThreshold) {
             st.lastNotifyThreshold = st.lowWaterMark;
-            ShmStoreRelease32(&m_cfg.shmHeader->Producer.NotifyThreshold, st.lowWaterMark);
+            ShmStoreRelease32(&m_pod.cfg.shmHeader->Producer.NotifyThreshold, st.lowWaterMark);
         }
         if (curUrbMs != prevUrbMs ||
             curQueueCount != prevQueueCount ||
@@ -1540,30 +1539,30 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
 
 __declspec(noinline) void MmcssAudioThread::DispatchPostRefillNotificationsCold() noexcept
 {
-    RunLoopLiveState& st = m_liveTuning;
+    RunLoopLiveState& st = m_pod.liveTuning;
     if (st.latencyChangedPending) {
         st.latencyChangedPending = false;
-        if (m_cfg.notifyLatenciesChanged) {
-            if (m_cfg.onLatenciesChanged != nullptr) {
-                m_cfg.onLatenciesChanged(m_cfg.latenciesChangedCtx, m_cfg.callbacks.asioMessage);
+        if (m_pod.cfg.notifyLatenciesChanged) {
+            if (m_pod.cfg.onLatenciesChanged != nullptr) {
+                m_pod.cfg.onLatenciesChanged(m_pod.cfg.latenciesChangedCtx, m_pod.cfg.callbacks.asioMessage);
             }
 #if !defined(NUDDC_ASIO_DLL_BUILD)
-            else if (m_cfg.callbacks.asioMessage != nullptr) {
-                LaunchStandaloneAsyncAsioMessage(m_cfg.callbacks.asioMessage, kAsioLatenciesChanged);
+            else if (m_pod.cfg.callbacks.asioMessage != nullptr) {
+                LaunchStandaloneAsyncAsioMessage(m_pod.cfg.callbacks.asioMessage, kAsioLatenciesChanged);
             }
 #endif
         }
     }
     if (st.hasPrefBufCheck &&
-        (st.tuningGenCheckPrefBuf || m_blocksDone >= st.nextPrefBufPollBlock)) {
+        (st.tuningGenCheckPrefBuf || m_pod.blocksDone >= st.nextPrefBufPollBlock)) {
         const uint64_t nowTick = GetTickCount64();
         if (st.tuningGenCheckPrefBuf || (nowTick - st.lastPrefBufPollTick) >= 1000ULL) {
             st.tuningGenCheckPrefBuf = false;
             st.lastPrefBufPollTick   = nowTick;
-            st.nextPrefBufPollBlock  = m_blocksDone + static_cast<uint64_t>(st.prefBufPollBlockStride);
-            (void)m_cfg.onCheckPrefBufChange(m_cfg.prefBufCheckCtx);
-        } else if (m_blocksDone >= st.nextPrefBufPollBlock) {
-            st.nextPrefBufPollBlock = m_blocksDone + 1ULL;
+            st.nextPrefBufPollBlock  = m_pod.blocksDone + static_cast<uint64_t>(st.prefBufPollBlockStride);
+            (void)m_pod.cfg.onCheckPrefBufChange(m_pod.cfg.prefBufCheckCtx);
+        } else if (m_pod.blocksDone >= st.nextPrefBufPollBlock) {
+            st.nextPrefBufPollBlock = m_pod.blocksDone + 1ULL;
         }
     }
 }
@@ -1575,16 +1574,16 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
         return 0;
     }
 
-    const MmcssThreadConfig::WorkerExitFinalFn exitFinalFn  = self->m_cfg.onWorkerExitFinal;
-    void* const                                exitFinalCtx = self->m_cfg.workerExitCtx;
+    const MmcssThreadConfig::WorkerExitFinalFn exitFinalFn  = self->m_pod.cfg.onWorkerExitFinal;
+    void* const                                exitFinalCtx = self->m_pod.cfg.workerExitCtx;
 
     self->m_workerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
     // Site 2/3: Resolve effective target CPU (single-core auto-follow or explicit pin)
     // and ensure hard pin is active before evaluating B-1 dedicated-core NO-MMCSS guards.
-    const uint32_t initReqCpu    = ShmLoadAcquire32(&self->m_cfg.shmHeader->Consumer.RequestedAsioCpu);
+    const uint32_t initReqCpu    = ShmLoadAcquire32(&self->m_pod.cfg.shmHeader->Consumer.RequestedAsioCpu);
     const uint32_t initTargetCpu = ResolveEffectiveAsioTargetCpu(initReqCpu);
-    if (initTargetCpu != NUDDC_CPU_UNCHANGED && self->m_prePinnedCpu != initTargetCpu) {
+    if (initTargetCpu != NUDDC_CPU_UNCHANGED && self->m_pod.prePinnedCpu != initTargetCpu) {
         uint32_t preApplied = 0U;
         (void)ApplyThreadCpuAffinity(GetCurrentThread(), initTargetCpu, preApplied);
     }
@@ -1593,16 +1592,16 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
     //    MMCSS "Pro Audio" + AVRT_PRIORITY_CRITICAL (never calling timeBeginPeriod),
     //    with Windows dynamic priority boosting disabled for deterministic scheduling.
     bool useNoMmcss = false;
-    if (self->m_cfg.noMmcssDedicatedCoreOptIn) {
+    if (self->m_pod.cfg.noMmcssDedicatedCoreOptIn) {
         const bool     hardPinnedVerified = VerifyCurrentThreadHardPinnedToCpu(initTargetCpu);
         const uint32_t cpuCountGroup0     = QueryLogicalProcessorCountGroup0();
         const DWORD    priorityClass      = GetPriorityClass(GetCurrentProcess());
         const bool     hardWsMinEnabled   = IsProcessHardWsMinEnabled();
-        if (ShouldUseDedicatedCoreNoMmcss(self->m_cfg.noMmcssDedicatedCoreOptIn,
+        if (ShouldUseDedicatedCoreNoMmcss(self->m_pod.cfg.noMmcssDedicatedCoreOptIn,
                                           hardPinnedVerified,
                                           cpuCountGroup0,
                                           priorityClass,
-                                          self->m_cfg.memoryPinned,
+                                          self->m_pod.cfg.memoryPinned,
                                           hardWsMinEnabled)) {
             if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != FALSE) {
                 useNoMmcss = true;
@@ -1610,7 +1609,7 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
         }
     }
 
-    self->m_hAvrt = nullptr;
+    self->m_pod.hAvrt = nullptr;
     self->m_usingNoMmcss.store(useNoMmcss, std::memory_order_release);
 
     bool     postMmcssApplied = false;
@@ -1620,7 +1619,7 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
         HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
         if (hAvrt != nullptr) {
             AvSetMmThreadPriority(hAvrt, AVRT_PRIORITY_CRITICAL);
-            self->m_hAvrt = hAvrt;
+            self->m_pod.hAvrt = hAvrt;
         } else {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         }
@@ -1650,19 +1649,19 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
     // exitFinalFn / FreeLibraryAndExitThread); RAII destructor remains as safety net.
     rtStackLock.Unlock();
 
-    self->m_inBufferSwitch = false;
-    self->m_blockCommitted = true;
-    if (self->m_hAvrt != nullptr) {
-        AvRevertMmThreadCharacteristics(self->m_hAvrt);
-        self->m_hAvrt = nullptr;
+    self->m_pod.inBufferSwitch = false;
+    self->m_pod.blockCommitted = true;
+    if (self->m_pod.hAvrt != nullptr) {
+        AvRevertMmThreadCharacteristics(self->m_pod.hAvrt);
+        self->m_pod.hAvrt = nullptr;
     }
     if (self->m_usingNoMmcss.exchange(false, std::memory_order_acq_rel)) {
-        self->m_liveTuning.baseProdFlags &= ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE;
+        self->m_pod.liveTuning.baseProdFlags &= ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE;
         // Clear ONLY bit 3 without disturbing ProducerFlags == 0U already written by re-entrant stop().
-        if (self->m_cfg.shmHeader != nullptr) {
-            const uint32_t curFlags = ShmLoadAcquire32(&self->m_cfg.shmHeader->Producer.ProducerFlags);
+        if (self->m_pod.cfg.shmHeader != nullptr) {
+            const uint32_t curFlags = ShmLoadAcquire32(&self->m_pod.cfg.shmHeader->Producer.ProducerFlags);
             if ((curFlags & NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE) != 0U) {
-                ShmStoreRelease32(&self->m_cfg.shmHeader->Producer.ProducerFlags,
+                ShmStoreRelease32(&self->m_pod.cfg.shmHeader->Producer.ProducerFlags,
                                   curFlags & ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE);
             }
         }
@@ -1673,13 +1672,13 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
     if (kernelAbortedUnexpectedly && wasRunning) {
         // NEVER invoke callbacks.asioMessage(kAsioResetRequest) synchronously on the worker thread.
         // Dispatch asynchronously on a detached notifier thread and exit ThreadEntryProc immediately.
-        if (self->m_cfg.onUnexpectedKernelStop != nullptr) {
-            self->m_cfg.onUnexpectedKernelStop(self->m_cfg.unexpectedStopCtx,
-                                               self->m_cfg.callbacks.asioMessage);
+        if (self->m_pod.cfg.onUnexpectedKernelStop != nullptr) {
+            self->m_pod.cfg.onUnexpectedKernelStop(self->m_pod.cfg.unexpectedStopCtx,
+                                               self->m_pod.cfg.callbacks.asioMessage);
         }
 #if !defined(NUDDC_ASIO_DLL_BUILD)
-        else if (self->m_cfg.callbacks.asioMessage != nullptr) {
-            LaunchStandaloneAsyncAsioMessage(self->m_cfg.callbacks.asioMessage, kAsioResetRequest);
+        else if (self->m_pod.cfg.callbacks.asioMessage != nullptr) {
+            LaunchStandaloneAsyncAsioMessage(self->m_pod.cfg.callbacks.asioMessage, kAsioResetRequest);
         }
 #endif
     }
@@ -1704,8 +1703,8 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
 
 __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
 {
-    RunLoopLiveState&       st  = m_liveTuning;
-    NUDDC_SHM_HEADER* const shm = m_cfg.shmHeader;
+    RunLoopLiveState&       st  = m_pod.liveTuning;
+    NUDDC_SHM_HEADER* const shm = m_pod.cfg.shmHeader;
     int32_t doubleBufferIndex         = 0;
     bool    kernelAbortedUnexpectedly = false;
 
@@ -1718,7 +1717,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
         // after DeviceInD0==1 and signals hNotifyEvent so reset fires against live hardware.
         const uint32_t streamState = ShmLoadAcquire32(&shm->Consumer.StreamState);
         if (streamState == NUDDC_STATE_SUSPENDED) {
-            const DWORD suspendWait = WaitForSingleObject(m_cfg.hNotifyEvent, 100U);
+            const DWORD suspendWait = WaitForSingleObject(m_pod.cfg.hNotifyEvent, 100U);
             if (suspendWait == WAIT_FAILED) {
                 break;
             }
@@ -1757,52 +1756,52 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
 
             const uint64_t readIdx       = ShmLoadAcquire64(&shm->Consumer.ReadFrameIndex);
             const uint64_t submittedIdx  = ShmLoadAcquire64(&shm->Consumer.SubmittedFrameIndex);
-            const uint64_t inUseFrames   = (m_writeFrameIndex >= readIdx)
-                ? (m_writeFrameIndex - readIdx)
+            const uint64_t inUseFrames   = (m_pod.writeFrameIndex >= readIdx)
+                ? (m_pod.writeFrameIndex - readIdx)
                 : 0ULL;
-            const uint64_t freeFrames    = (inUseFrames < static_cast<uint64_t>(m_cfg.ringCapacityFrames))
-                ? (static_cast<uint64_t>(m_cfg.ringCapacityFrames) - inUseFrames)
+            const uint64_t freeFrames    = (inUseFrames < static_cast<uint64_t>(m_pod.cfg.ringCapacityFrames))
+                ? (static_cast<uint64_t>(m_pod.cfg.ringCapacityFrames) - inUseFrames)
                 : 0ULL;
-            const uint64_t pendingFrames = (m_writeFrameIndex >= submittedIdx)
-                ? (m_writeFrameIndex - submittedIdx)
+            const uint64_t pendingFrames = (m_pod.writeFrameIndex >= submittedIdx)
+                ? (m_pod.writeFrameIndex - submittedIdx)
                 : 0ULL;
 
             const bool needMore =
-                (pendingFrames + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
-                (freeFrames >= static_cast<uint64_t>(m_cfg.asioBufferFrames));
+                (pendingFrames + static_cast<uint64_t>(m_pod.cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
+                (freeFrames >= static_cast<uint64_t>(m_pod.cfg.asioBufferFrames));
             if (!needMore) {
                 break;
             }
 
             // Invoke ASIO host callback; host may call outputReady() synchronously on this thread.
-            m_pendingBufferIndex = doubleBufferIndex;
-            m_blockCommitted     = false;
-            m_inBufferSwitch     = true;
+            m_pod.pendingBufferIndex = doubleBufferIndex;
+            m_pod.blockCommitted     = false;
+            m_pod.inBufferSwitch     = true;
 
             if (st.callTimeInfo) {
                 TimingSnapshot timing;
-                ReadInterpolatedPositionInto(shm, m_cfg.sampleRateHz, timing);
-                m_asioTime.timeInfo.flags =
+                ReadInterpolatedPositionInto(shm, m_pod.cfg.sampleRateHz, timing);
+                m_pod.asioTime.timeInfo.flags =
                     kSystemTimeValid | kSamplePositionValid | kSampleRateValid | kSpeedValid;
-                std::memcpy(&m_asioTime.timeInfo.speed, &st.speedBits, sizeof(st.speedBits));
-                std::memcpy(&m_asioTime.timeInfo.sampleRate, &st.sampleRateBits, sizeof(st.sampleRateBits));
-                AssignAsioTimeStamp(m_asioTime.timeInfo.systemTime, timing.systemTimeNs);
-                AssignAsioSamples(m_asioTime.timeInfo.samplePosition, timing.samplePosition);
-                m_asioTime.timeCode.flags = 0;
+                std::memcpy(&m_pod.asioTime.timeInfo.speed, &st.speedBits, sizeof(st.speedBits));
+                std::memcpy(&m_pod.asioTime.timeInfo.sampleRate, &st.sampleRateBits, sizeof(st.sampleRateBits));
+                AssignAsioTimeStamp(m_pod.asioTime.timeInfo.systemTime, timing.systemTimeNs);
+                AssignAsioSamples(m_pod.asioTime.timeInfo.samplePosition, timing.samplePosition);
+                m_pod.asioTime.timeCode.flags = 0;
 
-                m_cfg.callbacks.bufferSwitchTimeInfo(&m_asioTime,
+                m_pod.cfg.callbacks.bufferSwitchTimeInfo(&m_pod.asioTime,
                                                      static_cast<ASIOInt32>(doubleBufferIndex),
                                                      ASIOTrue);
-            } else if (m_cfg.callbacks.bufferSwitch != nullptr) {
-                m_cfg.callbacks.bufferSwitch(static_cast<ASIOInt32>(doubleBufferIndex), ASIOTrue);
+            } else if (m_pod.cfg.callbacks.bufferSwitch != nullptr) {
+                m_pod.cfg.callbacks.bufferSwitch(static_cast<ASIOInt32>(doubleBufferIndex), ASIOTrue);
             }
 
-            m_inBufferSwitch = false;
+            m_pod.inBufferSwitch = false;
 
             // If host did not invoke outputReady() during callback, commit immediately now
             // unless stop() was invoked re-entrantly during bufferSwitch().
-            if (!m_blockCommitted && m_running.load(std::memory_order_acquire)) {
-                m_blockCommitted = true;
+            if (!m_pod.blockCommitted && m_running.load(std::memory_order_acquire)) {
+                m_pod.blockCommitted = true;
                 CommitBufferBlock(doubleBufferIndex);
             }
 
@@ -1817,7 +1816,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
         // gating the cold call so steady-state wakeups skip GetTickCount64() & cold iTLB touches.
         if (st.latencyChangedPending ||
             st.tuningGenCheckPrefBuf ||
-            (st.hasPrefBufCheck && m_blocksDone >= st.nextPrefBufPollBlock)) {
+            (st.hasPrefBufCheck && m_pod.blocksDone >= st.nextPrefBufPollBlock)) {
             DispatchPostRefillNotificationsCold();
         }
 
@@ -1833,7 +1832,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
         const uint32_t postState = ShmLoadAcquire32(&shm->Consumer.StreamState);
         if (postState == NUDDC_STATE_SUSPENDED) {
             ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
-            const DWORD suspendWait = WaitForSingleObject(m_cfg.hNotifyEvent, 100U);
+            const DWORD suspendWait = WaitForSingleObject(m_pod.cfg.hNotifyEvent, 100U);
             if (suspendWait == WAIT_FAILED) {
                 break;
             }
@@ -1856,20 +1855,20 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
 
         const uint64_t postRead      = ShmLoadAcquire64(&shm->Consumer.ReadFrameIndex);
         const uint64_t postSubmitted = ShmLoadAcquire64(&shm->Consumer.SubmittedFrameIndex);
-        const uint64_t postInUse     = (m_writeFrameIndex >= postRead)
-            ? (m_writeFrameIndex - postRead)
+        const uint64_t postInUse     = (m_pod.writeFrameIndex >= postRead)
+            ? (m_pod.writeFrameIndex - postRead)
             : 0ULL;
-        const uint64_t postFree      = (postInUse < static_cast<uint64_t>(m_cfg.ringCapacityFrames))
-            ? (static_cast<uint64_t>(m_cfg.ringCapacityFrames) - postInUse)
+        const uint64_t postFree      = (postInUse < static_cast<uint64_t>(m_pod.cfg.ringCapacityFrames))
+            ? (static_cast<uint64_t>(m_pod.cfg.ringCapacityFrames) - postInUse)
             : 0ULL;
-        const uint64_t postPending   = (m_writeFrameIndex >= postSubmitted)
-            ? (m_writeFrameIndex - postSubmitted)
+        const uint64_t postPending   = (m_pod.writeFrameIndex >= postSubmitted)
+            ? (m_pod.writeFrameIndex - postSubmitted)
             : 0ULL;
 
         const bool needNow =
             (postPending <= static_cast<uint64_t>(st.lowWaterMark)) &&
-            (postPending + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
-            (postFree >= static_cast<uint64_t>(m_cfg.asioBufferFrames));
+            (postPending + static_cast<uint64_t>(m_pod.cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
+            (postFree >= static_cast<uint64_t>(m_pod.cfg.asioBufferFrames));
         if (needNow || st.latencyChangedPending || st.tuningGenCheckPrefBuf) {
             ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
             continue;
@@ -1880,7 +1879,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             break;
         }
 
-        const DWORD waitRes = WaitForSingleObject(m_cfg.hNotifyEvent, st.waitTimeoutMs);
+        const DWORD waitRes = WaitForSingleObject(m_pod.cfg.hNotifyEvent, st.waitTimeoutMs);
         ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
 
         if (waitRes == WAIT_FAILED) {
@@ -2006,9 +2005,7 @@ NUDDC_NOINLINE bool TryVirtualLockWithWsExpand(void* addr, SIZE_T bytes) noexcep
 
 PersistentVaBuffer::PersistentVaBuffer() noexcept
 {
-    static_assert(std::is_standard_layout_v<PersistentVaBuffer>,
-                  "PersistentVaBuffer must remain standard-layout POD");
-    ZeroBytesNoSimd(this, sizeof(*this));
+    ZeroBytesNoSimd(&m_pod, sizeof(m_pod));
 }
 
 PersistentVaBuffer::~PersistentVaBuffer() noexcept
@@ -2029,7 +2026,7 @@ NUDDC_NOINLINE bool PersistentVaBuffer::Acquire(size_t activeBytes) noexcept
     ReleaseActiveKeepVa();
 
     const size_t neededCommitBytes = (activeBytes + kPageMask) & ~kPageMask;
-    if (m_base == nullptr || m_reservedBytes < neededCommitBytes) {
+    if (m_pod.base == nullptr || m_pod.reservedBytes < neededCommitBytes) {
         const size_t reserveBytes = (neededCommitBytes <= kDefaultReserveBytes)
             ? kDefaultReserveBytes
             : neededCommitBytes;
@@ -2043,52 +2040,52 @@ NUDDC_NOINLINE bool PersistentVaBuffer::Acquire(size_t activeBytes) noexcept
             SetLastError(commitErr);
             return false;
         }
-        if (m_base != nullptr) {
-            (void)VirtualFree(m_base, 0U, MEM_RELEASE);
+        if (m_pod.base != nullptr) {
+            (void)VirtualFree(m_pod.base, 0U, MEM_RELEASE);
         }
-        m_base           = newBase;
-        m_reservedBytes  = reserveBytes;
-        m_committedBytes = neededCommitBytes;
-    } else if (neededCommitBytes > m_committedBytes) {
+        m_pod.base           = newBase;
+        m_pod.reservedBytes  = reserveBytes;
+        m_pod.committedBytes = neededCommitBytes;
+    } else if (neededCommitBytes > m_pod.committedBytes) {
         // Monotonic upward commit of delta pages inside the existing reserved VA (0 VirtualFree).
-        const size_t deltaBytes = neededCommitBytes - m_committedBytes;
-        void* const commitStart = static_cast<uint8_t*>(m_base) + m_committedBytes;
+        const size_t deltaBytes = neededCommitBytes - m_pod.committedBytes;
+        void* const commitStart = static_cast<uint8_t*>(m_pod.base) + m_pod.committedBytes;
         if (VirtualAlloc(commitStart, deltaBytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
             return false;
         }
-        m_committedBytes = neededCommitBytes;
+        m_pod.committedBytes = neededCommitBytes;
     }
 
-    m_activeBytes = activeBytes;
+    m_pod.activeBytes = activeBytes;
     ZeroActive();
-    m_locked = TryVirtualLockWithWsExpand(m_base, static_cast<SIZE_T>(m_activeBytes));
+    m_pod.locked = TryVirtualLockWithWsExpand(m_pod.base, static_cast<SIZE_T>(m_pod.activeBytes));
     return true;
 }
 
 NUDDC_NOINLINE void PersistentVaBuffer::ZeroActive() noexcept
 {
-    if (m_base != nullptr && m_activeBytes > 0U && m_activeBytes <= m_committedBytes) {
-        ZeroBytesNoSimd(m_base, m_activeBytes);
+    if (m_pod.base != nullptr && m_pod.activeBytes > 0U && m_pod.activeBytes <= m_pod.committedBytes) {
+        ZeroBytesNoSimd(m_pod.base, m_pod.activeBytes);
     }
 }
 
 NUDDC_NOINLINE void PersistentVaBuffer::ReleaseActiveKeepVa() noexcept
 {
-    if (m_base != nullptr && m_locked && m_activeBytes > 0U) {
-        (void)VirtualUnlock(m_base, static_cast<SIZE_T>(m_activeBytes));
+    if (m_pod.base != nullptr && m_pod.locked && m_pod.activeBytes > 0U) {
+        (void)VirtualUnlock(m_pod.base, static_cast<SIZE_T>(m_pod.activeBytes));
     }
-    m_locked      = false;
-    m_activeBytes = 0U;
+    m_pod.locked      = false;
+    m_pod.activeBytes = 0U;
 }
 
 NUDDC_NOINLINE void PersistentVaBuffer::ReleaseAndFree() noexcept
 {
     ReleaseActiveKeepVa();
-    if (m_base != nullptr) {
-        (void)VirtualFree(m_base, 0U, MEM_RELEASE);
-        m_base           = nullptr;
-        m_reservedBytes  = 0U;
-        m_committedBytes = 0U;
+    if (m_pod.base != nullptr) {
+        (void)VirtualFree(m_pod.base, 0U, MEM_RELEASE);
+        m_pod.base           = nullptr;
+        m_pod.reservedBytes  = 0U;
+        m_pod.committedBytes = 0U;
     }
 }
 
@@ -2522,10 +2519,8 @@ PersistentObjectAndCodePin::PersistentObjectAndCodePin() noexcept
 
 PersistentObjectAndCodePin::PersistentObjectAndCodePin(RefcountedCodePin& codePin) noexcept
 {
-    static_assert(std::is_standard_layout_v<PersistentObjectAndCodePin>,
-                  "PersistentObjectAndCodePin must remain standard-layout POD");
-    ZeroBytesNoSimd(this, sizeof(*this));
-    m_codePin = &codePin;
+    ZeroBytesNoSimd(&m_pod, sizeof(m_pod));
+    m_pod.codePin = &codePin;
 }
 
 PersistentObjectAndCodePin::~PersistentObjectAndCodePin() noexcept
@@ -2535,33 +2530,33 @@ PersistentObjectAndCodePin::~PersistentObjectAndCodePin() noexcept
 
 NUDDC_NOINLINE void PersistentObjectAndCodePin::Acquire(void* objAddr, size_t objBytes, HMODULE moduleBase) noexcept
 {
-    if (!m_objLocked && objAddr != nullptr && objBytes > 0U) {
+    if (!m_pod.objLocked && objAddr != nullptr && objBytes > 0U) {
         if (TryVirtualLockWithWsExpand(objAddr, static_cast<SIZE_T>(objBytes))) {
-            m_objAddr   = objAddr;
-            m_objBytes  = objBytes;
-            m_objLocked = true;
+            m_pod.objAddr   = objAddr;
+            m_pod.objBytes  = objBytes;
+            m_pod.objLocked = true;
         }
     }
-    if (!m_codePinned && m_codePin != nullptr && moduleBase != nullptr) {
-        m_codePinned = m_codePin->AcquireForModule(moduleBase);
+    if (!m_pod.codePinned && m_pod.codePin != nullptr && moduleBase != nullptr) {
+        m_pod.codePinned = m_pod.codePin->AcquireForModule(moduleBase);
     }
 }
 
 NUDDC_NOINLINE void PersistentObjectAndCodePin::Release() noexcept
 {
-    if (m_objLocked) {
-        if (m_objAddr != nullptr && m_objBytes > 0U) {
-            (void)VirtualUnlock(m_objAddr, static_cast<SIZE_T>(m_objBytes));
+    if (m_pod.objLocked) {
+        if (m_pod.objAddr != nullptr && m_pod.objBytes > 0U) {
+            (void)VirtualUnlock(m_pod.objAddr, static_cast<SIZE_T>(m_pod.objBytes));
         }
-        m_objAddr   = nullptr;
-        m_objBytes  = 0U;
-        m_objLocked = false;
+        m_pod.objAddr   = nullptr;
+        m_pod.objBytes  = 0U;
+        m_pod.objLocked = false;
     }
-    if (m_codePinned) {
-        if (m_codePin != nullptr) {
-            m_codePin->Release();
+    if (m_pod.codePinned) {
+        if (m_pod.codePin != nullptr) {
+            m_pod.codePin->Release();
         }
-        m_codePinned = false;
+        m_pod.codePinned = false;
     }
 }
 

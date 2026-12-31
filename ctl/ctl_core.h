@@ -187,6 +187,10 @@ double PpmFromNominal(double samplesPerUframe, uint32_t sampleRateHz) noexcept;
 void        FormatPpmTagTo(StrBuf& out, double samplesPerUframe, uint32_t sampleRateHz) noexcept;
 std::string FormatPpmTag(double samplesPerUframe, uint32_t sampleRateHz);
 
+/* Single-source-of-truth dynamic usage block buffer capacity & formatter (tested for 0 truncation). */
+inline constexpr size_t kUsageDynamicBlockBufCap = 384U;
+void        FormatUsageDynamicBlockTo(StrBuf& out) noexcept;
+
 /* Production CLI `stats` argument parser (shared by main.cpp and unit tests). */
 bool ParseStatsArgs(int argc,
                     const char* const* argv,

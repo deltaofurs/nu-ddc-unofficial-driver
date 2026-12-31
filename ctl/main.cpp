@@ -198,14 +198,8 @@ void PrintUsage() {
         "        --ppm-cache 0|1               Per-rate converged crystal ppm seed cache\n"
         "        --preroll 0..");
 
-    StackBuf<256> mid;
-    mid.PutU32(NUDDC_MAX_PREROLL_MS)
-       .PutStr("              Rate-change-only digital-zero pre-roll (ms)\n"
-               "        --pacing ds|simple|blk16      Packet length pacing algorithm\n"
-               "        --capture 1..16               Feedback capture window (valid packets)\n"
-               "        --k 0..")
-       .PutU32(NUDDC_MAX_IIR_SHIFT_K)
-       .PutStr("                      Feedback IIR shift k (2^-k)\n");
+    StackBuf<kUsageDynamicBlockBufCap> mid;
+    FormatUsageDynamicBlockTo(mid);
     WriteOut(mid);
 
     WriteOutStr(
@@ -1960,9 +1954,13 @@ int main(int argc, char* argv[]) {
     }
 
     {
-        StackBuf<160> sb;
-        sb.PutStr("[ERR] Unknown command '").PutStr(cmd).PutStr("'. Run 'nuddc-ctl --help'.\n");
-        (void)std::fwrite(sb.Data(), 1U, sb.Size(), stderr);
+        static constexpr char kUnkPrefix[] = "[ERR] Unknown command '";
+        static constexpr char kUnkSuffix[] = "'. Run 'nuddc-ctl --help'.\n";
+        (void)std::fwrite(kUnkPrefix, 1U, sizeof(kUnkPrefix) - 1U, stderr);
+        if (cmd != nullptr && cmd[0] != '\0') {
+            (void)std::fwrite(cmd, 1U, std::strlen(cmd), stderr);
+        }
+        (void)std::fwrite(kUnkSuffix, 1U, sizeof(kUnkSuffix) - 1U, stderr);
     }
     return 1;
 }

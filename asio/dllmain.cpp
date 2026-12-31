@@ -69,7 +69,8 @@ __declspec(noinline) LONG WriteRegKeyStringPair(const wchar_t* subKey,
                                                 const wchar_t* name1,
                                                 const wchar_t* data1,
                                                 const wchar_t* name2,
-                                                const wchar_t* data2) noexcept
+                                                const wchar_t* data2,
+                                                bool* outKeyOpened = nullptr) noexcept
 {
     HKEY hKey = nullptr;
     LONG err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
@@ -83,6 +84,9 @@ __declspec(noinline) LONG WriteRegKeyStringPair(const wchar_t* subKey,
                                nullptr);
     if (err != ERROR_SUCCESS) {
         return err;
+    }
+    if (outKeyOpened != nullptr) {
+        *outKeyOpened = true;
     }
     err = SetRegStringValue(hKey, name1, data1);
     if (err == ERROR_SUCCESS && data2 != nullptr) {
@@ -206,27 +210,33 @@ STDAPI DllRegisterServer(void)
     // - 32-bit nuddc_asio32.dll registered via SysWOW64\regsvr32 is automatically redirected
     //   by Windows WoW64 to HKLM\SOFTWARE\Classes\WOW6432Node\CLSID\... and
     //   HKLM\SOFTWARE\WOW6432Node\ASIO\...
+    bool anyKeyOpened = false;
     LONG err = WriteRegKeyStringPair(kClsidRegSubKey,
                                      nullptr,
                                      kAsioRegDriverNameW,
                                      nullptr,
-                                     nullptr);
+                                     nullptr,
+                                     &anyKeyOpened);
     if (err == ERROR_SUCCESS) {
         err = WriteRegKeyStringPair(kInprocServer32SubKey,
                                     nullptr,
                                     modulePath,
                                     L"ThreadingModel",
-                                    L"Both");
+                                    L"Both",
+                                    &anyKeyOpened);
     }
     if (err == ERROR_SUCCESS) {
         err = WriteRegKeyStringPair(kAsioRegSubKey,
                                     L"CLSID",
                                     kAsioClsidString,
                                     L"Description",
-                                    kAsioRegDriverNameW);
+                                    kAsioRegDriverNameW,
+                                    &anyKeyOpened);
     }
     if (err != ERROR_SUCCESS) {
-        (void)UnregisterComAndAsioKeys();
+        if (anyKeyOpened) {
+            (void)UnregisterComAndAsioKeys();
+        }
         return HRESULT_FROM_WIN32(err);
     }
 

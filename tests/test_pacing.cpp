@@ -4552,4 +4552,146 @@ NUDDC_TEST(V127_TrackAv11028_PpmCacheStopPollutionGuardAndTimingSeqReturn) {
     }
 }
 
+NUDDC_TEST(V128_CrossModeFbCounterRecoveryAllowsStopPpmFlush) {
+    /*
+     * Regression for Item B1 cross-mode stale FB degradation counters:
+     *   1A: Sparse -> Contiguous (4-miss fallback or live disable with 1..3 misses)
+     *   1B: Transient Contiguous empty window -> automatic Sparse re-entry
+     * Stopping immediately before a valid in-band sample commits MUST refuse flush;
+     * once NuddcPacingUpdateFeedbackEx accepts a valid in-band sample and invokes
+     * NuddcOnValidFeedbackCommitted, BOTH counters clear and clean stop MUST flush.
+     */
+    NUDDC_PACING_STATE s{};
+    NuddcPacingInit(&s, 48000U, 776U, 4U);
+    const uint32_t fbTarget = RateWithPpm16_16(48000U, +12.0);
+
+    for (uint32_t i = 0U; i < 70U; ++i) {
+        NUDDC_EXPECT_EQ(NuddcPacingUpdateFeedbackEx(&s, fbTarget, 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 1);
+    }
+    NUDDC_EXPECT_EQ(s.CaptureRemaining, 0U);
+    NUDDC_EXPECT_EQ(s.SeedVerifyPending, static_cast<uint8_t>(0U));
+    NUDDC_EXPECT_EQ(s.SeedRejected, static_cast<uint8_t>(0U));
+    NUDDC_EXPECT_GE(s.FeedbackValidCount, 64ULL);
+
+    /* 1A. Sparse 4-miss fallback into Contiguous FB (NuddcLatchOffSparseFbLocked preserves FbSparseConsecZeroLen=4) */
+    uint8_t fbContigConsecEmptyWin = 0U;
+    uint8_t fbSparseConsecZeroLen  = 4U;
+    NuddcPacingClearCrystalLock(&s);
+
+    /* Stopping immediately after fallback (before any valid Contiguous sample) MUST refuse flush */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U,
+            s.CaptureRemaining, s.SeedVerifyPending, s.SeedRejected,
+            s.FeedbackValidCount, 0U,
+            fbContigConsecEmptyWin, fbSparseConsecZeroLen),
+        0);
+
+    /* Out-of-range sample rejected by NuddcPacingUpdateFeedbackEx MUST NOT clear stale counter */
+    NUDDC_EXPECT_EQ(NuddcPacingUpdateFeedbackEx(&s, 0U, 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 0);
+    NUDDC_EXPECT_EQ(fbSparseConsecZeroLen, static_cast<uint8_t>(4U));
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U,
+            s.CaptureRemaining, s.SeedVerifyPending, s.SeedRejected,
+            s.FeedbackValidCount, 0U,
+            fbContigConsecEmptyWin, fbSparseConsecZeroLen),
+        0);
+
+    /* First valid in-band Contiguous sample commits -> clears both counters -> clean stop MUST flush */
+    NUDDC_EXPECT_EQ(NuddcPacingUpdateFeedbackEx(&s, fbTarget, 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 1);
+    NuddcOnValidFeedbackCommitted(&fbContigConsecEmptyWin, &fbSparseConsecZeroLen);
+    NUDDC_EXPECT_EQ(fbContigConsecEmptyWin, static_cast<uint8_t>(0U));
+    NUDDC_EXPECT_EQ(fbSparseConsecZeroLen, static_cast<uint8_t>(0U));
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U,
+            s.CaptureRemaining, s.SeedVerifyPending, s.SeedRejected,
+            s.FeedbackValidCount, 0U,
+            fbContigConsecEmptyWin, fbSparseConsecZeroLen),
+        1);
+
+    /* 1A variant: live Sparse disable after 2 misses -> refuses until valid Contiguous sample commits */
+    fbSparseConsecZeroLen = 2U;
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U,
+            s.CaptureRemaining, s.SeedVerifyPending, s.SeedRejected,
+            s.FeedbackValidCount, 0U,
+            fbContigConsecEmptyWin, fbSparseConsecZeroLen),
+        0);
+    NUDDC_EXPECT_EQ(NuddcPacingUpdateFeedbackEx(&s, fbTarget, 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 1);
+    NuddcOnValidFeedbackCommitted(&fbContigConsecEmptyWin, &fbSparseConsecZeroLen);
+    NUDDC_EXPECT_EQ(fbSparseConsecZeroLen, static_cast<uint8_t>(0U));
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U,
+            s.CaptureRemaining, s.SeedVerifyPending, s.SeedRejected,
+            s.FeedbackValidCount, 0U,
+            fbContigConsecEmptyWin, fbSparseConsecZeroLen),
+        1);
+
+    /* 1B. Transient Contiguous empty windows -> automatic Sparse re-entry after OUT re-seeds */
+    for (uint32_t w = 0U; w < 2U; ++w) {
+        NuddcPacingOnContiguousEmptyWindow(&s, &fbContigConsecEmptyWin);
+    }
+    NUDDC_EXPECT_EQ(fbContigConsecEmptyWin, static_cast<uint8_t>(2U));
+
+    /* Stopping before Sparse commits a valid in-band sample MUST refuse flush */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U,
+            s.CaptureRemaining, s.SeedVerifyPending, s.SeedRejected,
+            s.FeedbackValidCount, 0U,
+            fbContigConsecEmptyWin, fbSparseConsecZeroLen),
+        0);
+
+    /* Drive to full 4 empty windows (crystal lock cleared) and verify out-of-range Sparse pkt keeps refusing */
+    for (uint32_t w = 0U; w < 2U; ++w) {
+        NuddcPacingOnContiguousEmptyWindow(&s, &fbContigConsecEmptyWin);
+    }
+    NUDDC_EXPECT_EQ(fbContigConsecEmptyWin, static_cast<uint8_t>(NUDDC_FB_CONTIG_MAX_EMPTY_WINDOWS));
+    NUDDC_EXPECT_EQ(NuddcPacingUpdateFeedbackEx(&s, 0xFFFFFFFFU, 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 0);
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U,
+            s.CaptureRemaining, s.SeedVerifyPending, s.SeedRejected,
+            s.FeedbackValidCount, 0U,
+            fbContigConsecEmptyWin, fbSparseConsecZeroLen),
+        0);
+
+    /* First valid in-band Sparse sample commits -> clears stale Contiguous counter -> clean stop MUST flush */
+    NUDDC_EXPECT_EQ(NuddcPacingUpdateFeedbackEx(&s, fbTarget, 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 1);
+    NuddcOnValidFeedbackCommitted(&fbContigConsecEmptyWin, &fbSparseConsecZeroLen);
+    NUDDC_EXPECT_EQ(fbContigConsecEmptyWin, static_cast<uint8_t>(0U));
+    NUDDC_EXPECT_EQ(fbSparseConsecZeroLen, static_cast<uint8_t>(0U));
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U,
+            s.CaptureRemaining, s.SeedVerifyPending, s.SeedRejected,
+            s.FeedbackValidCount, 0U,
+            fbContigConsecEmptyWin, fbSparseConsecZeroLen),
+        1);
+
+    /* Null-safety check on NuddcOnValidFeedbackCommitted */
+    fbContigConsecEmptyWin = 3U;
+    fbSparseConsecZeroLen  = 4U;
+    NuddcOnValidFeedbackCommitted(nullptr, nullptr);
+    NUDDC_EXPECT_EQ(fbContigConsecEmptyWin, static_cast<uint8_t>(3U));
+    NUDDC_EXPECT_EQ(fbSparseConsecZeroLen, static_cast<uint8_t>(4U));
+    NuddcOnValidFeedbackCommitted(&fbContigConsecEmptyWin, nullptr);
+    NUDDC_EXPECT_EQ(fbContigConsecEmptyWin, static_cast<uint8_t>(0U));
+    NUDDC_EXPECT_EQ(fbSparseConsecZeroLen, static_cast<uint8_t>(4U));
+    NuddcOnValidFeedbackCommitted(nullptr, &fbSparseConsecZeroLen);
+    NUDDC_EXPECT_EQ(fbSparseConsecZeroLen, static_cast<uint8_t>(0U));
+}
+
 NUDDC_TEST_MAIN("test_pacing")

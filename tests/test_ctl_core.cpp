@@ -1281,6 +1281,14 @@ NUDDC_TEST(V28_StackBufFormattingEquivalenceAndBoundsSafety) {
         NUDDC_EXPECT_EQ(sb.ToString(), std::string("0.0"));
 
         sb.Reset();
+        sb.PutFixed(-0.05, 2U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("-0.05"));
+
+        sb.Reset();
+        sb.PutFixed(-0.06, 1U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("-0.1"));
+
+        sb.Reset();
         sb.PutFixed(-12.34, 1U);
         NUDDC_EXPECT_EQ(sb.ToString(), std::string("-12.3"));
 
@@ -1435,6 +1443,24 @@ NUDDC_TEST(V28_StackBufFormattingEquivalenceAndBoundsSafety) {
         FormatBufferSettingTo(sb, true, 132U);
         NUDDC_EXPECT_EQ(sb.ToString(), std::string("BUF=") + FormatBufferSetting(true, 132U));
         NUDDC_EXPECT_TRUE(sb.ToString().find("[WARN:") != std::string::npos);
+    }
+
+    /* 6. Usage dynamic block fits cleanly in StackBuf<kUsageDynamicBlockBufCap> without truncation */
+    {
+        StackBuf<kUsageDynamicBlockBufCap> usageMid;
+        FormatUsageDynamicBlockTo(usageMid);
+        NUDDC_EXPECT_FALSE(usageMid.Truncated());
+        NUDDC_EXPECT_TRUE(usageMid.Size() > 255U);
+        NUDDC_EXPECT_TRUE(usageMid.Size() < kUsageDynamicBlockBufCap);
+        const std::string usageText = usageMid.ToString();
+        NUDDC_EXPECT_TRUE(usageText.find("--pacing ds|simple|blk16") != std::string::npos);
+        NUDDC_EXPECT_TRUE(usageText.find("--k 0..7") != std::string::npos);
+        NUDDC_EXPECT_TRUE(usageText.find("Feedback IIR shift k (2^-k)\n") != std::string::npos);
+
+        /* Confirm the prior 256-byte capacity would indeed truncate this exact block */
+        StackBuf<256> oldSmall;
+        FormatUsageDynamicBlockTo(oldSmall);
+        NUDDC_EXPECT_TRUE(oldSmall.Truncated());
     }
 }
 

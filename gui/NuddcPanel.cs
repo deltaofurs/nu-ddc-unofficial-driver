@@ -1350,6 +1350,57 @@ namespace NuddcPanel
             return false;
         }
 
+        public static bool IsAsioStreamRunning(DriverStatusSnapshot snap)
+        {
+            return snap != null &&
+                   snap.CustomDriverResponding &&
+                   string.Equals(snap.StreamState, "RUNNING", StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(snap.StreamOwner, "ASIO", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool HasPnpNeedRestart(PnpDeviceSnapshot pnp)
+        {
+            return pnp != null && pnp.FoundPresent &&
+                   (pnp.NeedRestart ||
+                    pnp.ProblemCode == NativeMethods.CM_PROB_NEED_RESTART ||
+                    pnp.KsChildProblemCode == NativeMethods.CM_PROB_NEED_RESTART);
+        }
+
+        internal static bool HasPnpErrorProblem(PnpDeviceSnapshot pnp)
+        {
+            return pnp != null && pnp.FoundPresent &&
+                   pnp.ProblemCode != 0U &&
+                   pnp.ProblemCode != NativeMethods.CM_PROB_NEED_RESTART;
+        }
+
+        internal static string AppendPnpStatusSuffix(string baseLabel, PnpDeviceSnapshot pnp)
+        {
+            if (string.IsNullOrEmpty(baseLabel) || pnp == null || !pnp.FoundPresent) { return baseLabel; }
+            bool hasRestart = HasPnpNeedRestart(pnp);
+            bool hasOtherProblem = HasPnpErrorProblem(pnp);
+            if (hasOtherProblem && hasRestart)
+            {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0} [Code {1} / 要再起動]",
+                    baseLabel,
+                    pnp.ProblemCode);
+            }
+            if (hasOtherProblem)
+            {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0} [Code {1}]",
+                    baseLabel,
+                    pnp.ProblemCode);
+            }
+            if (hasRestart)
+            {
+                return baseLabel + " [要再起動]";
+            }
+            return baseLabel;
+        }
+
         public static bool IsHybridKsChildMissing(DriverStatusSnapshot snap)
         {
             if (snap == null || snap.ResolvedBindingKind != DriverBindingKind.EditionBHybrid) { return false; }
@@ -2281,41 +2332,44 @@ namespace NuddcPanel
                     }
                 }
 
-                using (RegistryKey childRoot = Registry.LocalMachine.OpenSubKey(KsChildEnumSubKey, false))
+                if (snap.FoundPresent)
                 {
-                    if (childRoot != null)
+                    using (RegistryKey childRoot = Registry.LocalMachine.OpenSubKey(KsChildEnumSubKey, false))
                     {
-                        string[] childInstances = childRoot.GetSubKeyNames();
-                        for (int i = 0; i < childInstances.Length; i++)
+                        if (childRoot != null)
                         {
-                            string childId = @"NUDDC_ENUM\VID_20B1&PID_3066&KS\" + childInstances[i];
-                            uint childDevInst;
-                            if (NativeMethods.CM_Locate_DevNodeW(out childDevInst, childId, NativeMethods.CM_LOCATE_DEVNODE_NORMAL) == NativeMethods.CR_SUCCESS)
+                            string[] childInstances = childRoot.GetSubKeyNames();
+                            for (int i = 0; i < childInstances.Length; i++)
                             {
-                                snap.KsChildPresent = true;
-                                uint cStatus;
-                                uint cProblem;
-                                if (NativeMethods.CM_Get_DevNode_Status(out cStatus, out cProblem, childDevInst, 0) == NativeMethods.CR_SUCCESS)
+                                string childId = @"NUDDC_ENUM\VID_20B1&PID_3066&KS\" + childInstances[i];
+                                uint childDevInst;
+                                if (NativeMethods.CM_Locate_DevNodeW(out childDevInst, childId, NativeMethods.CM_LOCATE_DEVNODE_NORMAL) == NativeMethods.CR_SUCCESS)
                                 {
-                                    snap.KsChildProblemCode = ((cStatus & NativeMethods.DN_HAS_PROBLEM) != 0) ? cProblem : 0U;
-                                    if ((cStatus & NativeMethods.DN_NEED_RESTART) != 0 ||
-                                        snap.KsChildProblemCode == NativeMethods.CM_PROB_NEED_RESTART)
+                                    snap.KsChildPresent = true;
+                                    uint cStatus;
+                                    uint cProblem;
+                                    if (NativeMethods.CM_Get_DevNode_Status(out cStatus, out cProblem, childDevInst, 0) == NativeMethods.CR_SUCCESS)
                                     {
-                                        snap.NeedRestart = true;
-                                    }
-                                }
-                                try
-                                {
-                                    using (RegistryKey childKey = childRoot.OpenSubKey(childInstances[i], false))
-                                    {
-                                        if (childKey != null)
+                                        snap.KsChildProblemCode = ((cStatus & NativeMethods.DN_HAS_PROBLEM) != 0) ? cProblem : 0U;
+                                        if ((cStatus & NativeMethods.DN_NEED_RESTART) != 0 ||
+                                            snap.KsChildProblemCode == NativeMethods.CM_PROB_NEED_RESTART)
                                         {
-                                            snap.KsChildService = Convert.ToString(childKey.GetValue("Service") ?? string.Empty);
+                                            snap.NeedRestart = true;
                                         }
                                     }
+                                    try
+                                    {
+                                        using (RegistryKey childKey = childRoot.OpenSubKey(childInstances[i], false))
+                                        {
+                                            if (childKey != null)
+                                            {
+                                                snap.KsChildService = Convert.ToString(childKey.GetValue("Service") ?? string.Empty);
+                                            }
+                                        }
+                                    }
+                                    catch (Exception) { }
+                                    break;
                                 }
-                                catch (Exception) { }
-                                break;
                             }
                         }
                     }
@@ -2389,28 +2443,7 @@ namespace NuddcPanel
                     string.IsNullOrEmpty(snap.Service) ? "none" : snap.Service);
             }
 
-            bool hasRestart = snap.NeedRestart || (snap.ProblemCode == NativeMethods.CM_PROB_NEED_RESTART);
-            bool hasOtherProblem = (snap.ProblemCode != 0U && snap.ProblemCode != NativeMethods.CM_PROB_NEED_RESTART);
-            if (hasOtherProblem && hasRestart)
-            {
-                snap.BindingLabel = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "{0} [Code {1} / 要再起動]",
-                    snap.BindingLabel,
-                    snap.ProblemCode);
-            }
-            else if (hasOtherProblem)
-            {
-                snap.BindingLabel = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "{0} [Code {1}]",
-                    snap.BindingLabel,
-                    snap.ProblemCode);
-            }
-            else if (hasRestart)
-            {
-                snap.BindingLabel = snap.BindingLabel + " [要再起動]";
-            }
+            snap.BindingLabel = AppendPnpStatusSuffix(snap.BindingLabel, snap);
         }
 
         // Explicit StreamReader threads (joined on exit) intentionally kept instead of
@@ -2712,14 +2745,16 @@ namespace NuddcPanel
                     if (ed.IndexOf("Hybrid", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         snap.ResolvedBindingKind = DriverBindingKind.EditionBHybrid;
-                        snap.ResolvedBindingLabel = (ed.IndexOf("CONNECTED", StringComparison.OrdinalIgnoreCase) >= 0)
-                            ? "Hybrid版（ASIO + WASAPI）"
-                            : "Hybrid版（WASAPI未接続）";
+                        snap.ResolvedBindingLabel = AppendPnpStatusSuffix(
+                            (ed.IndexOf("CONNECTED", StringComparison.OrdinalIgnoreCase) >= 0)
+                                ? "Hybrid版（ASIO + WASAPI）"
+                                : "Hybrid版（WASAPI未接続）",
+                            snap.Pnp);
                     }
                     else if (ed.IndexOf("ASIO-Only", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         snap.ResolvedBindingKind = DriverBindingKind.EditionAAsioOnly;
-                        snap.ResolvedBindingLabel = "Direct版（WASAPIなし）";
+                        snap.ResolvedBindingLabel = AppendPnpStatusSuffix("Direct版（WASAPIなし）", snap.Pnp);
                     }
                     break;
                 }
@@ -2897,7 +2932,14 @@ namespace NuddcPanel
                         if (ownerPart.Length > 0)
                         {
                             string ownerTok = FirstToken(ownerPart).TrimEnd(')', ',');
-                            if (ownerTok.Length > 0) { snap.StreamOwner = ownerTok; }
+                            if (ownerTok.Length > 0)
+                            {
+                                snap.StreamOwner = ownerTok;
+                                if (!string.Equals(ownerTok, "ASIO", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    snap.LiveAsioScheduler = string.Empty;
+                                }
+                            }
                         }
                     }
                     break;
@@ -3483,8 +3525,9 @@ namespace NuddcPanel
             string batchText = (batchEff != batchReq)
                 ? string.Format(CultureInfo.InvariantCulture, "{0}x->{1}x", batchReq, batchEff)
                 : string.Format(CultureInfo.InvariantCulture, "{0}x", batchReq);
-            string schedSuffix = (string.Equals(snap.LiveAsioScheduler, "NO-MMCSS", StringComparison.OrdinalIgnoreCase) ||
-                                  string.Equals(snap.LiveAsioScheduler, "MMCSS", StringComparison.OrdinalIgnoreCase))
+            string schedSuffix = (IsAsioStreamRunning(snap) &&
+                                  (string.Equals(snap.LiveAsioScheduler, "NO-MMCSS", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(snap.LiveAsioScheduler, "MMCSS", StringComparison.OrdinalIgnoreCase)))
                 ? (" | Sched=" + snap.LiveAsioScheduler)
                 : string.Empty;
             return string.Format(
@@ -5512,6 +5555,7 @@ namespace NuddcPanel
         internal void InvokeLiveTimerTickForTest() { OnLiveTimerTick(this, EventArgs.Empty); }
         internal SelectableCard CardDriverHybrid { get { return _cardDriverHybrid; } }
         internal SelectableCard CardDriverAsio { get { return _cardDriverAsio; } }
+        internal SelectableCard CardDriverUninstall { get { return _cardDriverUninstall; } }
         internal string CurrentDriverPillText { get { return _txtPillDriver != null ? _txtPillDriver.Text : string.Empty; } }
 
         internal void SetTelemetryEnabledByUserForTest(bool enabled)
@@ -5561,6 +5605,9 @@ namespace NuddcPanel
         public bool IsUnsavedCustomPillVisible { get { return _pillPresetCustom != null && _pillPresetCustom.Visibility == Visibility.Visible; } }
         public string CurrentGuideTitle { get { return _currentGuideHeadingText; } }
         public string CurrentDriverHelperText { get { return _txtDriverHelper != null ? (_txtDriverHelper.Text ?? string.Empty) : string.Empty; } }
+        internal string CurrentStatusBarText { get { return _txtBottomStatus != null ? (_txtBottomStatus.Text ?? string.Empty) : string.Empty; } }
+        internal string CurrentDiagReportText { get { return _diagReportText ?? string.Empty; } }
+        internal void ApplyFinishRefreshForTest(DriverStatusSnapshot snap) { FinishRefreshStatus(snap, true, null, null, true); }
         public string CurrentStreamPillText { get { return _txtPillStream != null ? _txtPillStream.Text : string.Empty; } }
         public string CurrentDropoutPillText { get { return _txtPillDropout != null ? _txtPillDropout.Text : string.Empty; } }
         public string CurrentTuneStatusPillText { get { return _txtPillTuneStatus != null ? _txtPillTuneStatus.Text : string.Empty; } }
@@ -6954,11 +7001,23 @@ namespace NuddcPanel
                     (snap.SampleRateHz > 0) ? (snap.SampleRateHz + " Hz") : "-",
                     snap.AsioBufferDisplay));
             }
-            bool needRestart = (snap != null && snap.Pnp != null &&
-                                (snap.Pnp.NeedRestart || snap.Pnp.ProblemCode == NativeMethods.CM_PROB_NEED_RESTART));
+            bool hasPnpProblem = (snap != null && DriverService.HasPnpErrorProblem(snap.Pnp));
+            bool needRestart = (snap != null && DriverService.HasPnpNeedRestart(snap.Pnp));
             if (!string.IsNullOrEmpty(overrideStatusMessage))
             {
                 SetStatusBarMessage(overrideStatusMessage, overrideStatusBrush ?? UiTheme.GreenText);
+            }
+            else if (hasPnpProblem && needRestart)
+            {
+                SetStatusBarMessage(
+                    string.Format(CultureInfo.InvariantCulture, "ドライバエラー（Code {0} / 要再起動）— 診断・ログを確認してください", snap.Pnp.ProblemCode),
+                    UiTheme.RedText);
+            }
+            else if (hasPnpProblem)
+            {
+                SetStatusBarMessage(
+                    string.Format(CultureInfo.InvariantCulture, "状態を更新しました — {0}", snap.ResolvedBindingLabel),
+                    UiTheme.RedText);
             }
             else if (needRestart)
             {
@@ -6999,8 +7058,8 @@ namespace NuddcPanel
             }
 
             bool hybridKsMissing = DriverService.IsHybridKsChildMissing(snap);
-            bool hasNeedRestart = (snap.Pnp != null && (snap.Pnp.NeedRestart || snap.Pnp.ProblemCode == NativeMethods.CM_PROB_NEED_RESTART));
-            bool hasPnpProblem = (snap.Pnp != null && snap.Pnp.ProblemCode != 0U && snap.Pnp.ProblemCode != NativeMethods.CM_PROB_NEED_RESTART);
+            bool hasNeedRestart = DriverService.HasPnpNeedRestart(snap.Pnp);
+            bool hasPnpProblem = DriverService.HasPnpErrorProblem(snap.Pnp);
             bool customUnresponsive = (!snap.CustomDriverResponding && !string.IsNullOrEmpty(snap.CtlExePath));
 
             // 0. Top Header Version Badge (live installed driver version vs built package)
@@ -7054,7 +7113,13 @@ namespace NuddcPanel
                     }
                     break;
                 case DriverBindingKind.VendorOemDriver:
-                    if (hasNeedRestart)
+                    if (hasPnpProblem)
+                    {
+                        UiTheme.SetPillVisual(_pillDriver, _txtPillDriver,
+                            string.Format(CultureInfo.InvariantCulture, "▲ メーカー/OEMドライバ（エラー Code {0}）", snap.Pnp.ProblemCode),
+                            UiTheme.RedText, UiTheme.RedBg, UiTheme.RedBorder);
+                    }
+                    else if (hasNeedRestart)
                     {
                         UiTheme.SetPillVisual(_pillDriver, _txtPillDriver, "▲ メーカー/OEMドライバ（要再起動）", UiTheme.AmberText, UiTheme.AmberBg, UiTheme.AmberBorder);
                     }
@@ -7064,7 +7129,13 @@ namespace NuddcPanel
                     }
                     break;
                 case DriverBindingKind.WindowsInbox:
-                    if (hasNeedRestart)
+                    if (hasPnpProblem)
+                    {
+                        UiTheme.SetPillVisual(_pillDriver, _txtPillDriver,
+                            string.Format(CultureInfo.InvariantCulture, "▲ Windows標準（エラー Code {0}）", snap.Pnp.ProblemCode),
+                            UiTheme.RedText, UiTheme.RedBg, UiTheme.RedBorder);
+                    }
+                    else if (hasNeedRestart)
                     {
                         UiTheme.SetPillVisual(_pillDriver, _txtPillDriver, "▲ Windows標準（要再起動）", UiTheme.AmberText, UiTheme.AmberBg, UiTheme.AmberBorder);
                     }
@@ -7143,15 +7214,27 @@ namespace NuddcPanel
 
             _cardDriverHybrid.SetActiveState(isHybrid, hybridWarn, hybridBadge);
             _cardDriverAsio.SetActiveState(isAsioOnly, asioWarn, asioBadge);
-            _cardDriverUninstall.SetActiveState(isNonCustom, hasNeedRestart && isNonCustom, isNonCustom ? (hasNeedRestart ? "要再起動" : "標準/既存") : string.Empty);
+            bool nonCustomWarn = isNonCustom && (hasPnpProblem || hasNeedRestart);
+            string nonCustomBadge = !isNonCustom ? string.Empty
+                : (hasPnpProblem ? "エラー" : (hasNeedRestart ? "要再起動" : "標準/既存"));
+            _cardDriverUninstall.SetActiveState(isNonCustom, nonCustomWarn, nonCustomBadge);
 
             bool deviceMissing = (snap.Pnp != null && !snap.Pnp.FoundPresent);
             string nextHelperText = deviceMissing
                 ? "NU-DDC が見つかりません。USB ケーブルの接続を確認してください"
-                : (hasNeedRestart
-                    ? "ドライバ反映に再起動が必要です（Windows を再起動してください）"
-                    : "音楽を止めてから選択（要テスト署名モード・無保証）");
-            SolidColorBrush nextHelperFg = (deviceMissing || hasNeedRestart) ? UiTheme.AmberText : UiTheme.TextMuted;
+                : (hasPnpProblem
+                    ? string.Format(
+                        CultureInfo.InvariantCulture,
+                        hasNeedRestart
+                            ? "ドライバエラー（Code {0} / 要再起動）が発生しています（診断を確認）"
+                            : "ドライバエラー（Code {0}）が発生しています（診断を確認）",
+                        snap.Pnp.ProblemCode)
+                    : (hasNeedRestart
+                        ? "ドライバ反映に再起動が必要です（Windows を再起動してください）"
+                        : "音楽を止めてから選択（要テスト署名モード・無保証）"));
+            SolidColorBrush nextHelperFg = deviceMissing
+                ? UiTheme.AmberText
+                : (hasPnpProblem ? UiTheme.RedText : (hasNeedRestart ? UiTheme.AmberText : UiTheme.TextMuted));
             if (!string.Equals(_txtDriverHelper.Text, nextHelperText, StringComparison.Ordinal)) { _txtDriverHelper.Text = nextHelperText; }
             if (!ReferenceEquals(_txtDriverHelper.Foreground, nextHelperFg)) { _txtDriverHelper.Foreground = nextHelperFg; }
 
@@ -7163,7 +7246,7 @@ namespace NuddcPanel
 
             // 7. Right Card 1: 15 Tuning Controls + Advanced NO-MMCSS + Dynamic Status Pill
             SyncTuningControlsFromSnapshot(snap.Tuning, snap.CustomDriverResponding);
-            SyncNoMmcssRowVisual(snap.NoMmcssDedicatedCore, snap.LiveAsioScheduler, snap.CustomDriverResponding);
+            SyncNoMmcssRowVisual(snap.NoMmcssDedicatedCore, snap.LiveAsioScheduler, DriverService.IsAsioStreamRunning(snap));
             UpdateTuningStatusPill(snap);
 
             if (!snap.CustomDriverResponding)
@@ -7171,9 +7254,16 @@ namespace NuddcPanel
                 _diagReportText =
                     "=== カスタムドライバ未接続 ===" + Environment.NewLine +
                     "[INFO] 現在のドライバ状態: " + snap.ResolvedBindingLabel + Environment.NewLine +
-                    (hasNeedRestart
-                        ? ("[WARN] デバイスが要再起動状態（DN_NEED_RESTART）です。Windows を再起動してドライバ反映を完了してください。" + Environment.NewLine)
-                        : string.Empty) +
+                    (hasPnpProblem
+                        ? (string.Format(
+                               CultureInfo.InvariantCulture,
+                               hasNeedRestart
+                                   ? "[ERR]  デバイスエラー（Code {0}）および要再起動状態（DN_NEED_RESTART）が検出されています。ドライバ状態を確認してください。"
+                                   : "[ERR]  デバイスエラー（Code {0}）が検出されています。テスト署名やドライバ状態を確認してください。",
+                               snap.Pnp.ProblemCode) + Environment.NewLine)
+                        : (hasNeedRestart
+                            ? ("[WARN] デバイスが要再起動状態（DN_NEED_RESTART）です。Windows を再起動してドライバ反映を完了してください。" + Environment.NewLine)
+                            : string.Empty)) +
                     "[INFO] 「詳細診断を実行」「統計」「機能一覧」は Hybrid版 または Direct版 の稼働中に取得できます。";
             }
             else if (!string.IsNullOrEmpty(snap.DiagRaw))
@@ -7317,6 +7407,7 @@ namespace NuddcPanel
         {
             if (_lastStatus == null) { return; }
             SyncTuningControlsFromSnapshot(_lastStatus.Tuning, _lastStatus.CustomDriverResponding);
+            SyncNoMmcssRowFromLastStatus();
             UpdatePresetHighlight(_lastStatus);
             UpdateTuningStatusPill(_lastStatus);
             if (_liveMonitorAutoStoppedByMinimize &&
@@ -8005,7 +8096,7 @@ namespace NuddcPanel
             }
         }
 
-        private void SyncNoMmcssRowVisual(bool enabled, string liveAsioScheduler, bool customDriverResponding)
+        private void SyncNoMmcssRowVisual(bool enabled, string liveAsioScheduler, bool asioStreamRunning)
         {
             if (_togNoMmcss == null || _pillNoMmcss == null || _txtPillNoMmcss == null) { return; }
             bool prevSup = _suppressEvents;
@@ -8018,9 +8109,9 @@ namespace NuddcPanel
             {
                 _suppressEvents = prevSup;
             }
-            bool liveNoMmcss = customDriverResponding &&
+            bool liveNoMmcss = asioStreamRunning &&
                                string.Equals(liveAsioScheduler, "NO-MMCSS", StringComparison.OrdinalIgnoreCase);
-            bool liveMmcss = customDriverResponding &&
+            bool liveMmcss = asioStreamRunning &&
                              string.Equals(liveAsioScheduler, "MMCSS", StringComparison.OrdinalIgnoreCase);
             if (liveNoMmcss)
             {
@@ -8054,8 +8145,8 @@ namespace NuddcPanel
         {
             bool enabled = (_lastStatus != null && _lastStatus.NoMmcssDedicatedCore);
             string liveSched = (_lastStatus != null) ? _lastStatus.LiveAsioScheduler : string.Empty;
-            bool responding = (_lastStatus != null && _lastStatus.CustomDriverResponding);
-            SyncNoMmcssRowVisual(enabled, liveSched, responding);
+            bool asioRunning = DriverService.IsAsioStreamRunning(_lastStatus);
+            SyncNoMmcssRowVisual(enabled, liveSched, asioRunning);
         }
 
         private void OnNoMmcssToggleChanged(SegmentedToggle toggle, string newVal)
@@ -8310,6 +8401,7 @@ namespace NuddcPanel
                         AppendOpLog("[OK] " + title + " を取得しました。");
                         if (string.Equals(subCmd, "diag", StringComparison.OrdinalIgnoreCase))
                         {
+                            _lastStatus.LiveAsioScheduler = string.Empty;
                             DriverService.ParseDiagOutput(res.StdOut, _lastStatus);
                             ApplyStatusToUiCore(_lastStatus, false);
                         }
@@ -10480,7 +10572,22 @@ namespace NuddcPanel
                         {
                             failures.Add("NO-MMCSS opt-in ON with live MMCSS pill mismatch at " + dpiLabels[d] + ": '" + mw.CurrentNoMmcssPillText + "'");
                         }
-                        // Verify DN_NEED_RESTART helper & pill layout stays zero-overflow at every DPI
+                        // [2B] Idle SHM_MAPPED (READY) and WASAPI active must NOT show ON（現在MMCSS）
+                        nmLiveSnap.StreamState = "READY";
+                        nmLiveSnap.StreamOwner = "NONE";
+                        mw.ApplyStatusToUi(nmLiveSnap);
+                        if (mw.CurrentNoMmcssPillText != "ON（次回ASIO反映）")
+                        {
+                            failures.Add("Idle SHM_MAPPED READY should show ON（次回ASIO反映） at " + dpiLabels[d] + ", got: '" + mw.CurrentNoMmcssPillText + "'");
+                        }
+                        nmLiveSnap.StreamState = "RUNNING";
+                        nmLiveSnap.StreamOwner = "WASAPI";
+                        mw.ApplyStatusToUi(nmLiveSnap);
+                        if (mw.CurrentNoMmcssPillText != "ON（次回ASIO反映）")
+                        {
+                            failures.Add("WASAPI active with stale/SHM MMCSS should show ON（次回ASIO反映） at " + dpiLabels[d] + ", got: '" + mw.CurrentNoMmcssPillText + "'");
+                        }
+                        // Verify DN_NEED_RESTART and combined Code 52 + DN_NEED_RESTART layout stay zero-overflow at every DPI
                         DriverStatusSnapshot restartDpiSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
                         restartDpiSnap.Pnp.NeedRestart = true;
                         mw.ApplyStatusToUi(restartDpiSnap);
@@ -10494,6 +10601,20 @@ namespace NuddcPanel
                             root.DesiredSize.Height > avail.Height + 2.0)
                         {
                             failures.Add("NeedRestart UI layout/guidance check failed at " + dpiLabels[d] + ": pill='" + mw.CurrentDriverPillText + "', badge='" + mw.CardDriverHybrid.BadgeText + "'");
+                        }
+                        restartDpiSnap.CustomDriverResponding = false;
+                        restartDpiSnap.Pnp.ProblemCode = 52U;
+                        mw.ApplyStatusToUi(restartDpiSnap);
+                        root.Measure(avail);
+                        root.Arrange(new Rect(0, 0, avail.Width, avail.Height));
+                        root.UpdateLayout();
+                        if (mw.CurrentDriverPillText != "▲ Hybrid版（エラー Code 52）" ||
+                            mw.CardDriverHybrid.BadgeText != "エラー" ||
+                            mw.CurrentDriverHelperText.IndexOf("Code 52", StringComparison.Ordinal) < 0 ||
+                            root.DesiredSize.Width > avail.Width + 2.0 ||
+                            root.DesiredSize.Height > avail.Height + 2.0)
+                        {
+                            failures.Add("Combined Code 52 + NeedRestart layout/guidance failed at " + dpiLabels[d] + ": pill='" + mw.CurrentDriverPillText + "', helper='" + mw.CurrentDriverHelperText + "'");
                         }
                         mw.ShowGuideByKey("no-mmcss");
                         if (mw.CurrentGuideTitle.IndexOf("隔離コア限定 NO-MMCSS", StringComparison.Ordinal) < 0)
@@ -11196,6 +11317,55 @@ namespace NuddcPanel
                     failures.Add("BuildTechnicalSummaryLine should omit Sched= when idle (got '" + techIdleSched + "').");
                 }
 
+                // [2A/2B] Verify ParseTuneHeader clears stale LiveAsioScheduler when Owner != ASIO, and BuildTechnicalSummaryLine gates Sched= on ASIO RUNNING
+                schedSnap.LiveAsioScheduler = "NO-MMCSS";
+                schedSnap.StreamState = "READY";
+                schedSnap.StreamOwner = "ASIO";
+                if (DriverService.BuildTechnicalSummaryLine(schedSnap).IndexOf("Sched=", StringComparison.Ordinal) >= 0)
+                {
+                    failures.Add("BuildTechnicalSummaryLine must omit Sched= when ASIO is READY/stopped.");
+                }
+                schedSnap.StreamState = "RUNNING";
+                schedSnap.StreamOwner = "WASAPI";
+                if (DriverService.BuildTechnicalSummaryLine(schedSnap).IndexOf("Sched=", StringComparison.Ordinal) >= 0)
+                {
+                    failures.Add("BuildTechnicalSummaryLine must omit Sched= when WASAPI owns the stream.");
+                }
+                schedSnap.StreamOwner = "ASIO";
+                schedSnap.LiveAsioScheduler = "NO-MMCSS";
+                DriverService.ParseTuneHeader("=== Applied Live Tuning (48000 Hz, Owner: ASIO) ===\n", schedSnap);
+                if (schedSnap.LiveAsioScheduler != "NO-MMCSS")
+                {
+                    failures.Add("ParseTuneHeader should preserve LiveAsioScheduler when Owner stays ASIO.");
+                }
+                DriverService.ParseTuneHeader("=== Applied Live Tuning (0 Hz, Owner: NONE) ===\n", schedSnap);
+                if (!string.IsNullOrEmpty(schedSnap.LiveAsioScheduler) || schedSnap.StreamOwner != "NONE")
+                {
+                    failures.Add("ParseTuneHeader failed to clear stale LiveAsioScheduler on Owner: NONE (got '" + schedSnap.LiveAsioScheduler + "').");
+                }
+                schedSnap.LiveAsioScheduler = "NO-MMCSS";
+                DriverService.ParseTuneHeader("=== Applied Preset: ultra-quiet (48000 Hz, Owner: WASAPI) ===\n", schedSnap);
+                if (!string.IsNullOrEmpty(schedSnap.LiveAsioScheduler) || schedSnap.StreamOwner != "WASAPI")
+                {
+                    failures.Add("ParseTuneHeader failed to clear stale LiveAsioScheduler on Owner: WASAPI (got '" + schedSnap.LiveAsioScheduler + "').");
+                }
+
+                // [3C] ParseCapsOutput must preserve PnP [要再起動] / [Code X / 要再起動] suffix when present
+                DriverStatusSnapshot capsRestartSnap = new DriverStatusSnapshot();
+                capsRestartSnap.Pnp.FoundPresent = true;
+                capsRestartSnap.Pnp.NeedRestart = true;
+                DriverService.ParseCapsOutput("Edition     : Hybrid (ASIO + WASAPI | KS Child: CONNECTED)\n", capsRestartSnap);
+                if (capsRestartSnap.ResolvedBindingLabel != "Hybrid版（ASIO + WASAPI） [要再起動]")
+                {
+                    failures.Add("ParseCapsOutput dropped [要再起動] suffix (got '" + capsRestartSnap.ResolvedBindingLabel + "').");
+                }
+                capsRestartSnap.Pnp.ProblemCode = 10U;
+                DriverService.ParseCapsOutput("Edition     : ASIO-Only\n", capsRestartSnap);
+                if (capsRestartSnap.ResolvedBindingLabel != "Direct版（WASAPIなし） [Code 10 / 要再起動]")
+                {
+                    failures.Add("ParseCapsOutput dropped [Code 10 / 要再起動] suffix (got '" + capsRestartSnap.ResolvedBindingLabel + "').");
+                }
+
                 // Verify DN_NEED_RESTART (0x100) and CM_PROB_NEED_RESTART (14) propagation in ApplyDevNodeStatus / ClassifyPnpSnapshot
                 PnpDeviceSnapshot pnpRestartFlag = new PnpDeviceSnapshot { FoundPresent = true, Service = "nuddc_drv", EnableWasapiChild = 0 };
                 DriverService.ApplyDevNodeStatus(pnpRestartFlag, NativeMethods.DN_NEED_RESTART, 0U);
@@ -11605,6 +11775,51 @@ namespace NuddcPanel
                     {
                         failures.Add("DN_NEED_RESTART on OEM driver misrendered pill: '" + mw.CurrentDriverPillText + "'");
                     }
+                    // (e3) [3A/3B] Code 52 + DN_NEED_RESTART never masked in status bar/helper/pill; unplugged (!FoundPresent) never fires DN_NEED_RESTART
+                    DriverStatusSnapshot directCode52AndRestart = BuildSyntheticAsioOnlySnapshot(ctlExe);
+                    directCode52AndRestart.CustomDriverResponding = false;
+                    directCode52AndRestart.Pnp.ProblemCode = 52U;
+                    directCode52AndRestart.Pnp.NeedRestart = true;
+                    DriverService.ClassifyPnpSnapshot(directCode52AndRestart.Pnp);
+                    directCode52AndRestart.ResolvedBindingLabel = directCode52AndRestart.Pnp.BindingLabel;
+                    mw.ApplyFinishRefreshForTest(directCode52AndRestart);
+                    if (mw.CurrentDriverPillText != "▲ Direct版（エラー Code 52）" ||
+                        mw.CardDriverAsio.BadgeText != "エラー" ||
+                        mw.CurrentDriverHelperText.IndexOf("Code 52", StringComparison.Ordinal) < 0 ||
+                        mw.CurrentStatusBarText.IndexOf("Code 52", StringComparison.Ordinal) < 0 ||
+                        mw.CurrentDiagReportText.IndexOf("Code 52", StringComparison.Ordinal) < 0)
+                    {
+                        failures.Add("Code 52 + DN_NEED_RESTART masked real error (pill='" + mw.CurrentDriverPillText + "', helper='" + mw.CurrentDriverHelperText + "', status='" + mw.CurrentStatusBarText + "').");
+                    }
+                    DriverStatusSnapshot oemCode10AndRestart = BuildSyntheticVendorOemSnapshot(ctlExe);
+                    oemCode10AndRestart.Pnp.ProblemCode = 10U;
+                    oemCode10AndRestart.Pnp.NeedRestart = true;
+                    mw.ApplyStatusToUi(oemCode10AndRestart);
+                    if (mw.CurrentDriverPillText != "▲ メーカー/OEMドライバ（エラー Code 10）" ||
+                        mw.CardDriverUninstall.BadgeText != "エラー")
+                    {
+                        failures.Add("Code 10 + DN_NEED_RESTART on OEM masked error: '" + mw.CurrentDriverPillText + "' / '" + mw.CardDriverUninstall.BadgeText + "'");
+                    }
+                    DriverStatusSnapshot unpluggedGhostRestart = BuildSyntheticNotConnectedSnapshot(ctlExe);
+                    unpluggedGhostRestart.Pnp.NeedRestart = true;
+                    unpluggedGhostRestart.Pnp.KsChildProblemCode = NativeMethods.CM_PROB_NEED_RESTART;
+                    mw.ApplyFinishRefreshForTest(unpluggedGhostRestart);
+                    if (mw.CurrentDriverPillText != "● 未接続" ||
+                        mw.CurrentDriverHelperText.IndexOf("見つかりません", StringComparison.Ordinal) < 0 ||
+                        mw.CurrentStatusBarText.IndexOf("DN_NEED_RESTART", StringComparison.Ordinal) >= 0 ||
+                        mw.CurrentDiagReportText.IndexOf("DN_NEED_RESTART", StringComparison.Ordinal) >= 0)
+                    {
+                        failures.Add("Unplugged (!FoundPresent) ghost NeedRestart leaked into status/diag (status='" + mw.CurrentStatusBarText + "').");
+                    }
+                    DriverStatusSnapshot ksCode14Only = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", false);
+                    ksCode14Only.Pnp.KsChildProblemCode = NativeMethods.CM_PROB_NEED_RESTART;
+                    mw.ApplyFinishRefreshForTest(ksCode14Only);
+                    if (mw.CurrentDriverPillText != "▲ Hybrid版（要再起動）" ||
+                        mw.CardDriverHybrid.BadgeText != "要再起動" ||
+                        mw.CurrentStatusBarText.IndexOf("DN_NEED_RESTART", StringComparison.Ordinal) < 0)
+                    {
+                        failures.Add("KS child CM_PROB_NEED_RESTART (14) did not trigger NeedRestart guidance (pill='" + mw.CurrentDriverPillText + "', status='" + mw.CurrentStatusBarText + "').");
+                    }
                     mw.ApplyStatusToUi(snap);
 
                     // (f) Headless CompleteLiveMonitorStart on active DiagnosticsWindow starts cleanly without spawning ctl, and Stop clears TelemetryMode
@@ -11879,17 +12094,39 @@ namespace NuddcPanel
                     failures.Add("DiagnosticsWindow.UpdateLiveMonitorVisual OFF+idle transition failed.");
                 }
 
-                // 9. RefreshTuningVisualsFromLastStatus syncs DiagnosticsWindow quiet snapshot banner immediately
+                // 9. RefreshTuningVisualsFromLastStatus syncs DiagnosticsWindow quiet snapshot banner AND NO-MMCSS pill immediately
+                tickSnap.NoMmcssDedicatedCore = true;
+                tickSnap.LiveAsioScheduler = "NO-MMCSS";
+                mw.ApplyStatusToUi(tickSnap);
+                if (mw.CurrentNoMmcssPillText != "● NO-MMCSS 稼働中" ||
+                    dw.LiveStripText.IndexOf("Sched=NO-MMCSS", StringComparison.Ordinal) < 0)
+                {
+                    failures.Add("Setup for RefreshTuningVisualsFromLastStatus NO-MMCSS live check failed (pill='" + mw.CurrentNoMmcssPillText + "', strip='" + dw.LiveStripText + "').");
+                }
                 tickSnap.Tuning.SimdMode = "no-simd-nt";
                 tickSnap.Tuning.BatchMultiplier = 4;
                 tickSnap.Tuning.BatchMultiplierEff = 4;
+                DriverService.ParseTuneHeader("=== Applied Live Tuning (0 Hz, Owner: NONE) ===\n", tickSnap);
                 mw.RefreshTuningVisualsFromLastStatus();
                 if (mw.SelectedSimdComboValue != "no-simd-nt" || mw.SelectedBatchComboValue != "4" ||
+                    mw.CurrentNoMmcssPillText != "ON（次回ASIO反映）" ||
                     dw.LiveStripText.IndexOf("静粛スナップショット", StringComparison.Ordinal) < 0 ||
                     dw.LiveStripText.IndexOf("SIMD=no-simd-nt", StringComparison.Ordinal) < 0 ||
-                    dw.LiveStripText.IndexOf("Batch=4x", StringComparison.Ordinal) < 0)
+                    dw.LiveStripText.IndexOf("Batch=4x", StringComparison.Ordinal) < 0 ||
+                    dw.LiveStripText.IndexOf("Sched=", StringComparison.Ordinal) >= 0)
                 {
-                    failures.Add("RefreshTuningVisualsFromLastStatus failed to sync DiagnosticsWindow quiet snapshot banner (got '" + dw.LiveStripText + "').");
+                    failures.Add("RefreshTuningVisualsFromLastStatus failed to sync DiagnosticsWindow/NO-MMCSS pill (pill='" + mw.CurrentNoMmcssPillText + "', strip='" + dw.LiveStripText + "').");
+                }
+                // [2C] Legacy diag (no scheduler lines) after clearing LiveAsioScheduler must NOT resurrect stale NO-MMCSS
+                tickSnap.StreamState = "RUNNING";
+                tickSnap.StreamOwner = "ASIO";
+                tickSnap.LiveAsioScheduler = string.Empty;
+                DriverService.ParseDiagOutput("[OK]   No tuning parameters clamped.\nOverall: HEALTHY (0 errors, 0 warnings)\n", tickSnap);
+                mw.ApplyStatusToUi(tickSnap);
+                if (mw.CurrentNoMmcssPillText != "ON（次回ASIO反映）" ||
+                    dw.LiveStripText.IndexOf("Sched=", StringComparison.Ordinal) >= 0)
+                {
+                    failures.Add("Legacy diag without scheduler line retained stale LiveAsioScheduler (pill='" + mw.CurrentNoMmcssPillText + "').");
                 }
             }
             finally

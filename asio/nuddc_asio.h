@@ -347,40 +347,57 @@ private:
     void      SetErrorText(const char* msg) noexcept;
     void      SetErrorMessage(const char* fmt, ...) noexcept;
 
-    // Pure non-atomic POD block (strictly after IASIO vptr, strictly before std::atomic
-    // and RAII subobjects). Zero-initialized in one cold ZeroBytesNoSimd() call inside
-    // NuddcAsioDriver::NuddcAsioDriver() (zero UB, zero double-zeroing).
-    // Strict lock order: m_lifecycleLock -> m_shmLock.
-    // RunLoop, getSamplePosition, getLatencies, and outputReady NEVER acquire m_lifecycleLock.
-    mutable CRITICAL_SECTION m_lifecycleLock;
-    HANDLE                   m_hDevice;
-    HANDLE                   m_hNotifyEvent;
-    HANDLE                   m_hIoCancelEvent;
-    uint32_t                 m_supportedRatesMask;
-    bool                     m_streamOpened;
-    bool                     m_buffersCreated;
-    bool                     m_needsFormatReapply;
-    bool                     m_hostFollowedPreferredBuf;
-    uint32_t                 m_lastRateResetReqTargetBuf;
-    HANDLE                   m_hPanelWatcherThread;
-    HANDLE                   m_hPanelWatcherCancelEvent;
-    int32_t*                 m_channelBuffers[2][2];
-    ASIOCallbacks            m_callbacks;
-    bool                     m_useTimeInfo;
+    // Pure non-atomic POD state encapsulated in two trivial standard-layout structs
+    // strictly after IASIO vptr and strictly before std::atomic/RAII subobjects
+    // (zero vptr padding waste, zero x86 trailing gap, zero polymorphic offsetof,
+    // zero C++17 subobject pointer-provenance UB).
+    // Strict lock order: m_lc.lifecycleLock -> m_shm.shmLock.
+    // RunLoop, getSamplePosition, getLatencies, and outputReady NEVER acquire m_lc.lifecycleLock.
+    struct LifecyclePod {
+        mutable CRITICAL_SECTION lifecycleLock;
+        HANDLE                   hDevice;
+        HANDLE                   hNotifyEvent;
+        HANDLE                   hIoCancelEvent;
+        uint32_t                 supportedRatesMask;
+        bool                     streamOpened;
+        bool                     buffersCreated;
+        bool                     needsFormatReapply;
+        bool                     hostFollowedPreferredBuf;
+        uint32_t                 lastRateResetReqTargetBuf;
+        HANDLE                   hPanelWatcherThread;
+        HANDLE                   hPanelWatcherCancelEvent;
+        int32_t*                 channelBuffers[2][2];
+        ASIOCallbacks            callbacks;
+        bool                     useTimeInfo;
+    };
 
     // Shared memory view mapped by IOCTL_NUDDC_OPEN_STREAM (unmapped in EvtFileCleanup).
-    // m_shmLock guards m_shmHeader mapping lifetime between concurrent getSamplePosition()
+    // m_shm.shmLock guards m_shm.shmHeader mapping lifetime between concurrent getSamplePosition()
     // shared readers and disposeBuffers()/Shutdown() exclusive teardown (never held across
     // m_workerThread.Stop(), eliminating any deadlock with audio callback queries).
     // Isolated on its own 64B cache line (SRWLOCK_INIT == 0, covered by ZeroBytesNoSimd).
-    alignas(64) mutable SRWLOCK m_shmLock;
-    uint8_t*                    m_shmBase;
-    NUDDC_SHM_HEADER*           m_shmHeader;
-    int32_t*                    m_ringBase;
-    uint32_t                    m_ringCapacityFrames;
-    size_t                      m_shmTotalBytes;
-    size_t                      m_shmLockedBytes;
-    size_t                      m_shmTouchedBytes;
+    struct alignas(64) ShmPod {
+        mutable SRWLOCK   shmLock;
+        uint8_t*          shmBase;
+        NUDDC_SHM_HEADER* shmHeader;
+        int32_t*          ringBase;
+        uint32_t          ringCapacityFrames;
+        size_t            shmTotalBytes;
+        size_t            shmLockedBytes;
+        size_t            shmTouchedBytes;
+    };
+
+    static_assert(std::is_trivial_v<LifecyclePod> && std::is_standard_layout_v<LifecyclePod>,
+                  "NuddcAsioDriver::LifecyclePod must remain trivial standard-layout POD");
+    static_assert(std::is_trivial_v<ShmPod> && std::is_standard_layout_v<ShmPod>,
+                  "NuddcAsioDriver::ShmPod must remain trivial standard-layout POD");
+    static_assert(alignof(ShmPod) == 64U,
+                  "NuddcAsioDriver::ShmPod must be 64B cache-line aligned");
+    static_assert(sizeof(SRWLOCK) == sizeof(void*),
+                  "SRWLOCK must be a single pointer (SRWLOCK_INIT == 0)");
+
+    LifecyclePod m_lc;
+    ShmPod       m_shm;
 
     // All std::atomic<T> members placed strictly AFTER the pure POD block so
     // ZeroBytesNoSimd() never touches any std::atomic; isolated on a dedicated 64B line.
