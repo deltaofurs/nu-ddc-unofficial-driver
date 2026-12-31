@@ -64,7 +64,7 @@ static VOID     NuddcKsSignalNotifyEventsCallback(_In_ PVOID Context, _In_ PVOID
 static __forceinline BOOLEAN
 NuddcKsValidateHandleLocked(
     _In_ const NUDDC_KS_STATE* Ks,
-    _In_ PVOID StreamHandle
+    _In_opt_ PVOID StreamHandle
 )
 {
     if (!Ks->StreamOpen || Ks->StreamToken == 0U || StreamHandle == NULL) {
@@ -93,6 +93,31 @@ typedef struct _NUDDC_KS_POS_SNAP_COPY {
     uint8_t  IsRunning;
     uint8_t  FrameStrideBytes;
 } NUDDC_KS_POS_SNAP_COPY, *PNUDDC_KS_POS_SNAP_COPY;
+
+/* Direct PosSnap copy while caller holds LockLine.SpinLock (zero retry loop, C6101 clean) */
+static __forceinline void
+NuddcKsCopyPosSnapLocked(
+    _In_  const NUDDC_HOT_RUNTIME* Hot,
+    _Out_ PNUDDC_KS_POS_SNAP_COPY OutSnap
+)
+{
+    const NUDDC_KS_POS_SNAPSHOT* snap = &Hot->PosSnap;
+
+    OutSnap->StreamToken           = snap->StreamToken;
+    OutSnap->CompletedFrames       = snap->CompletedFrames;
+    OutSnap->CompletedPackets      = snap->CompletedPackets;
+    OutSnap->LastCompletedQpcTicks = snap->LastCompletedQpcTicks;
+    OutSnap->PlayRingCursorFrames  = snap->PlayRingCursorFrames;
+    OutSnap->WriteRingCursorFrames = snap->WriteRingCursorFrames;
+    OutSnap->BufferFrames          = snap->BufferFrames;
+    OutSnap->PacketFrames          = snap->PacketFrames;
+    OutSnap->ResetEpoch            = snap->ResetEpoch;
+    OutSnap->StreamOpen            = snap->StreamOpen;
+    OutSnap->BufferAttached        = snap->BufferAttached;
+    OutSnap->NotificationCount     = snap->NotificationCount;
+    OutSnap->IsRunning             = snap->IsRunning;
+    OutSnap->FrameStrideBytes      = snap->FrameStrideBytes;
+}
 
 /*
  * Lock-free seqlock reader for 64B PosSnap (hot GetPosition & SetWritePacket).
@@ -196,6 +221,7 @@ NuddcKsPublishPosSnapLocked(
  *
  * Called ONLY on Open / Attach / Detach / STOP(Reset) / Close -- NEVER on PAUSE!
  */
+_IRQL_requires_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcKsResetPositionsLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
@@ -222,6 +248,7 @@ NuddcKsResetPositionsLocked(
  * Bug Check 0xD1 (executing pageable code at DISPATCH_LEVEL under Driver Verifier).
  */
 /* Shared locked cleanup of WaveRT buffer descriptors + position reset + PosSnap publish */
+_IRQL_requires_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcKsClearBufferAndResetLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
@@ -247,11 +274,12 @@ NuddcKsClearBufferAndResetLocked(
 #define NUDDC_KS_RESET_CLEAR_BUF   1U
 #define NUDDC_KS_RESET_OPEN_STREAM 2U
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcKsResetStateWithLock(
-    _In_      PNUDDC_DEVICE_CONTEXT DevCtx,
-    _In_      uint8_t Mode,
-    _Out_opt_ PVOID* OutStreamHandle
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ uint8_t Mode,
+    _Outptr_opt_result_maybenull_ PVOID* OutStreamHandle
 )
 {
     PNUDDC_HOT_RUNTIME hot = DevCtx->Hot;
@@ -281,6 +309,7 @@ NuddcKsResetStateWithLock(
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcKsAttachBufferLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -309,6 +338,7 @@ NuddcKsAttachBufferLocked(
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) uint32_t
 NuddcKsCloseStreamLocked(
     _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -324,7 +354,7 @@ NuddcKsCloseStreamLocked(
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
     for (i = 0U; i < DevCtx->Ks.NotifyEventCount && i < NUDDC_KS_MAX_NOTIFY_EVENTS; ++i) {
-        if (DevCtx->Ks.NotifyEvents[i] != NULL) {
+        if (DevCtx->Ks.NotifyEvents[i] != NULL && derefCount < NUDDC_KS_MAX_NOTIFY_EVENTS) {
             EventsToDeref[derefCount++] = DevCtx->Ks.NotifyEvents[i];
             DevCtx->Ks.NotifyEvents[i]  = NULL;
         }
@@ -556,13 +586,13 @@ FailInit:
  * Helper: Signal All Registered WaveRT Notification Events Safely
  * ========================================================================= */
 
+_Use_decl_annotations_
 __declspec(noinline) void
 NuddcCaptureWaveRtEventsLocked(
-    _In_    PNUDDC_KS_STATE Ks,
-    _Inout_ NUDDC_WAVERT_EVENT_PACK* Pack
+    PNUDDC_KS_STATE Ks,
+    NUDDC_WAVERT_EVENT_PACK* Pack
 )
 {
-    PKEVENT* dst   = &Pack->E0;
     uint32_t limit = Ks->NotifyEventCount;
     uint32_t i;
 
@@ -573,31 +603,55 @@ NuddcCaptureWaveRtEventsLocked(
         PKEVENT ev = Ks->NotifyEvents[i];
         if (ev != NULL && Pack->Count < NUDDC_KS_MAX_NOTIFY_EVENTS) {
             ObReferenceObject(ev);
-            dst[Pack->Count++] = ev;
+            switch (Pack->Count) {
+            case 0U: Pack->E0 = ev; break;
+            case 1U: Pack->E1 = ev; break;
+            case 2U: Pack->E2 = ev; break;
+            case 3U: Pack->E3 = ev; break;
+            case 4U: Pack->E4 = ev; break;
+            case 5U: Pack->E5 = ev; break;
+            case 6U: Pack->E6 = ev; break;
+            case 7U: Pack->E7 = ev; break;
+            default: break;
+            }
+            Pack->Count++;
         }
     }
 }
 
+_Use_decl_annotations_
 __declspec(noinline) void
 NuddcSignalWaveRtEventPack(
-    _In_ const NUDDC_WAVERT_EVENT_PACK* Pack
+    const NUDDC_WAVERT_EVENT_PACK* Pack
 )
 {
-    const PKEVENT* src = &Pack->E0;
-    uint32_t       cnt = Pack->Count;
-    uint32_t       i;
+    uint32_t cnt = Pack->Count;
+    uint32_t i;
 
     if (cnt > NUDDC_KS_MAX_NOTIFY_EVENTS) {
         cnt = NUDDC_KS_MAX_NOTIFY_EVENTS;
     }
     for (i = 0U; i < cnt; ++i) {
-        if (src[i] != NULL) {
-            KeSetEvent(src[i], IO_NO_INCREMENT, FALSE);
-            ObDereferenceObjectDeferDelete(src[i]);
+        PKEVENT ev = NULL;
+        switch (i) {
+        case 0U: ev = Pack->E0; break;
+        case 1U: ev = Pack->E1; break;
+        case 2U: ev = Pack->E2; break;
+        case 3U: ev = Pack->E3; break;
+        case 4U: ev = Pack->E4; break;
+        case 5U: ev = Pack->E5; break;
+        case 6U: ev = Pack->E6; break;
+        case 7U: ev = Pack->E7; break;
+        default: break;
+        }
+        if (ev != NULL) {
+            KeSetEvent(ev, IO_NO_INCREMENT, FALSE);
+            ObDereferenceObjectDeferDelete(ev);
         }
     }
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcKsSignalNotifyEventsInternal(
     _In_     PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -651,11 +705,15 @@ NuddcKsQueryCaps(
 
     PAGED_CODE();
 
-    if (devCtx == NULL || OutCaps == NULL) {
+    if (OutCaps == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
 
     RtlZeroMemory(OutCaps, sizeof(*OutCaps));
+
+    if (devCtx == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     NuddcAcquireControlLock(devCtx);
 
@@ -722,10 +780,13 @@ NuddcKsOpenWaveRtStream(
 
     PAGED_CODE();
 
-    if (devCtx == NULL || OutStreamHandle == NULL) {
+    if (OutStreamHandle == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     *OutStreamHandle = NULL;
+    if (devCtx == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     NuddcAcquireControlLock(devCtx);
 
@@ -876,6 +937,7 @@ NuddcKsDetachWaveRtBuffer(
     NuddcReleaseControlLock(devCtx);
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) NTSTATUS
 NuddcKsUpdateNotifyEvent(
     _In_ PVOID Context,
@@ -1225,8 +1287,10 @@ NuddcKsCloseWaveRtStream(
 
     NuddcReleaseControlLock(devCtx);
 
-    for (i = 0U; i < derefCount; ++i) {
-        ObDereferenceObjectDeferDelete(eventsToDeref[i]);
+    for (i = 0U; i < derefCount && i < NUDDC_KS_MAX_NOTIFY_EVENTS; ++i) {
+        if (eventsToDeref[i] != NULL) {
+            ObDereferenceObjectDeferDelete(eventsToDeref[i]);
+        }
     }
 }
 
@@ -1241,6 +1305,7 @@ NuddcKsZeroPositionCold(
 }
 
 /* Outlined SpinLock snapshot fallback (PosSnap is always kept in sync under SpinLock) */
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcKsReadPosSnapLockedCold(
     _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -1250,7 +1315,7 @@ NuddcKsReadPosSnapLockedCold(
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&DevCtx->Hot->LockLine.SpinLock, &oldIrql);
-    (void)NuddcKsReadPosSnapLockFree(DevCtx->Hot, OutSnap);
+    NuddcKsCopyPosSnapLocked(DevCtx->Hot, OutSnap);
     KeReleaseSpinLock(&DevCtx->Hot->LockLine.SpinLock, oldIrql);
 }
 
@@ -1271,7 +1336,11 @@ NuddcKsGetPosition(
     PNUDDC_DEVICE_CONTEXT  devCtx = (PNUDDC_DEVICE_CONTEXT)Context;
     NUDDC_KS_POS_SNAP_COPY snap;
 
-    if (devCtx == NULL || OutPosition == NULL) {
+    if (OutPosition == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (devCtx == NULL) {
+        NuddcKsZeroPositionCold(OutPosition);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1311,6 +1380,7 @@ NuddcKsGetPosition(
  * Shared 0-DIV WaveRT SetWritePacket validation & packed-state builder (stride strictly in {4, 6, 8}).
  * Deduplicates fast path and SpinLock fallback while eliminating hardware `div` from hot audio path.
  */
+_Success_(return >= 0)
 static __declspec(noinline) NTSTATUS
 NuddcKsValidateAndPackWritePacket(
     _In_  const NUDDC_KS_POS_SNAP_COPY* Snap,
@@ -1397,6 +1467,7 @@ NuddcKsCheckWriteStateVal(
 }
 
 /* Outlined SpinLock fallback for NuddcKsSetWritePacket (non-paged .text) */
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) NTSTATUS
 NuddcKsSetWritePacketFallbackCold(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -1420,7 +1491,7 @@ NuddcKsSetWritePacketFallbackCold(
         goto FallbackExit;
     }
 
-    (void)NuddcKsReadPosSnapLockFree(hot, &snap);
+    NuddcKsCopyPosSnapLocked(hot, &snap);
 
     status = NuddcKsValidateAndPackWritePacket(
         &snap,

@@ -92,16 +92,19 @@ target_compile_definitions(nuddc_asio
         NOMINMAX
         _WIN32_WINNT=0x0A00
         NTDDI_VERSION=0x0A000008
+        NUDDC_ASIO_DLL_BUILD=1
 )
 
 if(MSVC)
     # Remove default /EHsc in this directory scope (ASIO DLL uses zero C++ exceptions
     # and zero STL containers; avoids emitting __CxxFrameHandler4 / VCRUNTIME140_1.dll).
     string(REGEX REPLACE "/EH[a-zA-Z0-9_-]*" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-    # Strip default /O2 /O1 from per-config CXX flags in this directory scope so per-TU
-    # /O1 (cold COM TUs) vs /O2 (hot RT/SIMD TUs) never triggers MSVC D9025 warnings.
+    # Strip default /O2 /O1 and /Ob* from per-config CXX flags in this directory scope so per-TU
+    # /O1 /Ob2 (cold COM TUs) vs /O2 /Ob2 (hot RT/SIMD TUs) never triggers MSVC D9025 warnings
+    # and /Ob1 can never combine with /GL (which breaks std::_Atomic_* inlining across LTCG).
     foreach(_nuddc_cfg RELEASE RELWITHDEBINFO MINSIZEREL)
         string(REGEX REPLACE "(^| )/O[12dx]( |$)" " " CMAKE_CXX_FLAGS_${_nuddc_cfg} "${CMAKE_CXX_FLAGS_${_nuddc_cfg}}")
+        string(REGEX REPLACE "(^| )/Ob[0123]( |$)" " " CMAKE_CXX_FLAGS_${_nuddc_cfg} "${CMAKE_CXX_FLAGS_${_nuddc_cfg}}")
     endforeach()
 
     # All non-AVX2 translation units use MSVC default SSE2 baseline (both x64 and x86)
@@ -123,29 +126,29 @@ if(MSVC)
             $<$<CONFIG:Release>:/Zi>
     )
 
-    # Cold COM / lifecycle TUs: /O1 size optimization (+ /GL in Release); outputReady()
-    # overrides locally with #pragma optimize("t", on).
+    # Cold COM / lifecycle TUs: /O1 /Ob2 size optimization (+ /GL in Release; NEVER /Ob1 + /GL).
+    # Hot getSamplePosition() / outputReady() override locally with #pragma optimize("t", on).
     set_source_files_properties(${NUDDC_ASIO_COLD_COM_SOURCES}
         PROPERTIES
-            COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:/O1>;$<$<CONFIG:Release>:/GL>"
+            COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:/O1>;$<$<NOT:$<CONFIG:Debug>>:/Ob2>;$<$<CONFIG:Release>:/GL>"
     )
 
-    # Hot real-time worker & SSE2/0-SIMD interleave TUs: strict /O2 speed (+ /GL in Release).
+    # Hot real-time worker & SSE2/0-SIMD interleave TUs: strict /O2 /Ob2 speed (+ /GL in Release).
     set_source_files_properties(${NUDDC_ASIO_HOT_BASELINE_SOURCES}
         PROPERTIES
-            COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:/O2>;$<$<CONFIG:Release>:/GL>"
+            COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:/O2>;$<$<NOT:$<CONFIG:Debug>>:/Ob2>;$<$<CONFIG:Release>:/GL>"
     )
 
-    # Enable AVX2 + /O2 code generation ONLY for the dedicated AVX2 interleave kernel TU
+    # Enable AVX2 + /O2 /Ob2 code generation ONLY for the dedicated AVX2 interleave kernel TU
     # (strictly WITHOUT /GL so LTCG links it as isolated native COFF).
     set_source_files_properties(interleave_avx2.cpp
         PROPERTIES
-            COMPILE_OPTIONS "/arch:AVX2;$<$<NOT:$<CONFIG:Debug>>:/O2>"
+            COMPILE_OPTIONS "/arch:AVX2;$<$<NOT:$<CONFIG:Debug>>:/O2>;$<$<NOT:$<CONFIG:Debug>>:/Ob2>"
     )
 
     target_link_options(nuddc_asio
         PRIVATE
-            $<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF;/LTCG;/PDBALTPATH:%_PDB%;/EMITVOLATILEMETADATA:NO>
+            $<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF=8;/LTCG;/PDBALTPATH:%_PDB%;/EMITVOLATILEMETADATA:NO>
     )
 
     # x64-only CET Shadow Stack compatibility (never pass on x86; generic CPU tuning for Intel & AMD).

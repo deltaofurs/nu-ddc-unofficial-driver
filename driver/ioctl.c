@@ -205,7 +205,7 @@ NuddcHandleGetCaps(
         (PVOID*)&outBuf,
         &outLen
     );
-    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_CAPS_OUT)) {
+    if (!NT_SUCCESS(status) || outBuf == NULL || outLen < sizeof(NUDDC_CAPS_OUT)) {
         return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
@@ -250,7 +250,7 @@ NuddcHandleSetFormat(
         (PVOID*)&inBuf,
         &inLen
     );
-    if (!NT_SUCCESS(status) || inLen < sizeof(NUDDC_SET_FORMAT_IN)) {
+    if (!NT_SUCCESS(status) || inBuf == NULL || inLen < sizeof(NUDDC_SET_FORMAT_IN)) {
         return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
@@ -506,7 +506,7 @@ NuddcHandleSetTuningLive(
         (PVOID*)&inBuf,
         &inLen
     );
-    if (!NT_SUCCESS(status) || inLen < sizeof(NUDDC_TUNING_PARAMS)) {
+    if (!NT_SUCCESS(status) || inBuf == NULL || inLen < sizeof(NUDDC_TUNING_PARAMS)) {
         return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
@@ -516,7 +516,7 @@ NuddcHandleSetTuningLive(
         (PVOID*)&outBuf,
         &outLen
     );
-    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_TUNING_PARAMS)) {
+    if (!NT_SUCCESS(status) || outBuf == NULL || outLen < sizeof(NUDDC_TUNING_PARAMS)) {
         return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
@@ -560,7 +560,7 @@ NuddcHandleGetStats(
             (PVOID*)&inBuf,
             &inLen
         );
-        if (!NT_SUCCESS(status) || inLen < sizeof(NUDDC_STATS_IN)) {
+        if (!NT_SUCCESS(status) || inBuf == NULL || inLen < sizeof(NUDDC_STATS_IN)) {
             return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
         }
         flags = inBuf->Flags;
@@ -572,7 +572,7 @@ NuddcHandleGetStats(
         (PVOID*)&outBuf,
         &outLen
     );
-    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_STATS_OUT)) {
+    if (!NT_SUCCESS(status) || outBuf == NULL || outLen < sizeof(NUDDC_STATS_OUT)) {
         return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
@@ -609,8 +609,8 @@ NuddcHandleSetTelemetryLease(
         (PVOID*)&inBuf,
         &inLen
     );
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!NT_SUCCESS(status) || inBuf == NULL || inLen < sizeof(NUDDC_TELEMETRY_LEASE_IN)) {
+        return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 
     return NuddcStreamSetTelemetryLease(
@@ -641,7 +641,7 @@ NuddcHandleGetAsioInfo(
         (PVOID*)&outBuf,
         &outLen
     );
-    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_ASIO_INFO_OUT)) {
+    if (!NT_SUCCESS(status) || outBuf == NULL || outLen < sizeof(NUDDC_ASIO_INFO_OUT)) {
         return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
     }
 

@@ -8,7 +8,6 @@
 #include <cctype>
 #include <cerrno>
 #include <cstddef>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -69,15 +68,17 @@ bool StartsWithI(const char* s, const char* prefix) noexcept {
     return _strnicmp(s, prefix, std::strlen(prefix)) == 0;
 }
 
-std::string FormatAsioBatchSummaryCore(const NUDDC_TUNING_PARAMS& tuning,
-                                       uint32_t sampleRateHz,
-                                       uint32_t bufFrames,
-                                       uint32_t ringCap,
-                                       const char* snapLabel) {
+void FormatAsioBatchSummaryCoreTo(StrBuf& out,
+                                  const NUDDC_TUNING_PARAMS& tuning,
+                                  uint32_t sampleRateHz,
+                                  uint32_t bufFrames,
+                                  uint32_t ringCap,
+                                  const char* snapLabel) noexcept {
     const uint32_t batchCode = NUDDC_EXT_GET_BATCH_CODE(tuning.ExtFlags);
     const uint32_t reqMult   = NUDDC_ASIO_BATCH_CODE_TO_MULT(batchCode);
     if (reqMult <= 1U) {
-        return "1x";
+        out.PutStr("1x");
+        return;
     }
     if (sampleRateHz > 0U && bufFrames > 0U && ringCap > 0U) {
         uint32_t urbMs = tuning.EffectiveUrbMs;
@@ -96,16 +97,16 @@ std::string FormatAsioBatchSummaryCore(const NUDDC_TUNING_PARAMS& tuning,
         const uint32_t effMult = ComputeEffectiveAsioBatchMultiplier(
             bufFrames, urbMs, sampleRateHz, ringCap, queueCount, reqMult);
         if (effMult < reqMult) {
-            char buf[128]{};
-            std::snprintf(buf, sizeof(buf),
-                          "%ux -> eff %ux (%s; playback-only, DAW not recommended)",
-                          reqMult, effMult, snapLabel);
-            return buf;
+            out.PutU32(reqMult)
+               .PutStr("x -> eff ")
+               .PutU32(effMult)
+               .PutStr("x (")
+               .PutStr(snapLabel)
+               .PutStr("; playback-only, DAW not recommended)");
+            return;
         }
     }
-    char buf[96]{};
-    std::snprintf(buf, sizeof(buf), "%ux (playback-only; DAW not recommended)", reqMult);
-    return buf;
+    out.PutU32(reqMult).PutStr("x (playback-only; DAW not recommended)");
 }
 
 /* [RT6-1 / C2] Zero-DLL QueryDosDeviceW 2-pass discovery with single-CreateFileW direct open. */
@@ -323,6 +324,184 @@ bool ParseUint32Strict(const char* text, uint32_t& outVal) noexcept {
 }
 
 /* =========================================================================
+ * Lightweight Bounds-Checked Stack String Builder (Zero vsnprintf)
+ * ========================================================================= */
+
+StrBuf::StrBuf(char* buf, size_t cap) noexcept
+    : buf_(nullptr), cap_(0U), len_(0U), truncated_(false) {
+    Init(buf, cap);
+}
+
+void StrBuf::Init(char* buf, size_t cap) noexcept {
+    buf_       = (buf != nullptr && cap > 0U) ? buf : nullptr;
+    cap_       = (buf_ != nullptr) ? cap : 0U;
+    len_       = 0U;
+    truncated_ = false;
+    if (buf_ != nullptr) {
+        buf_[0] = '\0';
+    }
+}
+
+void StrBuf::Reset() noexcept {
+    len_       = 0U;
+    truncated_ = false;
+    if (buf_ != nullptr) {
+        buf_[0] = '\0';
+    }
+}
+
+StrBuf& StrBuf::PutChar(char c) noexcept {
+    if (buf_ == nullptr || cap_ <= 1U || len_ >= cap_ - 1U) {
+        truncated_ = true;
+        return *this;
+    }
+    buf_[len_++] = c;
+    buf_[len_]   = '\0';
+    return *this;
+}
+
+StrBuf& StrBuf::PutStrLen(const char* s, size_t n) noexcept {
+    if (s == nullptr || n == 0U) {
+        return *this;
+    }
+    if (buf_ == nullptr || cap_ <= 1U || len_ >= cap_ - 1U) {
+        truncated_ = true;
+        return *this;
+    }
+    const size_t avail = (cap_ - 1U) - len_;
+    size_t toCopy = n;
+    if (toCopy > avail) {
+        toCopy     = avail;
+        truncated_ = true;
+    }
+    if (toCopy > 0U) {
+        std::memcpy(buf_ + len_, s, toCopy);
+        len_ += toCopy;
+        buf_[len_] = '\0';
+    }
+    return *this;
+}
+
+StrBuf& StrBuf::PutStr(const char* s) noexcept {
+    if (s == nullptr) {
+        return *this;
+    }
+    return PutStrLen(s, std::strlen(s));
+}
+
+StrBuf& StrBuf::PutU64(uint64_t val) noexcept {
+    char tmp[24]{};
+    size_t pos = sizeof(tmp);
+    do {
+        if (pos == 0U) {
+            break;
+        }
+        tmp[--pos] = static_cast<char>('0' + (val % 10ULL));
+        val /= 10ULL;
+    } while (val != 0ULL);
+    return PutStrLen(tmp + pos, sizeof(tmp) - pos);
+}
+
+StrBuf& StrBuf::PutI64(int64_t val) noexcept {
+    uint64_t mag = 0ULL;
+    if (val < 0) {
+        PutChar('-');
+        /* Avoid signed overflow on INT64_MIN (-9223372036854775808). */
+        mag = static_cast<uint64_t>(-(val + 1LL)) + 1ULL;
+    } else {
+        mag = static_cast<uint64_t>(val);
+    }
+    return PutU64(mag);
+}
+
+StrBuf& StrBuf::PutHex(uint64_t val, bool uppercase, uint32_t minWidth) noexcept {
+    static constexpr char kLower[] = "0123456789abcdef";
+    static constexpr char kUpper[] = "0123456789ABCDEF";
+    const char* digits = uppercase ? kUpper : kLower;
+    char tmp[24]{};
+    size_t pos = sizeof(tmp);
+    do {
+        if (pos == 0U) {
+            break;
+        }
+        tmp[--pos] = digits[val & 0xFULL];
+        val >>= 4;
+    } while (val != 0ULL);
+    const size_t numDigits = sizeof(tmp) - pos;
+    if (static_cast<size_t>(minWidth) > numDigits) {
+        size_t padCount = static_cast<size_t>(minWidth) - numDigits;
+        const size_t maxPad = (buf_ != nullptr && cap_ > 1U && len_ < cap_ - 1U)
+                                  ? ((cap_ - 1U) - len_)
+                                  : 0U;
+        if (padCount > maxPad) {
+            padCount   = maxPad;
+            truncated_ = true;
+        }
+        if (padCount > 0U && buf_ != nullptr) {
+            std::memset(buf_ + len_, '0', padCount);
+            len_ += padCount;
+            buf_[len_] = '\0';
+        }
+    }
+    return PutStrLen(tmp + pos, numDigits);
+}
+
+StrBuf& StrBuf::PutFixed(double val, uint32_t fracDigits) noexcept {
+    if (val != val) {
+        return PutStr("nan");
+    }
+    const bool   neg    = (val < 0.0);
+    const double absVal = neg ? -val : val;
+    if (absVal > 1.0e12) {
+        if (neg) {
+            PutChar('-');
+        }
+        return PutStr("inf");
+    }
+    static constexpr uint64_t kPow10[7] = {
+        1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL
+    };
+    const uint32_t digits  = (fracDigits > 6U) ? 6U : fracDigits;
+    const uint64_t scale   = kPow10[digits];
+    const double   scaledD = absVal * static_cast<double>(scale);
+    uint64_t       scaled  = static_cast<uint64_t>(scaledD);
+    const double   rem     = scaledD - static_cast<double>(scaled);
+    if (rem > 0.5 || (rem == 0.5 && (scaled & 1ULL) != 0ULL)) {
+        ++scaled;
+    }
+    if (neg && scaled != 0ULL) {
+        PutChar('-');
+    }
+    const uint64_t intPart  = scaled / scale;
+    const uint64_t fracPart = scaled % scale;
+    PutU64(intPart);
+    if (digits > 0U) {
+        PutChar('.');
+        char fbuf[8]{};
+        uint64_t f = fracPart;
+        for (uint32_t i = digits; i > 0U; --i) {
+            fbuf[i - 1U] = static_cast<char>('0' + (f % 10ULL));
+            f /= 10ULL;
+        }
+        PutStrLen(fbuf, static_cast<size_t>(digits));
+    }
+    return *this;
+}
+
+StrBuf& StrBuf::PutFixedX100(uint32_t valX100) noexcept {
+    PutU32(valX100 / 100U);
+    PutChar('.');
+    const uint32_t frac = valX100 % 100U;
+    PutChar(static_cast<char>('0' + (frac / 10U)));
+    PutChar(static_cast<char>('0' + (frac % 10U)));
+    return *this;
+}
+
+std::string StrBuf::ToString() const {
+    return (buf_ != nullptr && len_ > 0U) ? std::string(buf_, len_) : std::string();
+}
+
+/* =========================================================================
  * Cooperative Ctrl+C & Console-Close Cleanup Guard
  * ========================================================================= */
 
@@ -423,11 +602,13 @@ std::string NuddcClient::FormatWin32Error(DWORD err) {
     const DWORD len = FormatMessageW(
         flags, nullptr, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
         reinterpret_cast<LPWSTR>(&msgBuf), 0, nullptr);
-    char prefix[64]{};
-    std::snprintf(prefix, sizeof(prefix), "Win32 error %lu (0x%lX)",
-                  static_cast<unsigned long>(err),
-                  static_cast<unsigned long>(err));
-    std::string out(prefix);
+    StackBuf<64> prefix;
+    prefix.PutStr("Win32 error ")
+          .PutU32(static_cast<uint32_t>(err))
+          .PutStr(" (0x")
+          .PutHex(static_cast<uint64_t>(err), true)
+          .PutChar(')');
+    std::string out = prefix.ToString();
     if (len > 0 && msgBuf != nullptr) {
         std::wstring w(msgBuf, len);
         while (!w.empty() && (w.back() == L'\r' || w.back() == L'\n' || w.back() == L' ')) {
@@ -485,12 +666,13 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
         }
         if (listChars > kCmMaxListChars) {
             lastWin32Error_ = ERROR_INSUFFICIENT_BUFFER;
-            char capBuf[128]{};
-            std::snprintf(capBuf, sizeof(capBuf),
-                          "CM_Get_Device_Interface_List_SizeW exceeded safety cap (%lu > %lu chars).",
-                          static_cast<unsigned long>(listChars),
-                          static_cast<unsigned long>(kCmMaxListChars));
-            outError = capBuf;
+            StackBuf<128> capBuf;
+            capBuf.PutStr("CM_Get_Device_Interface_List_SizeW exceeded safety cap (")
+                  .PutU32(static_cast<uint32_t>(listChars))
+                  .PutStr(" > ")
+                  .PutU32(static_cast<uint32_t>(kCmMaxListChars))
+                  .PutStr(" chars).");
+            outError = capBuf.ToString();
             return false;
         }
         if (listChars <= 1UL) {
@@ -518,11 +700,11 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
 
     if (cr != CR_SUCCESS) {
         lastWin32Error_ = CM_MapCrToWin32Err(cr, ERROR_GEN_FAILURE);
-        char crBuf[96]{};
-        std::snprintf(crBuf, sizeof(crBuf),
-                      "CM_Get_Device_Interface_ListW failed (CR=0x%lX): ",
-                      static_cast<unsigned long>(cr));
-        outError = std::string(crBuf) + FormatWin32Error(lastWin32Error_);
+        StackBuf<96> crBuf;
+        crBuf.PutStr("CM_Get_Device_Interface_ListW failed (CR=0x")
+             .PutHex(static_cast<uint64_t>(cr), true)
+             .PutStr("): ");
+        outError = crBuf.ToString() + FormatWin32Error(lastWin32Error_);
         return false;
     }
 
@@ -593,13 +775,14 @@ bool NuddcClient::DeviceIoControlChecked(DWORD ioctlCode,
         return false;
     }
     if (outSize > 0U && bytesReturned != outSize) {
-        char buf[128]{};
-        std::snprintf(buf, sizeof(buf),
-                      "%s returned unexpected size %lu (expected %lu).",
-                      ioctlName,
-                      static_cast<unsigned long>(bytesReturned),
-                      static_cast<unsigned long>(outSize));
-        outError = buf;
+        StackBuf<128> buf;
+        buf.PutStr(ioctlName)
+           .PutStr(" returned unexpected size ")
+           .PutU32(static_cast<uint32_t>(bytesReturned))
+           .PutStr(" (expected ")
+           .PutU32(static_cast<uint32_t>(outSize))
+           .PutStr(").");
+        outError = buf.ToString();
         return false;
     }
     return true;
@@ -858,10 +1041,11 @@ uint32_t ComputeEffectiveAsioBatchMultiplier(uint32_t asioBufferFrames,
     return 1U;
 }
 
-std::string FormatAsioBatchSummary(const NUDDC_TUNING_PARAMS& tuning,
-                                   uint32_t sampleRateHz,
-                                   bool hasPrefBuf,
-                                   uint32_t prefBufFrames) {
+void FormatAsioBatchSummaryTo(StrBuf& out,
+                              const NUDDC_TUNING_PARAMS& tuning,
+                              uint32_t sampleRateHz,
+                              bool hasPrefBuf,
+                              uint32_t prefBufFrames) noexcept {
     uint32_t bufFrames = 0U;
     uint32_t ringCap   = 0U;
     if (sampleRateHz > 0U) {
@@ -876,14 +1060,33 @@ std::string FormatAsioBatchSummary(const NUDDC_TUNING_PARAMS& tuning,
             ? ComputeCompactAsioRingCapForCtl(sampleRateHz, bufFrames, reqMult)
             : NUDDC_RING_CAPACITY_FRAMES;
     }
-    return FormatAsioBatchSummaryCore(tuning, sampleRateHz, bufFrames, ringCap, "ring headroom snap");
+    FormatAsioBatchSummaryCoreTo(out, tuning, sampleRateHz, bufFrames, ringCap, "ring headroom snap");
+}
+
+std::string FormatAsioBatchSummary(const NUDDC_TUNING_PARAMS& tuning,
+                                   uint32_t sampleRateHz,
+                                   bool hasPrefBuf,
+                                   uint32_t prefBufFrames) {
+    StackBuf<128> sb;
+    FormatAsioBatchSummaryTo(sb, tuning, sampleRateHz, hasPrefBuf, prefBufFrames);
+    return sb.ToString();
+}
+
+void FormatAsioBatchSummaryLiveTo(StrBuf& out,
+                                  const NUDDC_TUNING_PARAMS& tuning,
+                                  uint32_t sampleRateHz,
+                                  uint32_t activeBufFrames,
+                                  uint32_t activeRingCap) noexcept {
+    FormatAsioBatchSummaryCoreTo(out, tuning, sampleRateHz, activeBufFrames, activeRingCap, "live ring headroom");
 }
 
 std::string FormatAsioBatchSummaryLive(const NUDDC_TUNING_PARAMS& tuning,
                                        uint32_t sampleRateHz,
                                        uint32_t activeBufFrames,
                                        uint32_t activeRingCap) {
-    return FormatAsioBatchSummaryCore(tuning, sampleRateHz, activeBufFrames, activeRingCap, "live ring headroom");
+    StackBuf<128> sb;
+    FormatAsioBatchSummaryLiveTo(sb, tuning, sampleRateHz, activeBufFrames, activeRingCap);
+    return sb.ToString();
 }
 
 bool IsValidPreferredBufferFrames(uint32_t frames) {
@@ -924,21 +1127,29 @@ bool ParseBufferFramesArg(const char* val, uint32_t& outFrames, std::string& out
     return true;
 }
 
-std::string FormatBufferSetting(bool exists, uint32_t frames) {
+void FormatBufferSettingTo(StrBuf& out, bool exists, uint32_t frames) noexcept {
     if (!exists || frames == NUDDC_PREF_BUF_AUTO) {
-        return "auto (1024 / 2048 / 4096)";
+        out.PutStr("auto (1024 / 2048 / 4096)");
+        return;
     }
     if (frames == NUDDC_PREF_BUF_HARMONIC) {
-        return "harmonic (3528 / 3072 / 7056)";
+        out.PutStr("harmonic (3528 / 3072 / 7056)");
+        return;
     }
     if (frames == NUDDC_PREF_BUF_HARMONIC_LONG) {
-        return "harmonic-long (7056 / 6144)";
+        out.PutStr("harmonic-long (7056 / 6144)");
+        return;
     }
-    char buf[128]{};
-    std::snprintf(buf, sizeof(buf), "%u frames (fixed override)%s",
-                  frames,
-                  IsValidPreferredBufferFrames(frames) ? "" : " [WARN: out of range or not a multiple of 8]");
-    return buf;
+    out.PutU32(frames).PutStr(" frames (fixed override)");
+    if (!IsValidPreferredBufferFrames(frames)) {
+        out.PutStr(" [WARN: out of range or not a multiple of 8]");
+    }
+}
+
+std::string FormatBufferSetting(bool exists, uint32_t frames) {
+    StackBuf<128> sb;
+    FormatBufferSettingTo(sb, exists, frames);
+    return sb.ToString();
 }
 
 const char* TelemetryModeToString(uint32_t mode) {
@@ -949,80 +1160,90 @@ const char* TelemetryModeToString(uint32_t mode) {
     }
 }
 
-std::string ClampedFlagsToString(uint32_t flags) {
+void FormatClampedFlagsTo(StrBuf& out, uint32_t flags) noexcept {
     if (flags == 0U) {
-        return "none";
+        out.PutStr("none");
+        return;
     }
-    std::string out;
-    auto appendFlag = [&](uint32_t bit, const char* name) {
-        if ((flags & bit) != 0U) {
-            if (!out.empty()) out += "|";
-            out += name;
-        }
+    static constexpr struct {
+        uint32_t    bit;
+        const char* name;
+    } kFlags[] = {
+        { NUDDC_CLAMP_URB_MS,         "UrbMs" },
+        { NUDDC_CLAMP_QUEUE_COUNT,    "QueueCount" },
+        { NUDDC_CLAMP_IIR_SHIFT_K,    "IirShiftK" },
+        { NUDDC_CLAMP_CAPTURE_FRAMES, "CaptureFrames" },
+        { NUDDC_CLAMP_START_MARGIN,   "StartMargin" },
+        { NUDDC_CLAMP_EP0_POLL_MS,    "Ep0PollMs" },
+        { NUDDC_CLAMP_FB_URB_MS,      "FbUrbMs" },
+        { NUDDC_CLAMP_WAVERT_BUFFER,  "WaveRtBuffer" },
+        { NUDDC_CLAMP_PREROLL_MS,     "PrerollMs" },
+        { NUDDC_CLAMP_PACING_MODE,    "PACING" },
+        { NUDDC_CLAMP_ZERO_COPY,      "ZERO_COPY" }
     };
-    appendFlag(NUDDC_CLAMP_URB_MS, "UrbMs");
-    appendFlag(NUDDC_CLAMP_QUEUE_COUNT, "QueueCount");
-    appendFlag(NUDDC_CLAMP_IIR_SHIFT_K, "IirShiftK");
-    appendFlag(NUDDC_CLAMP_CAPTURE_FRAMES, "CaptureFrames");
-    appendFlag(NUDDC_CLAMP_START_MARGIN, "StartMargin");
-    appendFlag(NUDDC_CLAMP_EP0_POLL_MS, "Ep0PollMs");
-    appendFlag(NUDDC_CLAMP_FB_URB_MS, "FbUrbMs");
-    appendFlag(NUDDC_CLAMP_WAVERT_BUFFER, "WaveRtBuffer");
-    appendFlag(NUDDC_CLAMP_PREROLL_MS, "PrerollMs");
-    appendFlag(NUDDC_CLAMP_PACING_MODE, "PACING");
-    appendFlag(NUDDC_CLAMP_ZERO_COPY, "ZERO_COPY");
-    const uint32_t knownMask =
-        NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT | NUDDC_CLAMP_IIR_SHIFT_K |
-        NUDDC_CLAMP_CAPTURE_FRAMES | NUDDC_CLAMP_START_MARGIN | NUDDC_CLAMP_EP0_POLL_MS |
-        NUDDC_CLAMP_FB_URB_MS | NUDDC_CLAMP_WAVERT_BUFFER | NUDDC_CLAMP_PREROLL_MS |
-        NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY;
-    if ((flags & ~knownMask) != 0U) {
-        if (!out.empty()) out += "|";
-        char hexBuf[16]{};
-        std::snprintf(hexBuf, sizeof(hexBuf), "0x%x", flags & ~knownMask);
-        out += hexBuf;
+    bool first = true;
+    uint32_t knownMask = 0U;
+    for (const auto& f : kFlags) {
+        knownMask |= f.bit;
+        if ((flags & f.bit) != 0U) {
+            if (!first) { out.PutChar('|'); }
+            out.PutStr(f.name);
+            first = false;
+        }
     }
-    return out;
+    if ((flags & ~knownMask) != 0U) {
+        if (!first) { out.PutChar('|'); }
+        out.PutStr("0x").PutHex(static_cast<uint64_t>(flags & ~knownMask), false);
+    }
+}
+
+std::string ClampedFlagsToString(uint32_t flags) {
+    StackBuf<160> sb;
+    FormatClampedFlagsTo(sb, flags);
+    return sb.ToString();
+}
+
+void FormatContiguousDmaFlagsTo(StrBuf& out, uint32_t flags) noexcept {
+    if (flags == 0U) {
+        out.PutStr("none (NonPagedPool fallback)");
+        return;
+    }
+    static constexpr struct {
+        uint32_t    bit;
+        const char* name;
+    } kFlags[] = {
+        { NUDDC_DMA_FLAG_SHM_CONTIGUOUS,      "ShmContig" },
+        { NUDDC_DMA_FLAG_OUT_CONTIGUOUS,      "OutDmaBufContig" },
+        { NUDDC_DMA_FLAG_WASAPI_CONTIGUOUS,   "WasapiBufContig" },
+        { NUDDC_DMA_FLAG_SHM_BELOW_4GB,       "Shm<4GB" },
+        { NUDDC_DMA_FLAG_OUT_BELOW_4GB,       "Out<4GB" },
+        { NUDDC_DMA_FLAG_WASAPI_BELOW_4GB,    "Wasapi<4GB" },
+        { NUDDC_DMA_FLAG_FB_BELOW_4GB,        "Fb<4GB" },
+        { NUDDC_DMA_FLAG_WASAPI_NO_64K_SPLIT, "WasapiNo64kSplit" }
+    };
+    bool first = true;
+    uint32_t knownMask = 0U;
+    for (const auto& f : kFlags) {
+        knownMask |= f.bit;
+        if ((flags & f.bit) != 0U) {
+            if (!first) { out.PutChar('|'); }
+            out.PutStr(f.name);
+            first = false;
+        }
+    }
+    if ((flags & ~knownMask) != 0U) {
+        if (!first) { out.PutChar('|'); }
+        out.PutStr("0x").PutHex(static_cast<uint64_t>(flags & ~knownMask), false);
+    }
 }
 
 std::string ContiguousDmaFlagsToString(uint32_t flags) {
-    if (flags == 0U) {
-        return "none (NonPagedPool fallback)";
-    }
-    std::string out;
-    auto appendFlag = [&](uint32_t bit, const char* name) {
-        if ((flags & bit) != 0U) {
-            if (!out.empty()) out += "|";
-            out += name;
-        }
-    };
-    appendFlag(NUDDC_DMA_FLAG_SHM_CONTIGUOUS, "ShmContig");
-    appendFlag(NUDDC_DMA_FLAG_OUT_CONTIGUOUS, "OutDmaBufContig");
-    appendFlag(NUDDC_DMA_FLAG_WASAPI_CONTIGUOUS, "WasapiBufContig");
-    appendFlag(NUDDC_DMA_FLAG_SHM_BELOW_4GB, "Shm<4GB");
-    appendFlag(NUDDC_DMA_FLAG_OUT_BELOW_4GB, "Out<4GB");
-    appendFlag(NUDDC_DMA_FLAG_WASAPI_BELOW_4GB, "Wasapi<4GB");
-    appendFlag(NUDDC_DMA_FLAG_FB_BELOW_4GB, "Fb<4GB");
-    appendFlag(NUDDC_DMA_FLAG_WASAPI_NO_64K_SPLIT, "WasapiNo64kSplit");
-    const uint32_t knownMask =
-        NUDDC_DMA_FLAG_SHM_CONTIGUOUS |
-        NUDDC_DMA_FLAG_OUT_CONTIGUOUS |
-        NUDDC_DMA_FLAG_WASAPI_CONTIGUOUS |
-        NUDDC_DMA_FLAG_SHM_BELOW_4GB |
-        NUDDC_DMA_FLAG_OUT_BELOW_4GB |
-        NUDDC_DMA_FLAG_WASAPI_BELOW_4GB |
-        NUDDC_DMA_FLAG_FB_BELOW_4GB |
-        NUDDC_DMA_FLAG_WASAPI_NO_64K_SPLIT;
-    if ((flags & ~knownMask) != 0U) {
-        if (!out.empty()) out += "|";
-        char hexBuf[16]{};
-        std::snprintf(hexBuf, sizeof(hexBuf), "0x%x", flags & ~knownMask);
-        out += hexBuf;
-    }
-    return out;
+    StackBuf<192> sb;
+    FormatContiguousDmaFlagsTo(sb, flags);
+    return sb.ToString();
 }
 
-std::string ExtFlagsToString(uint16_t extFlags) {
+void FormatExtFlagsTo(StrBuf& out, uint16_t extFlags) noexcept {
     const char* fbSparseStr = "OFF";
     if ((extFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U) {
         if ((extFlags & NUDDC_EXT_STAT_FB_SPARSE_FALLBACK) != 0U) {
@@ -1050,27 +1271,29 @@ std::string ExtFlagsToString(uint16_t extFlags) {
         ppmCacheStr = ((extFlags & NUDDC_EXT_STAT_PPM_CACHE_HIT) != 0U) ? "HIT" : "ON";
     }
 
-    char buf[192]{};
-    std::snprintf(buf, sizeof(buf),
-                  "FbSparse=%s, ChainedMdl=%s, PpmCache=%s",
-                  fbSparseStr, chainedMdlStr, ppmCacheStr);
-    std::string out(buf);
+    out.PutStr("FbSparse=").PutStr(fbSparseStr)
+       .PutStr(", ChainedMdl=").PutStr(chainedMdlStr)
+       .PutStr(", PpmCache=").PutStr(ppmCacheStr);
 
     const uint32_t batchCode = NUDDC_EXT_GET_BATCH_CODE(extFlags);
     if (batchCode != NUDDC_ASIO_BATCH_1X) {
-        out += ", Batch=";
-        out += AsioBatchCodeToString(batchCode);
+        out.PutStr(", Batch=").PutStr(AsioBatchCodeToString(batchCode));
     }
     if ((extFlags & NUDDC_EXT_STAT_CRYSTAL_LOCKED) != 0U) {
-        out += ", CrystalLock=LOCKED";
+        out.PutStr(", CrystalLock=LOCKED");
     }
     if ((extFlags & NUDDC_EXT_STAT_TYPE2_ACTIVE) != 0U) {
-        out += ", Type2=ON";
+        out.PutStr(", Type2=ON");
     }
     if ((extFlags & NUDDC_EXT_STAT_TELEM_LEASE_ACTIVE) != 0U) {
-        out += ", TelemLease=ON";
+        out.PutStr(", TelemLease=ON");
     }
-    return out;
+}
+
+std::string ExtFlagsToString(uint16_t extFlags) {
+    StackBuf<192> sb;
+    FormatExtFlagsTo(sb, extFlags);
+    return sb.ToString();
 }
 
 bool ParseStatsArgs(int argc,
@@ -1273,10 +1496,9 @@ bool ParseTuneArgs(int argc,
             if (EqI(val, "off")) {
                 num = 0U;
             } else if (!ParseUint32Strict(val, num) || num > NUDDC_MAX_PREROLL_MS) {
-                char msg[64]{};
-                std::snprintf(msg, sizeof(msg), "--preroll must be 0..%u (ms).",
-                              static_cast<unsigned>(NUDDC_MAX_PREROLL_MS));
-                outError = msg;
+                StackBuf<64> msg;
+                msg.PutStr("--preroll must be 0..").PutU32(NUDDC_MAX_PREROLL_MS).PutStr(" (ms).");
+                outError = msg.ToString();
                 return false;
             }
             working.RateChangePrerollMs = static_cast<uint16_t>(num);
@@ -1308,10 +1530,9 @@ bool ParseTuneArgs(int argc,
         } else if (std::strcmp(opt, "--k") == 0) {
             if (!needVal(val)) return false;
             if (!ParseUint32Strict(val, num) || num > NUDDC_MAX_IIR_SHIFT_K) {
-                char msg[64]{};
-                std::snprintf(msg, sizeof(msg), "--k must be 0..%u.",
-                              static_cast<unsigned>(NUDDC_MAX_IIR_SHIFT_K));
-                outError = msg;
+                StackBuf<64> msg;
+                msg.PutStr("--k must be 0..").PutU32(NUDDC_MAX_IIR_SHIFT_K).PutChar('.');
+                outError = msg.ToString();
                 return false;
             }
             working.FeedbackIirShiftK = num;
@@ -1354,10 +1575,9 @@ bool ParseTuneArgs(int argc,
             } else if (ParseUint32Strict(val, num) && num <= maxCpu) {
                 working.TargetAsioCpuIndex = num;
             } else {
-                char msg[96]{};
-                std::snprintf(msg, sizeof(msg),
-                              "--asio-cpu must be 0..%u, 'auto', 'default', or 'keep'.", maxCpu);
-                outError = msg;
+                StackBuf<96> msg;
+                msg.PutStr("--asio-cpu must be 0..").PutU32(maxCpu).PutStr(", 'auto', 'default', or 'keep'.");
+                outError = msg.ToString();
                 return false;
             }
             modified = true;
@@ -1426,23 +1646,32 @@ bool ParseTuneArgs(int argc,
     return true;
 }
 
-std::string SupportedRatesToString(uint32_t mask) {
-    static const struct {
-        uint32_t bit;
+void FormatSupportedRatesTo(StrBuf& out, uint32_t mask) noexcept {
+    static constexpr struct {
+        uint32_t    bit;
         const char* label;
     } kRates[] = {
         {0, "44.1k"}, {1, "48k"},   {2, "88.2k"},  {3, "96k"},
         {4, "176.4k"}, {5, "192k"}, {6, "352.8k"}, {7, "384k"},
         {8, "705.6k"}, {9, "768k"}
     };
-    std::string out;
+    bool first = true;
     for (const auto& r : kRates) {
         if ((mask & (1U << r.bit)) != 0U) {
-            if (!out.empty()) out += ", ";
-            out += r.label;
+            if (!first) { out.PutStr(", "); }
+            out.PutStr(r.label);
+            first = false;
         }
     }
-    return out.empty() ? "(none)" : out;
+    if (first) {
+        out.PutStr("(none)");
+    }
+}
+
+std::string SupportedRatesToString(uint32_t mask) {
+    StackBuf<128> sb;
+    FormatSupportedRatesTo(sb, mask);
+    return sb.ToString();
 }
 
 double Fixed16_16ToDouble(uint32_t val) {
@@ -1461,13 +1690,18 @@ double PpmFromNominal(double samplesPerUframe, uint32_t sampleRateHz) noexcept {
     return ((samplesPerUframe - nominal) / nominal) * 1.0e6;
 }
 
-std::string FormatPpmTag(double samplesPerUframe, uint32_t sampleRateHz) {
+void FormatPpmTagTo(StrBuf& out, double samplesPerUframe, uint32_t sampleRateHz) noexcept {
     if (sampleRateHz == 0U || samplesPerUframe <= 0.0) {
-        return "(N/A)";
+        out.PutStr("(N/A)");
+        return;
     }
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "(%.1f ppm)", PpmFromNominal(samplesPerUframe, sampleRateHz));
-    return buf;
+    out.PutChar('(').PutFixed(PpmFromNominal(samplesPerUframe, sampleRateHz), 1U).PutStr(" ppm)");
+}
+
+std::string FormatPpmTag(double samplesPerUframe, uint32_t sampleRateHz) {
+    StackBuf<32> sb;
+    FormatPpmTagTo(sb, samplesPerUframe, sampleRateHz);
+    return sb.ToString();
 }
 
 /* =========================================================================
@@ -1694,7 +1928,6 @@ KernelIoctlProbeResult ClassifyKernelIoctlProbes(bool leaseProbeOk,
                                                  DWORD asioInfoWinErr,
                                                  const std::string& asioInfoErr) {
     KernelIoctlProbeResult res{};
-    char buf[512]{};
 
     if (leaseProbeOk && hasAsioInfo) {
         res.status = KernelIoctlProbeStatus::BothActive;
@@ -1717,26 +1950,31 @@ KernelIoctlProbeResult ClassifyKernelIoctlProbes(bool leaseProbeOk,
         return res;
     }
 
+    StackBuf<512> sb;
     if (!leaseProbeOk && hasAsioInfo) {
         res.status = KernelIoctlProbeStatus::LeaseProbeErrorOnly;
         res.ok = false;
-        std::snprintf(buf, sizeof(buf),
-                      "Kernel IOCTLs: IOCTL 0x808 active, but IOCTL 0x807 probe returned error %lu (%s).",
-                      static_cast<unsigned long>(leaseProbeWinErr),
-                      leaseProbeErr.empty() ? "unknown" : leaseProbeErr.c_str());
-        res.message = buf;
+        sb.PutStr("Kernel IOCTLs: IOCTL 0x808 active, but IOCTL 0x807 probe returned error ")
+          .PutU32(static_cast<uint32_t>(leaseProbeWinErr))
+          .PutStr(" (")
+          .PutStr(leaseProbeErr.empty() ? "unknown" : leaseProbeErr.c_str())
+          .PutStr(").");
+        res.message = sb.ToString();
         return res;
     }
 
     res.status = KernelIoctlProbeStatus::BothFailed;
     res.ok = false;
-    std::snprintf(buf, sizeof(buf),
-                  "Kernel IOCTLs: IOCTL 0x807 probe failed (err=%lu: %s) and IOCTL 0x808 failed (err=%lu: %s).",
-                  static_cast<unsigned long>(leaseProbeWinErr),
-                  leaseProbeErr.empty() ? "unknown" : leaseProbeErr.c_str(),
-                  static_cast<unsigned long>(asioInfoWinErr),
-                  asioInfoErr.empty() ? "unknown" : asioInfoErr.c_str());
-    res.message = buf;
+    sb.PutStr("Kernel IOCTLs: IOCTL 0x807 probe failed (err=")
+      .PutU32(static_cast<uint32_t>(leaseProbeWinErr))
+      .PutStr(": ")
+      .PutStr(leaseProbeErr.empty() ? "unknown" : leaseProbeErr.c_str())
+      .PutStr(") and IOCTL 0x808 failed (err=")
+      .PutU32(static_cast<uint32_t>(asioInfoWinErr))
+      .PutStr(": ")
+      .PutStr(asioInfoErr.empty() ? "unknown" : asioInfoErr.c_str())
+      .PutStr(").");
+    res.message = sb.ToString();
     return res;
 }
 
@@ -1793,19 +2031,16 @@ TuningClampsDiagResult ClassifyTuningClampsDiag(uint32_t streamOwner,
         return res;
     }
 
-    const std::string clampStr = ClampedFlagsToString(flags);
     auto formatClampMsg = [&](const char* label) -> std::string {
-        char buf[384]{};
-        std::snprintf(buf, sizeof(buf),
-                      "%s (%s): UrbMs %u->%u, Queue %u->%u, FbUrb %u->%u, IirK %u->%u, Preroll=%ums.",
-                      label,
-                      clampStr.c_str(),
-                      tuning.UrbMs, tuning.EffectiveUrbMs,
-                      tuning.UrbQueueCount, tuning.EffectiveQueueCount,
-                      tuning.FbUrbMs, tuning.EffectiveFbUrbMs,
-                      tuning.FeedbackIirShiftK, tuning.EffectiveIirShiftK,
-                      static_cast<unsigned>(tuning.RateChangePrerollMs));
-        return buf;
+        StackBuf<384> sb;
+        sb.PutStr(label).PutStr(" (");
+        FormatClampedFlagsTo(sb, flags);
+        sb.PutStr("): UrbMs ").PutU32(tuning.UrbMs).PutStr("->").PutU32(tuning.EffectiveUrbMs)
+          .PutStr(", Queue ").PutU32(tuning.UrbQueueCount).PutStr("->").PutU32(tuning.EffectiveQueueCount)
+          .PutStr(", FbUrb ").PutU32(tuning.FbUrbMs).PutStr("->").PutU32(tuning.EffectiveFbUrbMs)
+          .PutStr(", IirK ").PutU32(tuning.FeedbackIirShiftK).PutStr("->").PutU32(tuning.EffectiveIirShiftK)
+          .PutStr(", Preroll=").PutU32(static_cast<uint32_t>(tuning.RateChangePrerollMs)).PutStr("ms.");
+        return sb.ToString();
     };
 
     const auto isValidHighRateIirClamp = [&]() -> bool {
@@ -2130,47 +2365,44 @@ std::string FormatMissingInterfaceDiagnosis(uint32_t deviceIndex,
                                             bool foundPresentUsbDevice,
                                             const std::string& serviceName) {
     if (deviceIndex > 0U) {
-        char buf[160]{};
-        std::snprintf(buf, sizeof(buf),
-                      "WATERFALL NU-DDC custom driver device index %u not found "
-                      "(verify device count and nuddc_drv.sys binding).",
-                      deviceIndex);
-        return buf;
+        StackBuf<160> sb;
+        sb.PutStr("WATERFALL NU-DDC custom driver device index ")
+          .PutU32(deviceIndex)
+          .PutStr(" not found (verify device count and nuddc_drv.sys binding).");
+        return sb.ToString();
     }
     if (!foundPresentUsbDevice) {
         return "WATERFALL NU-DDC (USB\\VID_20B1&PID_3066) is not connected. "
                "Check USB cable/power and verify nuddc_drv.sys is bound.";
     }
 
-    const std::string svc = serviceName.empty() ? std::string("none") : serviceName;
-    char msg[320]{};
-    if (StartsWithI(svc.c_str(), "xmosusbaudio") ||
-        StartsWithI(svc.c_str(), "tusbaudio")) {
-        std::snprintf(msg, sizeof(msg),
-                      "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected, but currently bound to "
-                      "a vendor/OEM USB Audio driver (Service=%s). "
-                      "Switch to nuddc_drv.sys (Direct or Hybrid) first.",
-                      svc.c_str());
-        return msg;
+    const char* svc = serviceName.empty() ? "none" : serviceName.c_str();
+    StackBuf<320> msg;
+    if (StartsWithI(svc, "xmosusbaudio") ||
+        StartsWithI(svc, "tusbaudio")) {
+        msg.PutStr("WATERFALL NU-DDC (VID_20B1&PID_3066) is connected, but currently bound to "
+                   "a vendor/OEM USB Audio driver (Service=")
+           .PutStr(svc)
+           .PutStr("). Switch to nuddc_drv.sys (Direct or Hybrid) first.");
+        return msg.ToString();
     }
-    if (EqI(svc.c_str(), "usbaudio2") ||
-        EqI(svc.c_str(), "usbaudio") ||
-        EqI(svc.c_str(), "usbccgp")) {
-        std::snprintf(msg, sizeof(msg),
-                      "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected, but currently bound to "
-                      "Windows inbox driver (Service=%s). Switch to nuddc_drv.sys first.",
-                      svc.c_str());
-        return msg;
+    if (EqI(svc, "usbaudio2") ||
+        EqI(svc, "usbaudio") ||
+        EqI(svc, "usbccgp")) {
+        msg.PutStr("WATERFALL NU-DDC (VID_20B1&PID_3066) is connected, but currently bound to "
+                   "Windows inbox driver (Service=")
+           .PutStr(svc)
+           .PutStr("). Switch to nuddc_drv.sys first.");
+        return msg.ToString();
     }
-    if (EqI(svc.c_str(), "nuddc_drv")) {
+    if (EqI(svc, "nuddc_drv")) {
         return "WATERFALL NU-DDC is bound to nuddc_drv.sys, but GUID_DEVINTERFACE_NUDDC is "
                "not active (device may be stopped, disabled, or failed to start in Device Manager).";
     }
-    std::snprintf(msg, sizeof(msg),
-                  "WATERFALL NU-DDC (VID_20B1&PID_3066) is connected with Service=%s "
-                  "(not nuddc_drv.sys). Verify driver binding.",
-                  svc.c_str());
-    return msg;
+    msg.PutStr("WATERFALL NU-DDC (VID_20B1&PID_3066) is connected with Service=")
+       .PutStr(svc)
+       .PutStr(" (not nuddc_drv.sys). Verify driver binding.");
+    return msg.ToString();
 }
 
 bool EnumeratePresentUsbDeviceIdsW(std::vector<wchar_t>& outMultiSz, ULONG& outChars) {

@@ -24,6 +24,33 @@ inline bool Eq(const char* a, const char* b) noexcept {
     return std::strcmp(a, b) == 0;
 }
 
+void WriteOut(const StrBuf& sb) noexcept {
+    if (!sb.Empty()) {
+        (void)std::fwrite(sb.Data(), 1U, sb.Size(), stdout);
+    }
+}
+
+void WriteOutStr(const char* s) noexcept {
+    if (s != nullptr && s[0] != '\0') {
+        (void)std::fwrite(s, 1U, std::strlen(s), stdout);
+    }
+}
+
+void FlushOut(StrBuf& sb) noexcept {
+    WriteOut(sb);
+    sb.Reset();
+}
+
+void WriteErrLine(const char* prefix, const char* msg) noexcept {
+    if (prefix != nullptr && prefix[0] != '\0') {
+        (void)std::fwrite(prefix, 1U, std::strlen(prefix), stderr);
+    }
+    if (msg != nullptr && msg[0] != '\0') {
+        (void)std::fwrite(msg, 1U, std::strlen(msg), stderr);
+    }
+    (void)std::fwrite("\n", 1U, 1U, stderr);
+}
+
 BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
     if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT) {
         SignalCancelRequested();
@@ -140,9 +167,13 @@ bool WritePreferredBufferFrames(uint32_t frames, std::string& outError) {
 }
 
 void PrintUsage() {
-    std::printf(
-        "NU-DDC Unofficial Driver Control & Diagnostics CLI (nuddc-ctl v%s)\n"
-        "\n"
+    StackBuf<160> hdr;
+    hdr.PutStr("NU-DDC Unofficial Driver Control & Diagnostics CLI (nuddc-ctl v")
+       .PutStr(kCtlVersionStr)
+       .PutStr(")\n\n");
+    WriteOut(hdr);
+
+    WriteOutStr(
         "Usage:\n"
         "  nuddc-ctl [--device N] <command> [options]\n"
         "  nuddc-ctl --version\n"
@@ -163,12 +194,21 @@ void PrintUsage() {
         "        --fb-align 0|1                0=ASAP, 1=Explicit StartFrame phase align\n"
         "        --fb-filter legacy|ultra-pure Feedback IIR mode (1st vs Q16.48 Hampel+2nd)\n"
         "        --fb-sparse 0|1               Sparse 1-pkt 16ms FB IN (62.5Hz wire tokens)\n"
-        "        --chained-mdl 0|1             Chained Partial-MDL wrap (100%% Zero-Copy)\n"
+        "        --chained-mdl 0|1             Chained Partial-MDL wrap (100% Zero-Copy)\n"
         "        --ppm-cache 0|1               Per-rate converged crystal ppm seed cache\n"
-        "        --preroll 0..%u              Rate-change-only digital-zero pre-roll (ms)\n"
-        "        --pacing ds|simple|blk16      Packet length pacing algorithm\n"
-        "        --capture 1..16               Feedback capture window (valid packets)\n"
-        "        --k 0..%u                      Feedback IIR shift k (2^-k)\n"
+        "        --preroll 0..");
+
+    StackBuf<256> mid;
+    mid.PutU32(NUDDC_MAX_PREROLL_MS)
+       .PutStr("              Rate-change-only digital-zero pre-roll (ms)\n"
+               "        --pacing ds|simple|blk16      Packet length pacing algorithm\n"
+               "        --capture 1..16               Feedback capture window (valid packets)\n"
+               "        --k 0..")
+       .PutU32(NUDDC_MAX_IIR_SHIFT_K)
+       .PutStr("                      Feedback IIR shift k (2^-k)\n");
+    WriteOut(mid);
+
+    WriteOutStr(
         "        --start explicit|asap         Isoch StartFrame mode\n"
         "        --margin 2..16                Explicit StartFrame lead margin (ms)\n"
         "        --asio-cpu <0..N|auto|default|keep> Target ASIO worker logical CPU (auto=OS scheduler, keep=preserve)\n"
@@ -186,10 +226,7 @@ void PrintUsage() {
         "      Comprehensive health check (PnP version, IOCTL 0x807/0x808, COM/*.old.*, idle\n"
         "      xHCI/IRQ/SS audit, topology, FU guard, <4GB DMA, Sparse FB, CrystalLock, CPU, DPC).\n"
         "  snapshot\n"
-        "      Combined caps + stats + diag output in a single process / single device handle.\n",
-        kCtlVersionStr,
-        static_cast<unsigned>(NUDDC_MAX_PREROLL_MS),
-        static_cast<unsigned>(NUDDC_MAX_IIR_SHIFT_K));
+        "      Combined caps + stats + diag output in a single process / single device handle.\n");
 }
 
 void PrintClampedNote(uint32_t clampedFlags) {
@@ -202,28 +239,33 @@ void PrintClampedNote(uint32_t clampedFlags) {
         : (((clampedFlags & ~featureOnlyMask) == 0U)
             ? "feature compatibility auto-adjustment"
             : "XMOS FIFO / format safety limit");
-    std::printf("[NOTE] Driver clamped parameter(s): %s (%s).\n",
-                ClampedFlagsToString(clampedFlags).c_str(),
-                reason);
+    StackBuf<256> sb;
+    sb.PutStr("[NOTE] Driver clamped parameter(s): ");
+    FormatClampedFlagsTo(sb, clampedFlags);
+    sb.PutStr(" (").PutStr(reason).PutStr(").\n");
+    WriteOut(sb);
 }
 
-std::string FormatBatchSummaryForDisplay(const NUDDC_TUNING_PARAMS& t,
-                                         uint32_t sampleRateHz = 0U,
-                                         const NUDDC_ASIO_INFO_OUT* liveAsio = nullptr,
-                                         const bool* preReadHasPrefBuf = nullptr,
-                                         uint32_t preReadPrefBufFrames = 0U) {
+void FormatBatchSummaryTo(StrBuf& out,
+                          const NUDDC_TUNING_PARAMS& t,
+                          uint32_t sampleRateHz = 0U,
+                          const NUDDC_ASIO_INFO_OUT* liveAsio = nullptr,
+                          const bool* preReadHasPrefBuf = nullptr,
+                          uint32_t preReadPrefBufFrames = 0U) {
     /* [C5] Skip HKCU registry read (and delay-loaded advapi32.dll) when Batch == 1x or idle (rate == 0). */
     const uint32_t reqMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_EXT_GET_BATCH_CODE(t.ExtFlags));
     if (reqMult <= 1U || sampleRateHz == 0U) {
-        return FormatAsioBatchSummary(t, sampleRateHz, false, 0U);
+        FormatAsioBatchSummaryTo(out, t, sampleRateHz, false, 0U);
+        return;
     }
     if (liveAsio != nullptr &&
         (liveAsio->Flags & NUDDC_ASIO_INFO_FLAG_SHM_MAPPED) != 0U &&
         liveAsio->AsioBufferFrames > 0U &&
         liveAsio->RingCapacityFrames > 0U) {
         const uint32_t rateForBatch = (sampleRateHz > 0U) ? sampleRateHz : liveAsio->SampleRateHz;
-        return FormatAsioBatchSummaryLive(
-            t, rateForBatch, liveAsio->AsioBufferFrames, liveAsio->RingCapacityFrames);
+        FormatAsioBatchSummaryLiveTo(
+            out, t, rateForBatch, liveAsio->AsioBufferFrames, liveAsio->RingCapacityFrames);
+        return;
     }
     bool hasPrefBuf = false;
     uint32_t prefBufFrames = 0U;
@@ -234,70 +276,56 @@ std::string FormatBatchSummaryForDisplay(const NUDDC_TUNING_PARAMS& t,
         std::string regErr;
         (void)ReadPreferredBufferFrames(hasPrefBuf, prefBufFrames, regErr);
     }
-    return FormatAsioBatchSummary(t, sampleRateHz, hasPrefBuf, prefBufFrames);
+    FormatAsioBatchSummaryTo(out, t, sampleRateHz, hasPrefBuf, prefBufFrames);
 }
 
 void PrintTuningSummary(const NUDDC_TUNING_PARAMS& t,
                         uint32_t sampleRateHz = 0U,
                         const NUDDC_ASIO_INFO_OUT* liveAsio = nullptr) {
-    const std::string batchSummary = FormatBatchSummaryForDisplay(t, sampleRateHz, liveAsio);
-
-    std::printf(
-        "Tuning (Gen #%u):\n"
-        "  URB Length     : req %u ms -> eff %u ms\n"
-        "  URB Queue      : req %u -> eff %u\n"
-        "  Zero-Copy DMA  : %u%s\n"
-        "  FB URB Length  : req ",
-        t.TuningGeneration,
-        t.UrbMs, t.EffectiveUrbMs,
-        t.UrbQueueCount, t.EffectiveQueueCount,
-        t.ZeroCopyMode,
-        (t.ZeroCopyMode != 0U) ? " (Partial-MDL)" : " (Copy DmaBuf)");
+    StackBuf<1024> sb;
+    sb.PutStr("Tuning (Gen #").PutU32(t.TuningGeneration).PutStr("):\n")
+      .PutStr("  URB Length     : req ").PutU32(t.UrbMs).PutStr(" ms -> eff ").PutU32(t.EffectiveUrbMs).PutStr(" ms\n")
+      .PutStr("  URB Queue      : req ").PutU32(t.UrbQueueCount).PutStr(" -> eff ").PutU32(t.EffectiveQueueCount).PutChar('\n')
+      .PutStr("  Zero-Copy DMA  : ").PutU32(t.ZeroCopyMode)
+      .PutStr((t.ZeroCopyMode != 0U) ? " (Partial-MDL)\n" : " (Copy DmaBuf)\n")
+      .PutStr("  FB URB Length  : req ");
     if (t.FbUrbMs == NUDDC_FB_URB_MS_AUTO) {
-        std::printf("auto");
+        sb.PutStr("auto");
     } else {
-        std::printf("%u ms", t.FbUrbMs);
+        sb.PutU32(t.FbUrbMs).PutStr(" ms");
     }
-    std::printf(
-        " -> eff %u ms\n"
-        "  FB Phase Align : %u%s\n"
-        "  FB Filter Mode : %s\n"
-        "  Pacing Mode    : %s\n"
-        "  FB Capture     : %u valid packets\n"
-        "  FB IIR Shift k : req %u -> eff %u\n"
-        "  Start Mode     : %s (margin %u ms)\n"
-        "  Debug EP0 Poll : %u ms%s\n"
-        "  Target ASIO CPU: ",
-        t.EffectiveFbUrbMs,
-        t.FbPhaseAlign,
-        (t.FbPhaseAlign != 0U) ? " (Explicit aligned)" : " (ASAP)",
-        FbFilterModeToString(t.FeedbackFilterMode),
-        PacingModeToString(t.PacingMode),
-        t.FeedbackCaptureFrames,
-        t.FeedbackIirShiftK, t.EffectiveIirShiftK,
-        StartModeToString(t.StartMode), t.StartMarginFrames,
-        t.DebugEp0PollMs,
-        (t.DebugEp0PollMs == 0U) ? " (OFF - silent)" : " (ACTIVE)");
+    sb.PutStr(" -> eff ").PutU32(t.EffectiveFbUrbMs).PutStr(" ms\n")
+      .PutStr("  FB Phase Align : ").PutU32(t.FbPhaseAlign)
+      .PutStr((t.FbPhaseAlign != 0U) ? " (Explicit aligned)\n" : " (ASAP)\n")
+      .PutStr("  FB Filter Mode : ").PutStr(FbFilterModeToString(t.FeedbackFilterMode)).PutChar('\n')
+      .PutStr("  Pacing Mode    : ").PutStr(PacingModeToString(t.PacingMode)).PutChar('\n')
+      .PutStr("  FB Capture     : ").PutU32(t.FeedbackCaptureFrames).PutStr(" valid packets\n")
+      .PutStr("  FB IIR Shift k : req ").PutU32(t.FeedbackIirShiftK).PutStr(" -> eff ").PutU32(t.EffectiveIirShiftK).PutChar('\n');
+    FlushOut(sb);
+
+    sb.PutStr("  Start Mode     : ").PutStr(StartModeToString(t.StartMode))
+      .PutStr(" (margin ").PutU32(t.StartMarginFrames).PutStr(" ms)\n")
+      .PutStr("  Debug EP0 Poll : ").PutU32(t.DebugEp0PollMs)
+      .PutStr((t.DebugEp0PollMs == 0U) ? " ms (OFF - silent)\n" : " ms (ACTIVE)\n")
+      .PutStr("  Target ASIO CPU: ");
     if (t.TargetAsioCpuIndex == NUDDC_CPU_UNCHANGED) {
-        std::printf("auto (OS scheduler)\n");
+        sb.PutStr("auto (OS scheduler)\n");
     } else {
-        std::printf("CPU #%u\n", t.TargetAsioCpuIndex);
+        sb.PutStr("CPU #").PutU32(t.TargetAsioCpuIndex).PutChar('\n');
     }
-    std::printf(
-        "  ASIO SIMD Mode : %s\n"
-        "  ASIO Batch     : %s\n"
-        "  Telemetry Mode : %s\n"
-        "  Rate Preroll   : %u ms%s\n"
-        "  Ext Flags      : 0x%04X (%s)\n"
-        "  Clamped Flags  : %s\n",
-        SimdModeToString(t.AsioSimdMode),
-        batchSummary.c_str(),
-        TelemetryModeToString(t.TelemetryMode),
-        static_cast<unsigned>(t.RateChangePrerollMs),
-        (t.RateChangePrerollMs == 0U) ? " (OFF)" : " (rate-change only)",
-        static_cast<unsigned>(t.ExtFlags),
-        ExtFlagsToString(t.ExtFlags).c_str(),
-        ClampedFlagsToString(t.ClampedFlags).c_str());
+    sb.PutStr("  ASIO SIMD Mode : ").PutStr(SimdModeToString(t.AsioSimdMode)).PutChar('\n')
+      .PutStr("  ASIO Batch     : ");
+    FormatBatchSummaryTo(sb, t, sampleRateHz, liveAsio);
+    sb.PutChar('\n')
+      .PutStr("  Telemetry Mode : ").PutStr(TelemetryModeToString(t.TelemetryMode)).PutChar('\n')
+      .PutStr("  Rate Preroll   : ").PutU32(static_cast<uint32_t>(t.RateChangePrerollMs))
+      .PutStr((t.RateChangePrerollMs == 0U) ? " ms (OFF)\n" : " ms (rate-change only)\n")
+      .PutStr("  Ext Flags      : 0x").PutHex(static_cast<uint64_t>(t.ExtFlags), true, 4U).PutStr(" (");
+    FormatExtFlagsTo(sb, t.ExtFlags);
+    sb.PutStr(")\n  Clamped Flags  : ");
+    FormatClampedFlagsTo(sb, t.ClampedFlags);
+    sb.PutChar('\n');
+    WriteOut(sb);
 }
 
 void PrintCapsReport(const char* devicePath, const NUDDC_CAPS_OUT& caps) {
@@ -306,82 +334,66 @@ void PrintCapsReport(const char* devicePath, const NUDDC_CAPS_OUT& caps) {
     const bool hybridEnabled = (caps.FeaturesFlags & NUDDC_FEAT_WASAPI_CHILD_ENABLED) != 0U;
     const bool ksConnected   = (caps.FeaturesFlags & NUDDC_FEAT_WASAPI_KS_CONNECTED) != 0U;
 
-    std::printf(
-        "=== WATERFALL NU-DDC Device Capabilities ===\n"
-        "Path        : %s\n"
-        "Edition     : %s\n"
-        "ABI Version : v%u.%u (0x%08x)\n"
-        "USB ID      : VID=0x%04X PID=0x%04X bcdDevice=0x%04X\n"
-        "\n"
-        "UAC2 Topology:\n"
-        "  AC Interface    : IF %u\n"
-        "  Clock Selector  : ID %u (0x%X)\n"
-        "  Clock Source    : ID %u (0x%X)\n"
-        "  Feature Unit    : ID %u (0x%X)\n"
-        "  DFU Interface   : IF %u (Isolated / Untouched)\n"
-        "\n"
-        "Feature Unit Bit-Perfect Protection:\n"
-        "  Raw Flags       : 0x%x\n"
-        "  Verified OK     : %s\n"
-        "  Unmute Applied  : %s\n"
-        "  0.00 dB Applied : %s\n"
-        "\n"
-        "Supported Rates   : %s\n"
-        "ChainedMdls       : %s\n"
-        "Feature Flags     : 0x%x%s%s%s%s%s\n"
-        "\n"
-        "Alternate Settings (%u):\n",
-        devicePath,
-        hybridEnabled
-            ? (ksConnected
-                   ? "Hybrid (ASIO + WASAPI | KS Child: CONNECTED)"
-                   : "Hybrid (ASIO + WASAPI | KS Child: NOT ATTACHED)")
-            : "ASIO-Only",
-        abiMajor, abiMinor, caps.AbiVersion,
-        static_cast<unsigned>(caps.VendorId),
-        static_cast<unsigned>(caps.ProductId),
-        static_cast<unsigned>(caps.BcdDevice),
-        static_cast<unsigned>(caps.AcInterfaceNumber),
-        static_cast<unsigned>(caps.ClockSelectorId), static_cast<unsigned>(caps.ClockSelectorId),
-        static_cast<unsigned>(caps.ClockSourceId), static_cast<unsigned>(caps.ClockSourceId),
-        static_cast<unsigned>(caps.FeatureUnitId), static_cast<unsigned>(caps.FeatureUnitId),
-        static_cast<unsigned>(caps.DfuInterfaceNumber),
-        static_cast<unsigned>(caps.FuInitNormalized),
-        ((caps.FuInitNormalized & NUDDC_FU_NORM_VERIFIED_OK) != 0U) ? "YES" : "NO",
-        ((caps.FuInitNormalized & NUDDC_FU_NORM_UNMUTED) != 0U) ? "YES" : "NO",
-        ((caps.FuInitNormalized & NUDDC_FU_NORM_VOL_RESET_0DB) != 0U) ? "YES" : "NO",
-        SupportedRatesToString(caps.SupportedRatesMask).c_str(),
-        ((caps.FeaturesFlags & NUDDC_FEAT_CHAINED_MDLS_SUPPORTED) != 0U)
-            ? "SUPPORTED (100% Zero-Copy wrap)"
-            : "NOT SUPPORTED (DmaBuf copy on wrap)",
-        caps.FeaturesFlags,
-        ((caps.FeaturesFlags & NUDDC_FEAT_V1_PCM_384K_MAX) != 0U) ? " [V1_PCM_384K_MAX]" : "",
-        ((caps.FeaturesFlags & NUDDC_FEAT_DSD_RAW_ALT_DETECTED) != 0U) ? " [DSD_RAW_ALT_DETECTED]" : "",
-        ((caps.FeaturesFlags & NUDDC_FEAT_WASAPI_CHILD_ENABLED) != 0U) ? " [WASAPI_CHILD_ENABLED]" : "",
-        ((caps.FeaturesFlags & NUDDC_FEAT_WASAPI_KS_CONNECTED) != 0U) ? " [WASAPI_KS_CONNECTED]" : "",
-        ((caps.FeaturesFlags & NUDDC_FEAT_CHAINED_MDLS_SUPPORTED) != 0U) ? " [CHAINED_MDLS_SUPPORTED]" : "",
-        caps.AltCapCount);
+    WriteOutStr("=== WATERFALL NU-DDC Device Capabilities ===\nPath        : ");
+    WriteOutStr(devicePath);
+
+    StackBuf<1024> sb;
+    sb.PutStr("\nEdition     : ")
+      .PutStr(hybridEnabled
+                  ? (ksConnected
+                         ? "Hybrid (ASIO + WASAPI | KS Child: CONNECTED)"
+                         : "Hybrid (ASIO + WASAPI | KS Child: NOT ATTACHED)")
+                  : "ASIO-Only")
+      .PutStr("\nABI Version : v").PutU32(abiMajor).PutChar('.').PutU32(abiMinor)
+      .PutStr(" (0x").PutHex(static_cast<uint64_t>(caps.AbiVersion), false, 8U).PutStr(")\n")
+      .PutStr("USB ID      : VID=0x").PutHex(static_cast<uint64_t>(caps.VendorId), true, 4U)
+      .PutStr(" PID=0x").PutHex(static_cast<uint64_t>(caps.ProductId), true, 4U)
+      .PutStr(" bcdDevice=0x").PutHex(static_cast<uint64_t>(caps.BcdDevice), true, 4U)
+      .PutStr("\n\nUAC2 Topology:\n"
+              "  AC Interface    : IF ").PutU32(caps.AcInterfaceNumber)
+      .PutStr("\n  Clock Selector  : ID ").PutU32(caps.ClockSelectorId)
+      .PutStr(" (0x").PutHex(static_cast<uint64_t>(caps.ClockSelectorId), true).PutChar(')')
+      .PutStr("\n  Clock Source    : ID ").PutU32(caps.ClockSourceId)
+      .PutStr(" (0x").PutHex(static_cast<uint64_t>(caps.ClockSourceId), true).PutChar(')')
+      .PutStr("\n  Feature Unit    : ID ").PutU32(caps.FeatureUnitId)
+      .PutStr(" (0x").PutHex(static_cast<uint64_t>(caps.FeatureUnitId), true).PutChar(')')
+      .PutStr("\n  DFU Interface   : IF ").PutU32(caps.DfuInterfaceNumber)
+      .PutStr(" (Isolated / Untouched)\n\n");
+    FlushOut(sb);
+    sb.PutStr("Feature Unit Bit-Perfect Protection:\n"
+              "  Raw Flags       : 0x").PutHex(static_cast<uint64_t>(caps.FuInitNormalized), false)
+      .PutStr("\n  Verified OK     : ").PutStr(((caps.FuInitNormalized & NUDDC_FU_NORM_VERIFIED_OK) != 0U) ? "YES" : "NO")
+      .PutStr("\n  Unmute Applied  : ").PutStr(((caps.FuInitNormalized & NUDDC_FU_NORM_UNMUTED) != 0U) ? "YES" : "NO")
+      .PutStr("\n  0.00 dB Applied : ").PutStr(((caps.FuInitNormalized & NUDDC_FU_NORM_VOL_RESET_0DB) != 0U) ? "YES" : "NO")
+      .PutStr("\n\nSupported Rates   : ");
+    FormatSupportedRatesTo(sb, caps.SupportedRatesMask);
+    sb.PutStr("\nChainedMdls       : ")
+      .PutStr(((caps.FeaturesFlags & NUDDC_FEAT_CHAINED_MDLS_SUPPORTED) != 0U)
+                  ? "SUPPORTED (100% Zero-Copy wrap)"
+                  : "NOT SUPPORTED (DmaBuf copy on wrap)")
+      .PutStr("\nFeature Flags     : 0x").PutHex(static_cast<uint64_t>(caps.FeaturesFlags), false);
+    if ((caps.FeaturesFlags & NUDDC_FEAT_V1_PCM_384K_MAX) != 0U)        { sb.PutStr(" [V1_PCM_384K_MAX]"); }
+    if ((caps.FeaturesFlags & NUDDC_FEAT_DSD_RAW_ALT_DETECTED) != 0U)   { sb.PutStr(" [DSD_RAW_ALT_DETECTED]"); }
+    if ((caps.FeaturesFlags & NUDDC_FEAT_WASAPI_CHILD_ENABLED) != 0U)   { sb.PutStr(" [WASAPI_CHILD_ENABLED]"); }
+    if ((caps.FeaturesFlags & NUDDC_FEAT_WASAPI_KS_CONNECTED) != 0U)    { sb.PutStr(" [WASAPI_KS_CONNECTED]"); }
+    if ((caps.FeaturesFlags & NUDDC_FEAT_CHAINED_MDLS_SUPPORTED) != 0U) { sb.PutStr(" [CHAINED_MDLS_SUPPORTED]"); }
+    sb.PutStr("\n\nAlternate Settings (").PutU32(caps.AltCapCount).PutStr("):\n");
+    FlushOut(sb);
 
     const uint32_t count = (caps.AltCapCount <= NUDDC_MAX_ALT_CAPS) ? caps.AltCapCount : NUDDC_MAX_ALT_CAPS;
     for (uint32_t i = 0; i < count; ++i) {
         const NUDDC_ALT_CAP& a = caps.AltCaps[i];
-        std::printf(
-            "  [%u] IF %u Alt %u | %s (%ubit/%uB)\n"
-            "      OUT EP 0x%02X MaxPkt=%uB bInterval=%u | FB EP 0x%02X MaxPkt=%uB bInterval=%u | LockDelay=%u (units=%u)\n",
-            i,
-            static_cast<unsigned>(a.InterfaceNumber),
-            static_cast<unsigned>(a.AltSetting),
-            FormatTagToString(a.FormatTag),
-            static_cast<unsigned>(a.BitResolution),
-            static_cast<unsigned>(a.SubslotSize),
-            static_cast<unsigned>(a.OutEpAddress),
-            static_cast<unsigned>(a.OutMaxPacketSize),
-            static_cast<unsigned>(a.OutEpInterval),
-            static_cast<unsigned>(a.FbEpAddress),
-            static_cast<unsigned>(a.FbMaxPacketSize),
-            static_cast<unsigned>(a.FbEpInterval),
-            static_cast<unsigned>(a.LockDelayValue),
-            static_cast<unsigned>(a.LockDelayUnits));
+        sb.PutStr("  [").PutU32(i).PutStr("] IF ").PutU32(a.InterfaceNumber)
+          .PutStr(" Alt ").PutU32(a.AltSetting).PutStr(" | ")
+          .PutStr(FormatTagToString(a.FormatTag))
+          .PutStr(" (").PutU32(a.BitResolution).PutStr("bit/").PutU32(a.SubslotSize).PutStr("B)\n"
+                  "      OUT EP 0x").PutHex(static_cast<uint64_t>(a.OutEpAddress), true, 2U)
+          .PutStr(" MaxPkt=").PutU32(a.OutMaxPacketSize).PutStr("B bInterval=").PutU32(a.OutEpInterval)
+          .PutStr(" | FB EP 0x").PutHex(static_cast<uint64_t>(a.FbEpAddress), true, 2U)
+          .PutStr(" MaxPkt=").PutU32(a.FbMaxPacketSize).PutStr("B bInterval=").PutU32(a.FbEpInterval)
+          .PutStr(" | LockDelay=").PutU32(a.LockDelayValue)
+          .PutStr(" (units=").PutU32(a.LockDelayUnits).PutStr(")\n");
+        FlushOut(sb);
     }
 }
 
@@ -389,13 +401,13 @@ int CmdCaps(uint32_t deviceIndex) {
     NuddcClient client;
     std::string err;
     if (!client.Open(deviceIndex, false, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
     NUDDC_CAPS_OUT caps{};
     if (!client.GetCaps(caps, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
@@ -412,112 +424,97 @@ void PrintStatsSnapshot(const NUDDC_STATS_OUT& s,
     const double fbMax = hasIntervalMinMax ? Fixed16_16ToDouble(s.FbMax16_16) : 0.0;
     const double fbJitter = Fixed16_16ToDouble(s.FbJitterMaxDelta16_16);
     const double fbSmooth = Fixed32_32ToDouble(s.FbSmoothed32_32);
-    const double dpcAvgUs = static_cast<double>(s.DpcAvgUs_x100) / 100.0;
     const uint64_t totalOutUrbs = s.ZeroCopyUrbCount + s.CopyFallbackUrbCount;
 
-    std::printf(
-        "=== WATERFALL NU-DDC Live Stats%s ===\n"
-        "Stream:\n"
-        "  State          : %s | Owner: %s | Rate: %u Hz | Format: %s\n"
-        "  Frames / Pkts  : %llu frames / %llu packets\n"
-        "DMA & Zero-Copy:\n"
-        "  Zero-Copy URBs : %llu | Copy Fallback: %llu",
-        intervalReset ? " [reset]" : "",
-        StreamStateToString(s.StreamState),
-        StreamOwnerToString(s.StreamOwner),
-        s.SampleRateHz,
-        FormatTagToString(s.FormatTag),
-        static_cast<unsigned long long>(s.TotalFramesSent),
-        static_cast<unsigned long long>(s.TotalPacketsSent),
-        static_cast<unsigned long long>(s.ZeroCopyUrbCount),
-        static_cast<unsigned long long>(s.CopyFallbackUrbCount));
+    StackBuf<1024> sb;
+    sb.PutStr("=== WATERFALL NU-DDC Live Stats")
+      .PutStr(intervalReset ? " [reset]" : "")
+      .PutStr(" ===\nStream:\n  State          : ").PutStr(StreamStateToString(s.StreamState))
+      .PutStr(" | Owner: ").PutStr(StreamOwnerToString(s.StreamOwner))
+      .PutStr(" | Rate: ").PutU32(s.SampleRateHz)
+      .PutStr(" Hz | Format: ").PutStr(FormatTagToString(s.FormatTag))
+      .PutStr("\n  Frames / Pkts  : ").PutU64(s.TotalFramesSent)
+      .PutStr(" frames / ").PutU64(s.TotalPacketsSent).PutStr(" packets\n"
+              "DMA & Zero-Copy:\n"
+              "  Zero-Copy URBs : ").PutU64(s.ZeroCopyUrbCount)
+      .PutStr(" | Copy Fallback: ").PutU64(s.CopyFallbackUrbCount);
     if (totalOutUrbs > 0ULL) {
         const double zcPct = (100.0 * static_cast<double>(s.ZeroCopyUrbCount)) / static_cast<double>(totalOutUrbs);
-        std::printf(" (%.2f%% ZC)", zcPct);
+        sb.PutStr(" (").PutFixed(zcPct, 2U).PutStr("% ZC)");
     }
-    std::printf(
-        "\n"
-        "  Contiguous DMA : 0x%X (%s)\n"
-        "XRUN & USB Errors:\n"
-        "  Ring Underrun  : %u | Dropped Pkts: %u | BadStartFrame: %u\n"
-        "  Last USBD Stat : 0x%08X\n"
-        "Feedback (samples/uFrame):\n"
-        "  Counts         : valid=%llu invalid=%u outlier=%u spike_rej=%u\n",
-        s.ContiguousDmaFlags,
-        ContiguousDmaFlagsToString(s.ContiguousDmaFlags).c_str(),
-        s.RingUnderrunCount,
-        s.DroppedPacketCount,
-        s.BadStartFrameCount,
-        s.LastUsbdStatus,
-        static_cast<unsigned long long>(s.FeedbackValidCount),
-        s.FeedbackInvalidCount,
-        s.FeedbackOutlierCount,
-        s.FeedbackSpikeRejectedCount);
+    sb.PutStr("\n  Contiguous DMA : 0x").PutHex(static_cast<uint64_t>(s.ContiguousDmaFlags), true).PutStr(" (");
+    FormatContiguousDmaFlagsTo(sb, s.ContiguousDmaFlags);
+    sb.PutStr(")\nXRUN & USB Errors:\n"
+              "  Ring Underrun  : ").PutU32(s.RingUnderrunCount)
+      .PutStr(" | Dropped Pkts: ").PutU32(s.DroppedPacketCount)
+      .PutStr(" | BadStartFrame: ").PutU32(s.BadStartFrameCount)
+      .PutStr("\n  Last USBD Stat : 0x").PutHex(static_cast<uint64_t>(s.LastUsbdStatus), true, 8U)
+      .PutStr("\nFeedback (samples/uFrame):\n"
+              "  Counts         : valid=").PutU64(s.FeedbackValidCount)
+      .PutStr(" invalid=").PutU32(s.FeedbackInvalidCount)
+      .PutStr(" outlier=").PutU32(s.FeedbackOutlierCount)
+      .PutStr(" spike_rej=").PutU32(s.FeedbackSpikeRejectedCount).PutChar('\n');
+    FlushOut(sb);
 
     if (s.FeedbackValidCount > 0ULL) {
-        const std::string lastPpmTag   = FormatPpmTag(fbLast, s.SampleRateHz);
-        const std::string smoothPpmTag = FormatPpmTag(fbSmooth, s.SampleRateHz);
-        std::printf("  Last / Smooth  : %.5f %s | smooth %.5f %s\n",
-                    fbLast, lastPpmTag.c_str(),
-                    fbSmooth, smoothPpmTag.c_str());
+        sb.PutStr("  Last / Smooth  : ").PutFixed(fbLast, 5U).PutChar(' ');
+        FormatPpmTagTo(sb, fbLast, s.SampleRateHz);
+        sb.PutStr(" | smooth ").PutFixed(fbSmooth, 5U).PutChar(' ');
+        FormatPpmTagTo(sb, fbSmooth, s.SampleRateHz);
+        sb.PutChar('\n');
         if (hasIntervalMinMax) {
-            std::printf("  Min / Max      : %.5f / %.5f | MaxDelta: %.5f\n",
-                        fbMin, fbMax, fbJitter);
+            sb.PutStr("  Min / Max      : ").PutFixed(fbMin, 5U)
+              .PutStr(" / ").PutFixed(fbMax, 5U)
+              .PutStr(" | MaxDelta: ").PutFixed(fbJitter, 5U).PutChar('\n');
         } else {
-            std::printf("  Min / Max      : (no samples in current interval)\n");
+            sb.PutStr("  Min / Max      : (no samples in current interval)\n");
         }
     } else {
-        std::printf("  Values         : (no valid feedback yet)\n");
+        sb.PutStr("  Values         : (no valid feedback yet)\n");
     }
 
     const bool leaseActive = (s.CurrentTuning.ExtFlags & NUDDC_EXT_STAT_TELEM_LEASE_ACTIVE) != 0U;
     const bool effFullTelem = (s.CurrentTuning.TelemetryMode == NUDDC_TELEM_FULL) || leaseActive;
 
-    std::printf(
-        "DPC & CPU:\n"
-        "  Telemetry Mode : %s%s\n"
-        "  DPC Count      : %llu\n"
-        "  DPC Time (us)  : last=%u | avg=%.2f | max=%u\n"
-        "  Effective Core : CPU #%u | Migrations: %u | DebugEP0Polls: %u\n",
-        TelemetryModeToString(s.CurrentTuning.TelemetryMode),
-        leaseActive ? " [Lease Active: Full]" : "",
-        static_cast<unsigned long long>(s.DpcCount),
-        s.DpcLastUs,
-        dpcAvgUs,
-        s.DpcMaxUs,
-        s.LastDpcCpuCore,
-        s.CoreMigrationCount,
-        s.Ep0DebugPollsSent);
+    sb.PutStr("DPC & CPU:\n  Telemetry Mode : ").PutStr(TelemetryModeToString(s.CurrentTuning.TelemetryMode))
+      .PutStr(leaseActive ? " [Lease Active: Full]" : "")
+      .PutStr("\n  DPC Count      : ").PutU64(s.DpcCount)
+      .PutStr("\n  DPC Time (us)  : last=").PutU32(s.DpcLastUs)
+      .PutStr(" | avg=").PutFixedX100(s.DpcAvgUs_x100)
+      .PutStr(" | max=").PutU32(s.DpcMaxUs)
+      .PutStr("\n  Effective Core : CPU #").PutU32(s.LastDpcCpuCore)
+      .PutStr(" | Migrations: ").PutU32(s.CoreMigrationCount)
+      .PutStr(" | DebugEP0Polls: ").PutU32(s.Ep0DebugPollsSent).PutChar('\n');
     if (!effFullTelem) {
-        std::printf("  [Note] Silent telemetry active (1st-DPC core captured; QPC timing/migration skipped; use --watch or --telem 1).\n");
+        sb.PutStr("  [Note] Silent telemetry active (1st-DPC core captured; QPC timing/migration skipped; use --watch or --telem 1).\n");
     }
+    FlushOut(sb);
+
     if (liveAsio != nullptr) {
         const uint32_t reqCpu = liveAsio->RequestedAsioCpu;
-        char targetCpuStr[32]{};
+        StackBuf<32> targetCpuStr;
         if (reqCpu == NUDDC_CPU_UNCHANGED) {
-            std::snprintf(targetCpuStr, sizeof(targetCpuStr), "auto");
+            targetCpuStr.PutStr("auto");
         } else {
-            std::snprintf(targetCpuStr, sizeof(targetCpuStr), "#%u", reqCpu);
+            targetCpuStr.PutChar('#').PutU32(reqCpu);
         }
         if ((liveAsio->Flags & NUDDC_ASIO_INFO_FLAG_SHM_MAPPED) != 0U) {
-            char activeCpuStr[32]{};
+            StackBuf<32> activeCpuStr;
             if (liveAsio->ActiveAsioCpuIndex == NUDDC_CPU_UNCHANGED) {
-                std::snprintf(activeCpuStr, sizeof(activeCpuStr), "pending");
+                activeCpuStr.PutStr("pending");
             } else {
-                std::snprintf(activeCpuStr, sizeof(activeCpuStr), "CPU #%u", liveAsio->ActiveAsioCpuIndex);
+                activeCpuStr.PutStr("CPU #").PutU32(liveAsio->ActiveAsioCpuIndex);
             }
             const bool noMmcssActive = (liveAsio->Flags & NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE) != 0U;
-            std::printf(
-                "  ASIO Runtime   : %s (target %s, %s) | Buf=%u fr | RingCap=%u fr | LowWater=%u fr | Blocks=%llu\n",
-                activeCpuStr,
-                targetCpuStr,
-                noMmcssActive ? "NO-MMCSS" : "MMCSS",
-                liveAsio->AsioBufferFrames,
-                liveAsio->RingCapacityFrames,
-                liveAsio->NotifyThresholdFrames,
-                static_cast<unsigned long long>(liveAsio->ProducerBlocksDone));
+            sb.PutStr("  ASIO Runtime   : ").PutStr(activeCpuStr.CStr())
+              .PutStr(" (target ").PutStr(targetCpuStr.CStr())
+              .PutStr(", ").PutStr(noMmcssActive ? "NO-MMCSS" : "MMCSS")
+              .PutStr(") | Buf=").PutU32(liveAsio->AsioBufferFrames)
+              .PutStr(" fr | RingCap=").PutU32(liveAsio->RingCapacityFrames)
+              .PutStr(" fr | LowWater=").PutU32(liveAsio->NotifyThresholdFrames)
+              .PutStr(" fr | Blocks=").PutU64(liveAsio->ProducerBlocksDone).PutChar('\n');
         } else {
-            std::printf("  ASIO Runtime   : idle (SHM unmapped; target %s)\n", targetCpuStr);
+            sb.PutStr("  ASIO Runtime   : idle (SHM unmapped; target ").PutStr(targetCpuStr.CStr()).PutStr(")\n");
         }
         {
             bool nmExists = false;
@@ -532,13 +529,14 @@ void PrintStatsSnapshot(const NUDDC_STATS_OUT& s,
                                ? "NO-MMCSS"
                                : "MMCSS")
                         : "idle";
-                std::printf("  ASIO Scheduler : live=%s | HKCU NoMmcssDedicatedCore=%u (%s)\n",
-                            liveSched,
-                            nmExists ? nmVal : 0U,
-                            optInOn ? "opt-in ON"
-                                    : (optInBad ? "OFF - invalid value; requires 1" : "OFF"));
+                sb.PutStr("  ASIO Scheduler : live=").PutStr(liveSched)
+                  .PutStr(" | HKCU NoMmcssDedicatedCore=").PutU32(nmExists ? nmVal : 0U)
+                  .PutStr(" (").PutStr(optInOn ? "opt-in ON"
+                                               : (optInBad ? "OFF - invalid value; requires 1" : "OFF"))
+                  .PutStr(")\n");
             }
         }
+        FlushOut(sb);
     }
 
     PrintTuningSummary(s.CurrentTuning, s.SampleRateHz, liveAsio);
@@ -551,7 +549,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
     std::string parseErr;
 
     if (!ParseStatsArgs(argc, argv, watch, watchMs, reset, parseErr)) {
-        std::fprintf(stderr, "[ERR] %s\n", parseErr.c_str());
+        WriteErrLine("[ERR] ", parseErr.c_str());
         return 1;
     }
 
@@ -559,7 +557,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
     std::string err;
     /* Open write-capable handle in --watch mode so TelemetryMode=1 can be enabled & restored. */
     if (!client.Open(deviceIndex, watch, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
@@ -587,7 +585,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
                 if (!cli.LastErrorWasDisconnect()) {
                     std::string relErr;
                     if (cli.SetTelemetryLease(false, relErr)) {
-                        std::printf("\n[INFO] Released FileObject TelemetryLease (Silent restored).\n");
+                        WriteOutStr("\n[INFO] Released FileObject TelemetryLease (Silent restored).\n");
                         std::fflush(stdout);
                     }
                 }
@@ -598,7 +596,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
                 return;
             }
             if (cli.LastErrorWasDisconnect()) {
-                std::fprintf(stderr, "\n[INFO] Device disconnected; skipping TelemetryMode restore.\n");
+                WriteErrLine("\n[INFO] ", "Device disconnected; skipping TelemetryMode restore.");
                 return;
             }
             NUDDC_STATS_OUT latest{};
@@ -613,12 +611,14 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
             restoreReq.TelemetryMode = origTelemetryMode;
             NUDDC_TUNING_PARAMS eff{};
             if (cli.SetTuningLive(restoreReq, eff, restoreErr)) {
-                std::printf("\n[INFO] Restored TelemetryMode=%s.\n",
-                            TelemetryModeToString(origTelemetryMode));
+                StackBuf<128> sb;
+                sb.PutStr("\n[INFO] Restored TelemetryMode=")
+                  .PutStr(TelemetryModeToString(origTelemetryMode))
+                  .PutStr(".\n");
+                WriteOut(sb);
                 std::fflush(stdout);
             } else {
-                std::fprintf(stderr, "\n[WARN] Failed to restore TelemetryMode: %s\n",
-                             restoreErr.c_str());
+                WriteErrLine("\n[WARN] Failed to restore TelemetryMode: ", restoreErr.c_str());
             }
         }
     } telemGuard(client);
@@ -626,7 +626,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
     if (watch) {
         NUDDC_STATS_OUT initStats{};
         if (!client.GetStats(false, initStats, err)) {
-            std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+            WriteErrLine("[ERR] ", err.c_str());
             return 1;
         }
         telemGuard.fallbackTuning = initStats.CurrentTuning;
@@ -635,7 +635,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
             std::string leaseErr;
             if (client.SetTelemetryLease(true, leaseErr)) {
                 telemGuard.leaseHeld = true;
-                std::printf("[INFO] Acquired FileObject TelemetryLease for --watch "
+                WriteOutStr("[INFO] Acquired FileObject TelemetryLease for --watch "
                             "(auto-releases on exit/Ctrl+C/crash; Silent tuning untouched).\n\n");
             } else if (client.LastWin32Error() == ERROR_INVALID_FUNCTION) {
                 /* Legacy driver fallback */
@@ -647,16 +647,17 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
                 NUDDC_TUNING_PARAMS eff{};
                 if (client.SetTuningLive(req, eff, err)) {
                     telemGuard.needLegacyRestore = true;
-                    std::printf("[INFO] Temporarily enabled TelemetryMode=1 (Full, legacy fallback) for --watch "
-                                "(will restore to %s on exit/Ctrl+C).\n\n",
-                                TelemetryModeToString(telemGuard.origTelemetryMode));
+                    StackBuf<192> sb;
+                    sb.PutStr("[INFO] Temporarily enabled TelemetryMode=1 (Full, legacy fallback) for --watch "
+                              "(will restore to ")
+                      .PutStr(TelemetryModeToString(telemGuard.origTelemetryMode))
+                      .PutStr(" on exit/Ctrl+C).\n\n");
+                    WriteOut(sb);
                 } else {
-                    std::fprintf(stderr, "[WARN] Could not temporarily enable full telemetry: %s\n",
-                                 err.c_str());
+                    WriteErrLine("[WARN] Could not temporarily enable full telemetry: ", err.c_str());
                 }
             } else {
-                std::fprintf(stderr, "[WARN] Could not acquire TelemetryLease: %s\n",
-                             leaseErr.c_str());
+                WriteErrLine("[WARN] Could not acquire TelemetryLease: ", leaseErr.c_str());
             }
         }
     }
@@ -665,7 +666,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
     do {
         NUDDC_STATS_OUT stats{};
         if (!client.GetStats(reset, stats, err)) {
-            std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+            WriteErrLine("[ERR] ", err.c_str());
             return 1;
         }
         NUDDC_ASIO_INFO_OUT asioInfo{};
@@ -674,7 +675,7 @@ int CmdStats(uint32_t deviceIndex, int argc, char* argv[]) {
         PrintStatsSnapshot(stats, reset, hasAsioInfo ? &asioInfo : nullptr);
         std::fflush(stdout);
         if (watch && !g_cancelRequested.load(std::memory_order_acquire)) {
-            std::printf("\n");
+            WriteOutStr("\n");
             std::fflush(stdout);
             if (hCancel != nullptr) {
                 (void)WaitForSingleObject(hCancel, watchMs);
@@ -694,7 +695,7 @@ int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
         bool dryAsioOnly = false;
         std::string dryErr;
         if (!ParseTuneArgs(argc, argv, dryReq, dryModified, dryAsioOnly, dryErr)) {
-            std::fprintf(stderr, "[ERR] %s\n", dryErr.c_str());
+            WriteErrLine("[ERR] ", dryErr.c_str());
             return 1;
         }
     }
@@ -702,13 +703,13 @@ int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
     NuddcClient client;
     std::string err;
     if (!client.Open(deviceIndex, argc > 0, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
     NUDDC_STATS_OUT stats{};
     if (!client.GetStats(false, stats, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
@@ -716,8 +717,10 @@ int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
         NUDDC_ASIO_INFO_OUT asioInfo{};
         std::string asioErr;
         const bool hasAsioInfo = client.GetAsioInfo(asioInfo, asioErr);
-        std::printf("=== Current Live Tuning (%u Hz, Owner: %s) ===\n",
-                    stats.SampleRateHz, StreamOwnerToString(stats.StreamOwner));
+        StackBuf<128> sb;
+        sb.PutStr("=== Current Live Tuning (").PutU32(stats.SampleRateHz)
+          .PutStr(" Hz, Owner: ").PutStr(StreamOwnerToString(stats.StreamOwner)).PutStr(") ===\n");
+        WriteOut(sb);
         PrintTuningSummary(stats.CurrentTuning, stats.SampleRateHz, hasAsioInfo ? &asioInfo : nullptr);
         return 0;
     }
@@ -727,13 +730,13 @@ int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
     bool touchedAsioOnly = false;
     std::string parseErr;
     if (!ParseTuneArgs(argc, argv, req, modified, touchedAsioOnly, parseErr)) {
-        std::fprintf(stderr, "[ERR] %s\n", parseErr.c_str());
+        WriteErrLine("[ERR] ", parseErr.c_str());
         return 1;
     }
 
     NUDDC_TUNING_PARAMS eff{};
     if (!client.SetTuningLive(req, eff, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
@@ -741,11 +744,15 @@ int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
     std::string asioErr;
     const bool hasAsioInfo = client.GetAsioInfo(asioInfo, asioErr);
 
-    std::printf("=== Applied Live Tuning (%u Hz, Owner: %s) ===\n",
-                stats.SampleRateHz, StreamOwnerToString(stats.StreamOwner));
+    {
+        StackBuf<128> sb;
+        sb.PutStr("=== Applied Live Tuning (").PutU32(stats.SampleRateHz)
+          .PutStr(" Hz, Owner: ").PutStr(StreamOwnerToString(stats.StreamOwner)).PutStr(") ===\n");
+        WriteOut(sb);
+    }
     PrintTuningSummary(eff, stats.SampleRateHz, hasAsioInfo ? &asioInfo : nullptr);
     if (touchedAsioOnly && stats.StreamOwner == NUDDC_OWNER_WASAPI) {
-        std::printf("[NOTE] --asio-cpu / --simd / --batch are ASIO-only settings; "
+        WriteOutStr("[NOTE] --asio-cpu / --simd / --batch are ASIO-only settings; "
                     "stored for next ASIO stream (active WASAPI playback unaffected).\n");
     }
     PrintClampedNote(eff.ClampedFlags);
@@ -759,20 +766,20 @@ int CmdPreset(uint32_t deviceIndex, int argc, char* argv[]) {
     std::string parseErr;
 
     if (!ParsePresetArgs(argc, argv, preset, saveBuffer, keepTelemetry, parseErr)) {
-        std::fprintf(stderr, "[ERR] %s\n", parseErr.c_str());
+        WriteErrLine("[ERR] ", parseErr.c_str());
         return 1;
     }
 
     NuddcClient client;
     std::string err;
     if (!client.Open(deviceIndex, true, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
     NUDDC_STATS_OUT stats{};
     if (!client.GetStats(false, stats, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
@@ -781,7 +788,7 @@ int CmdPreset(uint32_t deviceIndex, int argc, char* argv[]) {
 
     NUDDC_TUNING_PARAMS eff{};
     if (!client.SetTuningLive(req, eff, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
@@ -789,30 +796,42 @@ int CmdPreset(uint32_t deviceIndex, int argc, char* argv[]) {
     std::string asioErr;
     const bool hasAsioInfo = client.GetAsioInfo(asioInfo, asioErr);
 
-    std::printf("=== Applied Preset: %s (%u Hz, Owner: %s) ===\n",
-                TuningPresetToString(preset),
-                stats.SampleRateHz,
-                StreamOwnerToString(stats.StreamOwner));
+    {
+        StackBuf<160> sb;
+        sb.PutStr("=== Applied Preset: ").PutStr(TuningPresetToString(preset))
+          .PutStr(" (").PutU32(stats.SampleRateHz)
+          .PutStr(" Hz, Owner: ").PutStr(StreamOwnerToString(stats.StreamOwner)).PutStr(") ===\n");
+        WriteOut(sb);
+    }
     PrintTuningSummary(eff, stats.SampleRateHz, hasAsioInfo ? &asioInfo : nullptr);
     PrintClampedNote(eff.ClampedFlags);
 
     const uint32_t recBuf = PresetRecommendedBufferFrames(preset);
-    std::printf("Recommended ASIO Buffer : %s\n", PresetRecommendedBufferLabel(preset));
+    {
+        StackBuf<160> sb;
+        sb.PutStr("Recommended ASIO Buffer : ").PutStr(PresetRecommendedBufferLabel(preset)).PutChar('\n');
+        WriteOut(sb);
+    }
     if (saveBuffer) {
         if (!WritePreferredBufferFrames(recBuf, err)) {
-            std::fprintf(stderr, "[ERR] Failed to save HKCU buffer setting: %s\n", err.c_str());
+            WriteErrLine("[ERR] Failed to save HKCU buffer setting: ", err.c_str());
             return 1;
         }
-        std::printf("[OK] Saved HKCU\\Software\\NuddcUnofficial\\PreferredBufferFrames = %s\n"
-                    "     Restart ASIO stream (next createBuffers) for the player to adopt the buffer size.\n",
-                    FormatBufferSetting(true, recBuf).c_str());
+        StackBuf<256> sb;
+        sb.PutStr("[OK] Saved HKCU\\Software\\NuddcUnofficial\\PreferredBufferFrames = ");
+        FormatBufferSettingTo(sb, true, recBuf);
+        sb.PutStr("\n     Restart ASIO stream (next createBuffers) for the player to adopt the buffer size.\n");
+        WriteOut(sb);
     } else {
         if (recBuf == 0U) {
-            std::printf("[TIP] Pass --save-buffer or run 'nuddc-ctl buffer --frames auto' "
+            WriteOutStr("[TIP] Pass --save-buffer or run 'nuddc-ctl buffer --frames auto' "
                         "to persist ASIO buffer size in HKCU.\n");
         } else {
-            std::printf("[TIP] Pass --save-buffer or run 'nuddc-ctl buffer --frames %u' "
-                        "to persist ASIO buffer size in HKCU.\n", recBuf);
+            StackBuf<160> sb;
+            sb.PutStr("[TIP] Pass --save-buffer or run 'nuddc-ctl buffer --frames ")
+              .PutU32(recBuf)
+              .PutStr("' to persist ASIO buffer size in HKCU.\n");
+            WriteOut(sb);
         }
     }
 
@@ -830,18 +849,18 @@ int CmdBuffer(int argc, char* argv[]) {
             show = true;
         } else if (Eq(opt, "--frames")) {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "[ERR] Missing value for --frames (expected 'auto', 'harmonic', 'harmonic-long', or 64..8192 multiple of 8).\n");
+                WriteErrLine("[ERR] ", "Missing value for --frames (expected 'auto', 'harmonic', 'harmonic-long', or 64..8192 multiple of 8).");
                 return 1;
             }
             const char* val = argv[++i];
             std::string parseErr;
             if (!ParseBufferFramesArg(val, targetFrames, parseErr)) {
-                std::fprintf(stderr, "[ERR] %s\n", parseErr.c_str());
+                WriteErrLine("[ERR] ", parseErr.c_str());
                 return 1;
             }
             hasFrames = true;
         } else {
-            std::fprintf(stderr, "[ERR] Unknown buffer option: %s\n", opt);
+            WriteErrLine("[ERR] Unknown buffer option: ", opt);
             return 1;
         }
     }
@@ -853,29 +872,32 @@ int CmdBuffer(int argc, char* argv[]) {
     std::string err;
     if (hasFrames) {
         if (!WritePreferredBufferFrames(targetFrames, err)) {
-            std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+            WriteErrLine("[ERR] ", err.c_str());
             return 1;
         }
-        std::printf(
-            "=== Updated HKCU Preferred ASIO Buffer ===\n"
-            "Key   : HKCU\\Software\\NuddcUnofficial\n"
-            "Value : PreferredBufferFrames = %s\n"
-            "Note  : Applies on next ASIO createBuffers() (x64 & x86 shared, no UAC required).\n",
-            FormatBufferSetting(true, targetFrames).c_str());
+        StackBuf<320> sb;
+        sb.PutStr("=== Updated HKCU Preferred ASIO Buffer ===\n"
+                  "Key   : HKCU\\Software\\NuddcUnofficial\n"
+                  "Value : PreferredBufferFrames = ");
+        FormatBufferSettingTo(sb, true, targetFrames);
+        sb.PutStr("\nNote  : Applies on next ASIO createBuffers() (x64 & x86 shared, no UAC required).\n");
+        WriteOut(sb);
     }
 
     if (show) {
         bool exists = false;
         uint32_t currentFrames = 0U;
         if (!ReadPreferredBufferFrames(exists, currentFrames, err)) {
-            std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+            WriteErrLine("[ERR] ", err.c_str());
             return 1;
         }
-        std::printf(
-            "=== Current HKCU Preferred ASIO Buffer ===\n"
-            "Key   : HKCU\\Software\\NuddcUnofficial\n"
-            "Value : PreferredBufferFrames = %s\n",
-            FormatBufferSetting(exists, currentFrames).c_str());
+        StackBuf<256> sb;
+        sb.PutStr("=== Current HKCU Preferred ASIO Buffer ===\n"
+                  "Key   : HKCU\\Software\\NuddcUnofficial\n"
+                  "Value : PreferredBufferFrames = ");
+        FormatBufferSettingTo(sb, exists, currentFrames);
+        sb.PutChar('\n');
+        WriteOut(sb);
     }
 
     return 0;
@@ -993,10 +1015,15 @@ struct DiagEmitter {
     uint32_t warnCount = 0U;
     uint32_t errCount  = 0U;
 
-    void Ok(const char* msg) const { std::printf("[OK]   %s\n", msg); }
-    void Info(const char* msg) const { std::printf("[INFO] %s\n", msg); }
-    void Warn(const char* msg) { ++warnCount; std::printf("[WARN] %s\n", msg); }
-    void Fail(const char* msg) { ++errCount; std::printf("[ERR]  %s\n", msg); }
+    void Emit(const char* tag, const char* msg) const noexcept {
+        WriteOutStr(tag);
+        WriteOutStr(msg);
+        WriteOutStr("\n");
+    }
+    void Ok(const char* msg) const noexcept { Emit("[OK]   ", msg); }
+    void Info(const char* msg) const noexcept { Emit("[INFO] ", msg); }
+    void Warn(const char* msg) noexcept { ++warnCount; Emit("[WARN] ", msg); }
+    void Fail(const char* msg) noexcept { ++errCount; Emit("[ERR]  ", msg); }
 };
 
 std::wstring ResolveAsioInstallDir() {
@@ -1089,9 +1116,12 @@ int PrintDiagReport(uint32_t deviceIndex,
     auto warn = [&](const char* msg) { emit.Warn(msg); };
     auto fail = [&](const char* msg) { emit.Fail(msg); };
 
-    char lineBuf[512]{};
+    StackBuf<768> sb;
 
-    std::printf("=== NU-DDC Unofficial Driver Diagnostic Report (nuddc-ctl v%s) ===\n", kCtlVersionStr);
+    sb.PutStr("=== NU-DDC Unofficial Driver Diagnostic Report (nuddc-ctl v")
+      .PutStr(kCtlVersionStr)
+      .PutStr(") ===\n");
+    FlushOut(sb);
 
     /* 0. Live kernel version, IOCTL parity, TESTSIGNING, COM & stale-DLL audit */
     {
@@ -1117,7 +1147,8 @@ int PrintDiagReport(uint32_t deviceIndex,
         const REGSAM comViews[2] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
         const char*  comLabels[2] = { "x64", "x86" };
         bool comAllOk = true;
-        std::string comSummary;
+        sb.Reset();
+        sb.PutStr("ASIO COM InprocServer32: ");
         for (int vi = 0; vi < 2; ++vi) {
             std::wstring dllPath;
             std::wstring threadModel;
@@ -1135,13 +1166,12 @@ int PrintDiagReport(uint32_t deviceIndex,
                 : INVALID_FILE_ATTRIBUTES;
             const bool exists = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0U);
             const bool tmOk   = hasTm && ContainsAsciiCaseInsensitive(threadModel.c_str(), L"Both");
-            if (!comSummary.empty()) { comSummary += " | "; }
-            comSummary += comLabels[vi];
-            comSummary += (exists && tmOk) ? "=OK" : (exists ? "=TM_MISMATCH" : "=MISSING");
+            if (vi > 0) { sb.PutStr(" | "); }
+            sb.PutStr(comLabels[vi]).PutStr((exists && tmOk) ? "=OK" : (exists ? "=TM_MISMATCH" : "=MISSING"));
             if (!exists || !tmOk) { comAllOk = false; }
         }
-        std::snprintf(lineBuf, sizeof(lineBuf), "ASIO COM InprocServer32: %s.", comSummary.c_str());
-        if (comAllOk) { ok(lineBuf); } else { warn(lineBuf); }
+        sb.PutChar('.');
+        if (comAllOk) { ok(sb.CStr()); } else { warn(sb.CStr()); }
 
         std::wstring oldPattern = ResolveAsioInstallDir();
         oldPattern += L"\\nuddc_asio*.dll.old.*";
@@ -1152,10 +1182,11 @@ int PrintDiagReport(uint32_t deviceIndex,
             std::string firstOld = WideToUtf8(fd.cFileName);
             do { ++oldCount; } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "Leftover locked ASIO DLL backup(s) detected (%u, e.g. %s): close & reopen audio players to load upgraded DLL!",
-                          oldCount, firstOld.c_str());
-            warn(lineBuf);
+            sb.Reset();
+            sb.PutStr("Leftover locked ASIO DLL backup(s) detected (").PutU32(oldCount)
+              .PutStr(", e.g. ").PutStr(firstOld.c_str())
+              .PutStr("): close & reopen audio players to load upgraded DLL!");
+            warn(sb.CStr());
         } else {
             ok("Installed ASIO DLL directory clean (0 leftover *.old.* stale DLLs).");
         }
@@ -1189,14 +1220,13 @@ int PrintDiagReport(uint32_t deviceIndex,
                 }
                 const std::string drvVerUtf8 = WideToUtf8(drvVer);
                 const std::string infPathUtf8 = WideToUtf8(infPath);
-                std::snprintf(lineBuf, sizeof(lineBuf),
-                              "Live PnP Driver: v%s (%s).",
-                              drvVerUtf8.empty() ? "unknown" : drvVerUtf8.c_str(),
-                              infPathUtf8.empty() ? "unknown" : infPathUtf8.c_str());
+                sb.Reset();
+                sb.PutStr("Live PnP Driver: v").PutStr(drvVerUtf8.empty() ? "unknown" : drvVerUtf8.c_str())
+                  .PutStr(" (").PutStr(infPathUtf8.empty() ? "unknown" : infPathUtf8.c_str()).PutStr(").");
                 if (drvVerUtf8 == kCtlVersionStr) {
-                    ok(lineBuf);
+                    ok(sb.CStr());
                 } else {
-                    warn(lineBuf);
+                    warn(sb.CStr());
                 }
             }
 
@@ -1215,12 +1245,11 @@ int PrintDiagReport(uint32_t deviceIndex,
                 RegCloseKey(hDevParamKey);
             }
             if ((hasEpm && epm != 0U) || (hasSs && ss != 0U) || (hasD3Idle && d3Idle != 0U)) {
-                std::snprintf(lineBuf, sizeof(lineBuf),
-                              "USB power-saving flags enabled on NU-DDC (EPM=%lu, SS=%lu, D3Idle=%lu).",
-                              static_cast<unsigned long>(epm),
-                              static_cast<unsigned long>(ss),
-                              static_cast<unsigned long>(d3Idle));
-                warn(lineBuf);
+                sb.Reset();
+                sb.PutStr("USB power-saving flags enabled on NU-DDC (EPM=").PutU32(static_cast<uint32_t>(epm))
+                  .PutStr(", SS=").PutU32(static_cast<uint32_t>(ss))
+                  .PutStr(", D3Idle=").PutU32(static_cast<uint32_t>(d3Idle)).PutStr(").");
+                warn(sb.CStr());
             } else {
                 ok("NU-DDC USB selective-suspend / D3-idle flags: DISABLED (0).");
             }
@@ -1282,19 +1311,17 @@ int PrintDiagReport(uint32_t deviceIndex,
                     hasAffMask   = QueryRegBinaryU64Open(hAffKey, L"AssignmentSetOverride", affMask);
                     RegCloseKey(hAffKey);
                 }
-                char affDesc[64]{};
+                const std::string pciUtf8 = WideToUtf8(pciId);
+                sb.Reset();
+                sb.PutStr("USB Host (idle-safe): ").PutStr(pciUtf8.c_str())
+                  .PutStr(" | Hub siblings=").PutU32(siblingCount)
+                  .PutStr(" | IRQ Affinity=");
                 if (hasDevPolicy && devPolicy == 4U && hasAffMask) {
-                    std::snprintf(affDesc, sizeof(affDesc), "Pinned (Policy=4, Mask=0x%llX)",
-                                  static_cast<unsigned long long>(affMask));
+                    sb.PutStr("Pinned (Policy=4, Mask=0x").PutHex(affMask, true).PutStr(").");
                 } else {
-                    std::snprintf(affDesc, sizeof(affDesc), "Default (OS scheduler)");
+                    sb.PutStr("Default (OS scheduler).");
                 }
-                std::snprintf(lineBuf, sizeof(lineBuf),
-                              "USB Host (idle-safe): %s | Hub siblings=%u | IRQ Affinity=%s.",
-                              WideToUtf8(pciId).c_str(),
-                              siblingCount,
-                              affDesc);
-                ok(lineBuf);
+                ok(sb.CStr());
             }
         }
     }
@@ -1318,11 +1345,10 @@ int PrintDiagReport(uint32_t deviceIndex,
     if (caps.VendorId == 0x20B1U && caps.ProductId == 0x3066U) {
         ok("USB ID matches WATERFALL NU-DDC (VID_20B1&PID_3066).");
     } else {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Unexpected USB ID: VID=0x%x PID=0x%x",
-                      static_cast<unsigned>(caps.VendorId),
-                      static_cast<unsigned>(caps.ProductId));
-        warn(lineBuf);
+        sb.Reset();
+        sb.PutStr("Unexpected USB ID: VID=0x").PutHex(static_cast<uint64_t>(caps.VendorId), false)
+          .PutStr(" PID=0x").PutHex(static_cast<uint64_t>(caps.ProductId), false);
+        warn(sb.CStr());
     }
 
     if (caps.AcInterfaceNumber == 0 && caps.ClockSelectorId == 40 &&
@@ -1330,14 +1356,13 @@ int PrintDiagReport(uint32_t deviceIndex,
         caps.DfuInterfaceNumber == 2) {
         ok("UAC2 topology verified (AC=0, Sel=40, Clk=41, FU=10, DFU=2 isolated).");
     } else {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Topology differs from NU-DDC profile (AC=%u, Sel=%u, Clk=%u, FU=%u, DFU=%u).",
-                      static_cast<unsigned>(caps.AcInterfaceNumber),
-                      static_cast<unsigned>(caps.ClockSelectorId),
-                      static_cast<unsigned>(caps.ClockSourceId),
-                      static_cast<unsigned>(caps.FeatureUnitId),
-                      static_cast<unsigned>(caps.DfuInterfaceNumber));
-        warn(lineBuf);
+        sb.Reset();
+        sb.PutStr("Topology differs from NU-DDC profile (AC=").PutU32(caps.AcInterfaceNumber)
+          .PutStr(", Sel=").PutU32(caps.ClockSelectorId)
+          .PutStr(", Clk=").PutU32(caps.ClockSourceId)
+          .PutStr(", FU=").PutU32(caps.FeatureUnitId)
+          .PutStr(", DFU=").PutU32(caps.DfuInterfaceNumber).PutStr(").");
+        warn(sb.CStr());
     }
 
     const bool fuVerified =
@@ -1345,31 +1370,30 @@ int PrintDiagReport(uint32_t deviceIndex,
         ((caps.FuInitNormalized & (NUDDC_FU_NORM_UNMUTED | NUDDC_FU_NORM_VOL_RESET_0DB)) ==
          (NUDDC_FU_NORM_UNMUTED | NUDDC_FU_NORM_VOL_RESET_0DB));
     if (fuVerified) {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Feature Unit 10 bit-perfect guard active (flags=0x%x).",
-                      static_cast<unsigned>(caps.FuInitNormalized));
-        ok(lineBuf);
+        sb.Reset();
+        sb.PutStr("Feature Unit 10 bit-perfect guard active (flags=0x")
+          .PutHex(static_cast<uint64_t>(caps.FuInitNormalized), false).PutStr(").");
+        ok(sb.CStr());
     } else {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Feature Unit 10 normalization not verified (FuInitNormalized=0x%x).",
-                      static_cast<unsigned>(caps.FuInitNormalized));
-        warn(lineBuf);
+        sb.Reset();
+        sb.PutStr("Feature Unit 10 normalization not verified (FuInitNormalized=0x")
+          .PutHex(static_cast<uint64_t>(caps.FuInitNormalized), false).PutStr(").");
+        warn(sb.CStr());
     }
 
     /* 2. Stream & USB error checks */
     if (stats.StreamState == NUDDC_STATE_ERROR) {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Stream is in ERROR state (Owner: %s).",
-                      StreamOwnerToString(stats.StreamOwner));
-        fail(lineBuf);
+        sb.Reset();
+        sb.PutStr("Stream is in ERROR state (Owner: ")
+          .PutStr(StreamOwnerToString(stats.StreamOwner)).PutStr(").");
+        fail(sb.CStr());
     } else {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Stream state: %s (Owner: %s, %u Hz, %s).",
-                      StreamStateToString(stats.StreamState),
-                      StreamOwnerToString(stats.StreamOwner),
-                      stats.SampleRateHz,
-                      FormatTagToString(stats.FormatTag));
-        ok(lineBuf);
+        sb.Reset();
+        sb.PutStr("Stream state: ").PutStr(StreamStateToString(stats.StreamState))
+          .PutStr(" (Owner: ").PutStr(StreamOwnerToString(stats.StreamOwner))
+          .PutStr(", ").PutU32(stats.SampleRateHz)
+          .PutStr(" Hz, ").PutStr(FormatTagToString(stats.FormatTag)).PutStr(").");
+        ok(sb.CStr());
     }
 
     const bool streamRunning = (stats.StreamState == NUDDC_STATE_RUNNING);
@@ -1390,33 +1414,26 @@ int PrintDiagReport(uint32_t deviceIndex,
         if (stats.DroppedPacketCount == 0U && stats.LastUsbdStatus == 0U) {
             ok("Zero XRUN / dropped packets / BadStartFrame / USBD errors.");
         } else {
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "Zero active XRUN (stopped-stream cancel artifact ignored: Dropped=%u, LastUsbdStatus=0x%08X).",
-                          stats.DroppedPacketCount,
-                          stats.LastUsbdStatus);
-            ok(lineBuf);
+            sb.Reset();
+            sb.PutStr("Zero active XRUN (stopped-stream cancel artifact ignored: Dropped=")
+              .PutU32(stats.DroppedPacketCount)
+              .PutStr(", LastUsbdStatus=0x").PutHex(static_cast<uint64_t>(stats.LastUsbdStatus), true, 8U)
+              .PutStr(").");
+            ok(sb.CStr());
         }
     } else {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Stream errors detected: Underrun=%u, Dropped=%u, BadStartFrame=%u, LastUsbdStatus=0x%X",
-                      stats.RingUnderrunCount,
-                      stats.DroppedPacketCount,
-                      stats.BadStartFrameCount,
-                      stats.LastUsbdStatus);
-        warn(lineBuf);
+        sb.Reset();
+        sb.PutStr("Stream errors detected: Underrun=").PutU32(stats.RingUnderrunCount)
+          .PutStr(", Dropped=").PutU32(stats.DroppedPacketCount)
+          .PutStr(", BadStartFrame=").PutU32(stats.BadStartFrameCount)
+          .PutStr(", LastUsbdStatus=0x").PutHex(static_cast<uint64_t>(stats.LastUsbdStatus), true);
+        warn(sb.CStr());
     }
 
     /* 3. Zero-Copy, Contiguous DMA, <4GB DMA, 64KB WaveRT & Chained MDL checks */
     const NUDDC_TUNING_PARAMS& t = stats.CurrentTuning;
     {
         const uint64_t totalUrbs = stats.ZeroCopyUrbCount + stats.CopyFallbackUrbCount;
-        const std::string contigStr = ContiguousDmaFlagsToString(stats.ContiguousDmaFlags);
-        char pctPart[32]{};
-        if (totalUrbs > 0ULL) {
-            const double pct = (100.0 * static_cast<double>(stats.ZeroCopyUrbCount)) /
-                               static_cast<double>(totalUrbs);
-            std::snprintf(pctPart, sizeof(pctPart), ", %.2f%% ZC", pct);
-        }
         /*
          * ASIO SHM uses a BSOD-safe kernel Section object (pageable-quota VAD pinned for
          * Zero-Copy DMA) rather than MmAllocateContiguousNodeMemory, so ASIO requires
@@ -1431,19 +1448,23 @@ int PrintDiagReport(uint32_t deviceIndex,
             (stats.StreamState == NUDDC_STATE_RUNNING &&
              (stats.ContiguousDmaFlags & expectedContig) != expectedContig);
 
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "DMA Zero-Copy=%u (zc_urbs=%llu, copy_fallback=%llu%s), ContiguousDma=0x%X (%s).%s",
-                      t.ZeroCopyMode,
-                      static_cast<unsigned long long>(stats.ZeroCopyUrbCount),
-                      static_cast<unsigned long long>(stats.CopyFallbackUrbCount),
-                      pctPart,
-                      stats.ContiguousDmaFlags,
-                      contigStr.c_str(),
-                      nonContigWarn ? " (Non-contiguous fallback occurred.)" : "");
+        sb.Reset();
+        sb.PutStr("DMA Zero-Copy=").PutU32(t.ZeroCopyMode)
+          .PutStr(" (zc_urbs=").PutU64(stats.ZeroCopyUrbCount)
+          .PutStr(", copy_fallback=").PutU64(stats.CopyFallbackUrbCount);
+        if (totalUrbs > 0ULL) {
+            const double pct = (100.0 * static_cast<double>(stats.ZeroCopyUrbCount)) /
+                               static_cast<double>(totalUrbs);
+            sb.PutStr(", ").PutFixed(pct, 2U).PutStr("% ZC");
+        }
+        sb.PutStr("), ContiguousDma=0x").PutHex(static_cast<uint64_t>(stats.ContiguousDmaFlags), true).PutStr(" (");
+        FormatContiguousDmaFlagsTo(sb, stats.ContiguousDmaFlags);
+        sb.PutStr(").");
         if (nonContigWarn) {
-            warn(lineBuf);
+            sb.PutStr(" (Non-contiguous fallback occurred.)");
+            warn(sb.CStr());
         } else {
-            ok(lineBuf);
+            ok(sb.CStr());
         }
 
         /* xHCI <4 GB physical DMA check (informational OK for both <4GB and 64-bit SG fallback) */
@@ -1458,25 +1479,28 @@ int PrintDiagReport(uint32_t deviceIndex,
                     (stats.StreamOwner == NUDDC_OWNER_ASIO) &&
                     ((stats.ContiguousDmaFlags & NUDDC_DMA_FLAG_SHM_BELOW_4GB) == 0U) &&
                     (t.ZeroCopyMode != 0U || stats.ZeroCopyUrbCount > 0ULL);
+                sb.Reset();
                 if (asioZcShm64) {
-                    std::snprintf(lineBuf, sizeof(lineBuf),
-                                  "xHCI DMA: Pools <4GB (%s); ASIO Zero-Copy SHM uses native 64-bit SG DMA (ZwCreateSection).",
-                                  ContiguousDmaFlagsToString(presentBelow4Gb).c_str());
+                    sb.PutStr("xHCI DMA: Pools <4GB (");
+                    FormatContiguousDmaFlagsTo(sb, presentBelow4Gb);
+                    sb.PutStr("); ASIO Zero-Copy SHM uses native 64-bit SG DMA (ZwCreateSection).");
                 } else {
                     const uint32_t displayBelow4Gb =
                         (stats.StreamOwner == NUDDC_OWNER_WASAPI)
                             ? presentBelow4Gb
                             : (presentBelow4Gb | (stats.ContiguousDmaFlags & NUDDC_DMA_FLAG_SHM_BELOW_4GB));
-                    std::snprintf(lineBuf, sizeof(lineBuf),
-                                  "xHCI <4GB physical DMA: ACTIVE (%s).",
-                                  ContiguousDmaFlagsToString(displayBelow4Gb).c_str());
+                    sb.PutStr("xHCI <4GB physical DMA: ACTIVE (");
+                    FormatContiguousDmaFlagsTo(sb, displayBelow4Gb);
+                    sb.PutStr(").");
                 }
-                ok(lineBuf);
+                ok(sb.CStr());
             } else {
-                std::snprintf(lineBuf, sizeof(lineBuf),
-                              "xHCI DMA: Using 64-bit physical DMA (>4GB fallback; present=0x%X, preferred=0x%X).",
-                              presentBelow4Gb, expectedBelow4Gb);
-                ok(lineBuf);
+                sb.Reset();
+                sb.PutStr("xHCI DMA: Using 64-bit physical DMA (>4GB fallback; present=0x")
+                  .PutHex(static_cast<uint64_t>(presentBelow4Gb), true)
+                  .PutStr(", preferred=0x")
+                  .PutHex(static_cast<uint64_t>(expectedBelow4Gb), true).PutStr(").");
+                ok(sb.CStr());
             }
         } else {
             const uint32_t anyBelow4Gb =
@@ -1484,10 +1508,11 @@ int PrintDiagReport(uint32_t deviceIndex,
                 (NUDDC_DMA_FLAG_SHM_BELOW_4GB | NUDDC_DMA_FLAG_OUT_BELOW_4GB |
                  NUDDC_DMA_FLAG_WASAPI_BELOW_4GB | NUDDC_DMA_FLAG_FB_BELOW_4GB);
             if (anyBelow4Gb != 0U) {
-                std::snprintf(lineBuf, sizeof(lineBuf),
-                              "xHCI <4GB physical DMA: READY (%s).",
-                              ContiguousDmaFlagsToString(anyBelow4Gb).c_str());
-                ok(lineBuf);
+                sb.Reset();
+                sb.PutStr("xHCI <4GB physical DMA: READY (");
+                FormatContiguousDmaFlagsTo(sb, anyBelow4Gb);
+                sb.PutStr(").");
+                ok(sb.CStr());
             } else {
                 ok("xHCI <4GB physical DMA: idle (pools not yet allocated).");
             }
@@ -1510,10 +1535,10 @@ int PrintDiagReport(uint32_t deviceIndex,
         } else if (actChained) {
             ok("Chained MDL (100% Zero-Copy wrap): ACTIVE (xHCI ChainedMdls supported; 0% wrap copy).");
         } else if (reqChained) {
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "Chained MDL (100%% Zero-Copy wrap): ENABLED (standby; xHCI capability=%s).",
-                          capChained ? "SUPPORTED" : "NOT SUPPORTED");
-            ok(lineBuf);
+            sb.Reset();
+            sb.PutStr("Chained MDL (100% Zero-Copy wrap): ENABLED (standby; xHCI capability=")
+              .PutStr(capChained ? "SUPPORTED" : "NOT SUPPORTED").PutStr(").");
+            ok(sb.CStr());
         } else {
             ok("Chained MDL (100% Zero-Copy wrap): OFF (disabled by tuning).");
         }
@@ -1526,19 +1551,16 @@ int PrintDiagReport(uint32_t deviceIndex,
         const double smooth = Fixed32_32ToDouble(stats.FbSmoothed32_32);
         const bool hasRate = (stats.SampleRateHz != 0U);
         const double ppm = hasRate ? PpmFromNominal(smooth, stats.SampleRateHz) : 0.0;
-        const std::string ppmTag = FormatPpmTag(smooth, stats.SampleRateHz);
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Feedback filter=%s, fb_urb=%ums, fb_align=%u, valid=%llu, "
-                      "smoothed=%.5f %s, invalid=%u, outlier=%u, spike_rej=%u.",
-                      FbFilterModeToString(t.FeedbackFilterMode),
-                      t.EffectiveFbUrbMs,
-                      t.FbPhaseAlign,
-                      static_cast<unsigned long long>(stats.FeedbackValidCount),
-                      smooth,
-                      ppmTag.c_str(),
-                      stats.FeedbackInvalidCount,
-                      stats.FeedbackOutlierCount,
-                      stats.FeedbackSpikeRejectedCount);
+        sb.Reset();
+        sb.PutStr("Feedback filter=").PutStr(FbFilterModeToString(t.FeedbackFilterMode))
+          .PutStr(", fb_urb=").PutU32(t.EffectiveFbUrbMs)
+          .PutStr("ms, fb_align=").PutU32(t.FbPhaseAlign)
+          .PutStr(", valid=").PutU64(stats.FeedbackValidCount)
+          .PutStr(", smoothed=").PutFixed(smooth, 5U).PutChar(' ');
+        FormatPpmTagTo(sb, smooth, stats.SampleRateHz);
+        sb.PutStr(", invalid=").PutU32(stats.FeedbackInvalidCount)
+          .PutStr(", outlier=").PutU32(stats.FeedbackOutlierCount)
+          .PutStr(", spike_rej=").PutU32(stats.FeedbackSpikeRejectedCount).PutChar('.');
         const uint64_t fbSpikeDenom =
             stats.FeedbackValidCount + static_cast<uint64_t>(stats.FeedbackSpikeRejectedCount);
         const bool excessiveSpikes =
@@ -1548,17 +1570,16 @@ int PrintDiagReport(uint32_t deviceIndex,
         const double absPpm = (ppm < 0.0) ? -ppm : ppm;
         if ((hasRate && absPpm > 500.0) || stats.FeedbackInvalidCount > 0U ||
             stats.FeedbackOutlierCount > 0U || excessiveSpikes) {
-            warn(lineBuf);
+            warn(sb.CStr());
         } else {
-            ok(lineBuf);
+            ok(sb.CStr());
         }
     } else {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Feedback configured: filter=%s, fb_urb=%ums, fb_align=%u (no samples yet).",
-                      FbFilterModeToString(t.FeedbackFilterMode),
-                      t.EffectiveFbUrbMs,
-                      t.FbPhaseAlign);
-        ok(lineBuf);
+        sb.Reset();
+        sb.PutStr("Feedback configured: filter=").PutStr(FbFilterModeToString(t.FeedbackFilterMode))
+          .PutStr(", fb_urb=").PutU32(t.EffectiveFbUrbMs)
+          .PutStr("ms, fb_align=").PutU32(t.FbPhaseAlign).PutStr(" (no samples yet).");
+        ok(sb.CStr());
     }
 
     {
@@ -1583,15 +1604,14 @@ int PrintDiagReport(uint32_t deviceIndex,
         const char* crystalState = (!streamRunning)
                                        ? "standby"
                                        : (crystalLocked ? "LOCKED" : "tracking");
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "ExtFlags=0x%04X (%s) | PpmCache=%s | CrystalLock=%s | Type2=%s | RateChangePreroll=%u ms.",
-                      static_cast<unsigned>(t.ExtFlags),
-                      ExtFlagsToString(t.ExtFlags).c_str(),
-                      ppmState,
-                      crystalState,
-                      type2Active ? "ACTIVE" : "standby",
-                      static_cast<unsigned>(t.RateChangePrerollMs));
-        ok(lineBuf);
+        sb.Reset();
+        sb.PutStr("ExtFlags=0x").PutHex(static_cast<uint64_t>(t.ExtFlags), true, 4U).PutStr(" (");
+        FormatExtFlagsTo(sb, t.ExtFlags);
+        sb.PutStr(") | PpmCache=").PutStr(ppmState)
+          .PutStr(" | CrystalLock=").PutStr(crystalState)
+          .PutStr(" | Type2=").PutStr(type2Active ? "ACTIVE" : "standby")
+          .PutStr(" | RateChangePreroll=").PutU32(static_cast<uint32_t>(t.RateChangePrerollMs)).PutStr(" ms.");
+        ok(sb.CStr());
     }
 
     /* 5. DPC, Telemetry, ASIO SIMD, Batch & Live ASIO Runtime (IOCTL 0x808) checks */
@@ -1600,31 +1620,30 @@ int PrintDiagReport(uint32_t deviceIndex,
     std::string diagRegErr;
     const bool diagBufReadOk = ReadPreferredBufferFrames(diagBufExists, diagPrefFrames, diagRegErr);
     {
-        const std::string diagBatchStr = FormatBatchSummaryForDisplay(
-            t, stats.SampleRateHz, hasAsioInfo ? &asioInfo : nullptr,
-            &diagBufExists, diagPrefFrames);
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Telemetry=%s, ASIO SIMD=%s, ASIO Batch=%s.",
-                      TelemetryModeToString(t.TelemetryMode),
-                      SimdModeToString(t.AsioSimdMode),
-                      diagBatchStr.c_str());
-        ok(lineBuf);
+        sb.Reset();
+        sb.PutStr("Telemetry=").PutStr(TelemetryModeToString(t.TelemetryMode))
+          .PutStr(", ASIO SIMD=").PutStr(SimdModeToString(t.AsioSimdMode))
+          .PutStr(", ASIO Batch=");
+        FormatBatchSummaryTo(sb, t, stats.SampleRateHz, hasAsioInfo ? &asioInfo : nullptr,
+                             &diagBufExists, diagPrefFrames);
+        sb.PutChar('.');
+        ok(sb.CStr());
 
         if (hasAsioInfo) {
             const uint32_t targetAsioCpu = asioInfo.RequestedAsioCpu;
-            char targetStr[32]{};
+            StackBuf<32> targetStr;
             if (targetAsioCpu == NUDDC_CPU_UNCHANGED) {
-                std::snprintf(targetStr, sizeof(targetStr), "auto");
+                targetStr.PutStr("auto");
             } else {
-                std::snprintf(targetStr, sizeof(targetStr), "#%u", targetAsioCpu);
+                targetStr.PutChar('#').PutU32(targetAsioCpu);
             }
             if ((asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_SHM_MAPPED) != 0U) {
                 const bool activeOwner = (asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER) != 0U;
-                char workerCpuStr[32]{};
+                StackBuf<32> workerCpuStr;
                 if (asioInfo.ActiveAsioCpuIndex == NUDDC_CPU_UNCHANGED) {
-                    std::snprintf(workerCpuStr, sizeof(workerCpuStr), "pending");
+                    workerCpuStr.PutStr("pending");
                 } else {
-                    std::snprintf(workerCpuStr, sizeof(workerCpuStr), "CPU #%u", asioInfo.ActiveAsioCpuIndex);
+                    workerCpuStr.PutStr("CPU #").PutU32(asioInfo.ActiveAsioCpuIndex);
                 }
                 const bool cpuMismatch =
                     streamRunning && activeOwner &&
@@ -1632,21 +1651,21 @@ int PrintDiagReport(uint32_t deviceIndex,
                     (asioInfo.ActiveAsioCpuIndex != NUDDC_CPU_UNCHANGED) &&
                     (asioInfo.ActiveAsioCpuIndex != targetAsioCpu);
                 const bool noMmcssActive = (asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE) != 0U;
-                std::snprintf(lineBuf, sizeof(lineBuf),
-                              "ASIO Runtime (IOCTL 0x808): %s | Worker=%s (target %s) | Sched=%s | Buf=%u fr | RingCap=%u fr | LowWater=%u fr.",
-                              activeOwner ? "ACTIVE_OWNER" : "SHM_MAPPED",
-                              workerCpuStr,
-                              targetStr,
-                              noMmcssActive ? "NO-MMCSS" : "MMCSS",
-                              asioInfo.AsioBufferFrames,
-                              asioInfo.RingCapacityFrames,
-                              asioInfo.NotifyThresholdFrames);
-                if (cpuMismatch) { warn(lineBuf); } else { ok(lineBuf); }
+                sb.Reset();
+                sb.PutStr("ASIO Runtime (IOCTL 0x808): ")
+                  .PutStr(activeOwner ? "ACTIVE_OWNER" : "SHM_MAPPED")
+                  .PutStr(" | Worker=").PutStr(workerCpuStr.CStr())
+                  .PutStr(" (target ").PutStr(targetStr.CStr())
+                  .PutStr(") | Sched=").PutStr(noMmcssActive ? "NO-MMCSS" : "MMCSS")
+                  .PutStr(" | Buf=").PutU32(asioInfo.AsioBufferFrames)
+                  .PutStr(" fr | RingCap=").PutU32(asioInfo.RingCapacityFrames)
+                  .PutStr(" fr | LowWater=").PutU32(asioInfo.NotifyThresholdFrames).PutStr(" fr.");
+                if (cpuMismatch) { warn(sb.CStr()); } else { ok(sb.CStr()); }
             } else {
-                std::snprintf(lineBuf, sizeof(lineBuf),
-                              "ASIO Runtime (IOCTL 0x808): idle (SHM unmapped; target %s).",
-                              targetStr);
-                ok(lineBuf);
+                sb.Reset();
+                sb.PutStr("ASIO Runtime (IOCTL 0x808): idle (SHM unmapped; target ")
+                  .PutStr(targetStr.CStr()).PutStr(").");
+                ok(sb.CStr());
             }
         }
     }
@@ -1663,11 +1682,11 @@ int PrintDiagReport(uint32_t deviceIndex,
 
     if (!diagEffFull) {
         if (stats.DpcCount > 0ULL) {
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "Silent telemetry active (DpcCount=%llu, 1st-DPC core=CPU #%u; QPC timing skipped).",
-                          static_cast<unsigned long long>(stats.DpcCount),
-                          stats.LastDpcCpuCore);
-            ok(lineBuf);
+            sb.Reset();
+            sb.PutStr("Silent telemetry active (DpcCount=").PutU64(stats.DpcCount)
+              .PutStr(", 1st-DPC core=CPU #").PutU32(stats.LastDpcCpuCore)
+              .PutStr("; QPC timing skipped).");
+            ok(sb.CStr());
         } else {
             ok("Silent telemetry active (DpcCount=0, stream idle; 1st-DPC core captures on playback).");
         }
@@ -1675,25 +1694,24 @@ int PrintDiagReport(uint32_t deviceIndex,
         const bool hasFullTelemSamples =
             (stats.DpcLastUs > 0U || stats.DpcMaxUs > 0U || stats.DpcAvgUs_x100 > 0U);
         if (!hasFullTelemSamples) {
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "Full telemetry enabled (DpcCount=%llu from prior silent playback; awaiting live full-telemetry DPC samples).",
-                          static_cast<unsigned long long>(stats.DpcCount));
-            ok(lineBuf);
+            sb.Reset();
+            sb.PutStr("Full telemetry enabled (DpcCount=").PutU64(stats.DpcCount)
+              .PutStr(" from prior silent playback; awaiting live full-telemetry DPC samples).");
+            ok(sb.CStr());
         } else {
             const bool dpcWarn = (stats.DpcMaxUs >= 500U);
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "DPC count=%llu, last=%u us, avg=%.2f us, max=%u us, core=CPU #%u, migrations=%u.%s",
-                          static_cast<unsigned long long>(stats.DpcCount),
-                          stats.DpcLastUs,
-                          static_cast<double>(stats.DpcAvgUs_x100) / 100.0,
-                          stats.DpcMaxUs,
-                          stats.LastDpcCpuCore,
-                          stats.CoreMigrationCount,
-                          dpcWarn ? " (High peak DPC latency >= 500 us)." : "");
+            sb.Reset();
+            sb.PutStr("DPC count=").PutU64(stats.DpcCount)
+              .PutStr(", last=").PutU32(stats.DpcLastUs)
+              .PutStr(" us, avg=").PutFixedX100(stats.DpcAvgUs_x100)
+              .PutStr(" us, max=").PutU32(stats.DpcMaxUs)
+              .PutStr(" us, core=CPU #").PutU32(stats.LastDpcCpuCore)
+              .PutStr(", migrations=").PutU32(stats.CoreMigrationCount).PutChar('.');
             if (dpcWarn) {
-                warn(lineBuf);
+                sb.PutStr(" (High peak DPC latency >= 500 us).");
+                warn(sb.CStr());
             } else {
-                ok(lineBuf);
+                ok(sb.CStr());
             }
         }
     } else {
@@ -1714,11 +1732,11 @@ int PrintDiagReport(uint32_t deviceIndex,
     }
 
     if (t.DebugEp0PollMs > 0U || stats.Ep0DebugPollsSent > 0U) {
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "Debug EP0 polling activity detected (interval=%u ms, sent=%u). "
-                      "EP0 polling must remain 0 (silent) for clean playback.",
-                      t.DebugEp0PollMs, stats.Ep0DebugPollsSent);
-        warn(lineBuf);
+        sb.Reset();
+        sb.PutStr("Debug EP0 polling activity detected (interval=").PutU32(t.DebugEp0PollMs)
+          .PutStr(" ms, sent=").PutU32(stats.Ep0DebugPollsSent)
+          .PutStr("). EP0 polling must remain 0 (silent) for clean playback.");
+        warn(sb.CStr());
     } else {
         ok("Streaming EP0 silence verified (DebugEp0PollMs=0, polls=0).");
     }
@@ -1726,17 +1744,17 @@ int PrintDiagReport(uint32_t deviceIndex,
     /* 7. HKCU Preferred ASIO Buffer & NO-MMCSS opt-in check */
     {
         if (!diagBufReadOk) {
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "HKCU PreferredBufferFrames read failed: %s", diagRegErr.c_str());
-            warn(lineBuf);
+            sb.Reset();
+            sb.PutStr("HKCU PreferredBufferFrames read failed: ").PutStr(diagRegErr.c_str());
+            warn(sb.CStr());
         } else {
-            const std::string fmt = FormatBufferSetting(diagBufExists, diagPrefFrames);
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "HKCU PreferredBufferFrames=%s", fmt.c_str());
+            sb.Reset();
+            sb.PutStr("HKCU PreferredBufferFrames=");
+            FormatBufferSettingTo(sb, diagBufExists, diagPrefFrames);
             if (diagBufExists && !IsValidPreferredBufferFrames(diagPrefFrames)) {
-                warn(lineBuf);
+                warn(sb.CStr());
             } else {
-                ok(lineBuf);
+                ok(sb.CStr());
             }
         }
 
@@ -1744,9 +1762,9 @@ int PrintDiagReport(uint32_t deviceIndex,
         uint32_t nmVal = 0U;
         std::string nmErr;
         if (!ReadHkcuDwordValue(kRegNoMmcssValue, nmExists, nmVal, nmErr)) {
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "HKCU NoMmcssDedicatedCore read failed: %s", nmErr.c_str());
-            warn(lineBuf);
+            sb.Reset();
+            sb.PutStr("HKCU NoMmcssDedicatedCore read failed: ").PutStr(nmErr.c_str());
+            warn(sb.CStr());
         } else {
             const bool optInOn  = nmExists && (nmVal == 1U);
             const bool optInBad = nmExists && (nmVal > 1U);
@@ -1756,26 +1774,29 @@ int PrintDiagReport(uint32_t deviceIndex,
                            ? "NO-MMCSS"
                            : "MMCSS")
                     : "idle";
-            std::snprintf(lineBuf, sizeof(lineBuf),
-                          "HKCU NoMmcssDedicatedCore=%u (%s) | Live ASIO Scheduler=%s.",
-                          nmExists ? nmVal : 0U,
-                          optInOn ? "opt-in ON"
-                                  : (optInBad ? "OFF - invalid DWORD; requires 1" : "OFF - default safe MMCSS"),
-                          liveSched);
-            if (optInBad) { warn(lineBuf); } else { ok(lineBuf); }
+            sb.Reset();
+            sb.PutStr("HKCU NoMmcssDedicatedCore=").PutU32(nmExists ? nmVal : 0U)
+              .PutStr(" (").PutStr(optInOn ? "opt-in ON"
+                                           : (optInBad ? "OFF - invalid DWORD; requires 1" : "OFF - default safe MMCSS"))
+              .PutStr(") | Live ASIO Scheduler=").PutStr(liveSched).PutChar('.');
+            if (optInBad) { warn(sb.CStr()); } else { ok(sb.CStr()); }
         }
     }
 
-    std::printf("\nOverall: ");
+    sb.Reset();
+    sb.PutStr("\nOverall: ");
     if (emit.errCount > 0U) {
-        std::printf("ERRORS (%u error, %u warning)\n", emit.errCount, emit.warnCount);
+        sb.PutStr("ERRORS (").PutU32(emit.errCount).PutStr(" error, ").PutU32(emit.warnCount).PutStr(" warning)\n");
+        WriteOut(sb);
         return 2;
     }
     if (emit.warnCount > 0U) {
-        std::printf("WARNINGS (%u warning)\n", emit.warnCount);
+        sb.PutStr("WARNINGS (").PutU32(emit.warnCount).PutStr(" warning)\n");
+        WriteOut(sb);
         return 0;
     }
-    std::printf("HEALTHY (0 errors, 0 warnings)\n");
+    sb.PutStr("HEALTHY (0 errors, 0 warnings)\n");
+    WriteOut(sb);
     return 0;
 }
 
@@ -1783,18 +1804,18 @@ int CmdDiag(uint32_t deviceIndex) {
     NuddcClient client;
     std::string err;
     if (!client.Open(deviceIndex, false, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
     NUDDC_CAPS_OUT caps{};
     NUDDC_STATS_OUT stats{};
     if (!client.GetCaps(caps, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
     if (!client.GetStats(false, stats, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
@@ -1820,19 +1841,19 @@ int CmdSnapshot(uint32_t deviceIndex) {
     NuddcClient client;
     std::string err;
     if (!client.Open(deviceIndex, false, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
     NUDDC_CAPS_OUT caps{};
     if (!client.GetCaps(caps, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
     NUDDC_STATS_OUT stats{};
     if (!client.GetStats(false, stats, err)) {
-        std::fprintf(stderr, "[ERR] %s\n", err.c_str());
+        WriteErrLine("[ERR] ", err.c_str());
         return 1;
     }
 
@@ -1845,16 +1866,16 @@ int CmdSnapshot(uint32_t deviceIndex) {
     const bool leaseProbeOk = client.SetTelemetryLease(false, leaseProbeErr);
     const DWORD leaseProbeWinErr = client.LastWin32Error();
 
-    std::printf("<<<NUDDC_SNAPSHOT_CAPS>>>\n");
+    WriteOutStr("<<<NUDDC_SNAPSHOT_CAPS>>>\n");
     PrintCapsReport(client.DevicePath().c_str(), caps);
-    std::printf("<<<NUDDC_SNAPSHOT_STATS>>>\n");
+    WriteOutStr("<<<NUDDC_SNAPSHOT_STATS>>>\n");
     PrintStatsSnapshot(stats, false, hasAsioInfo ? &asioInfo : nullptr);
-    std::printf("<<<NUDDC_SNAPSHOT_DIAG>>>\n");
+    WriteOutStr("<<<NUDDC_SNAPSHOT_DIAG>>>\n");
     (void)PrintDiagReport(
         deviceIndex, caps, stats,
         leaseProbeOk, leaseProbeWinErr, leaseProbeErr,
         hasAsioInfo, asioInfo, asioInfoWinErr, asioInfoErr);
-    std::printf("<<<NUDDC_SNAPSHOT_END>>>\n");
+    WriteOutStr("<<<NUDDC_SNAPSHOT_END>>>\n");
     return 0;
 }
 
@@ -1877,7 +1898,7 @@ int main(int argc, char* argv[]) {
         const char* arg = argv[argIdx];
         if (Eq(arg, "--device")) {
             if (argIdx + 1 >= argc || !ParseUint32Strict(argv[argIdx + 1], deviceIndex)) {
-                std::fprintf(stderr, "[ERR] --device requires a non-negative integer index.\n");
+                WriteErrLine("[ERR] ", "--device requires a non-negative integer index.");
                 return 1;
             }
             argIdx += 2;
@@ -1885,7 +1906,10 @@ int main(int argc, char* argv[]) {
             PrintUsage();
             return 0;
         } else if (Eq(arg, "-V") || Eq(arg, "--version") || Eq(arg, "version")) {
-            std::printf("nuddc-ctl v%s (ABI v1.0 0x%08X)\n", kCtlVersionStr, NUDDC_ABI_VERSION);
+            StackBuf<96> sb;
+            sb.PutStr("nuddc-ctl v").PutStr(kCtlVersionStr)
+              .PutStr(" (ABI v1.0 0x").PutHex(static_cast<uint64_t>(NUDDC_ABI_VERSION), true, 8U).PutStr(")\n");
+            WriteOut(sb);
             return 0;
         } else {
             break;
@@ -1903,7 +1927,7 @@ int main(int argc, char* argv[]) {
 
     if (Eq(cmd, "caps")) {
         if (subArgc > 0) {
-            std::fprintf(stderr, "[ERR] Unexpected argument for 'caps': %s\n", subArgv[0]);
+            WriteErrLine("[ERR] Unexpected argument for 'caps': ", subArgv[0]);
             return 1;
         }
         return CmdCaps(deviceIndex);
@@ -1922,19 +1946,23 @@ int main(int argc, char* argv[]) {
     }
     if (Eq(cmd, "diag")) {
         if (subArgc > 0) {
-            std::fprintf(stderr, "[ERR] Unexpected argument for 'diag': %s\n", subArgv[0]);
+            WriteErrLine("[ERR] Unexpected argument for 'diag': ", subArgv[0]);
             return 1;
         }
         return CmdDiag(deviceIndex);
     }
     if (Eq(cmd, "snapshot")) {
         if (subArgc > 0) {
-            std::fprintf(stderr, "[ERR] Unexpected argument for 'snapshot': %s\n", subArgv[0]);
+            WriteErrLine("[ERR] Unexpected argument for 'snapshot': ", subArgv[0]);
             return 1;
         }
         return CmdSnapshot(deviceIndex);
     }
 
-    std::fprintf(stderr, "[ERR] Unknown command '%s'. Run 'nuddc-ctl --help'.\n", cmd);
+    {
+        StackBuf<160> sb;
+        sb.PutStr("[ERR] Unknown command '").PutStr(cmd).PutStr("'. Run 'nuddc-ctl --help'.\n");
+        (void)std::fwrite(sb.Data(), 1U, sb.Size(), stderr);
+    }
     return 1;
 }

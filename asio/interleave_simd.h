@@ -72,6 +72,17 @@ void InterleavePcmS32_Avx2(int32_t* dstInterleaved,
                            const int32_t* ch1,
                            uint32_t frameCount) noexcept;
 
+// Hot-path unchecked circular SPSC ring writer.
+// Caller MUST guarantee once at startup: fn != nullptr, ringBase != nullptr,
+// ringCapacityFrames is a non-zero power of 2, and 0 < frameCount <= ringCapacityFrames.
+void WriteInterleavedToRingUnchecked(StereoInterleaveFn fn,
+                                     int32_t* ringBase,
+                                     uint32_t ringCapacityFrames,
+                                     uint64_t writeFrameIndex,
+                                     const int32_t* ch0,
+                                     const int32_t* ch1,
+                                     uint32_t frameCount) noexcept;
+
 // Writes `frameCount` stereo frames directly into a power-of-two circular SPSC ring buffer,
 // splitting across the wrap-around boundary into at most two contiguous SIMD calls.
 void WriteInterleavedToRing(StereoInterleaveFn fn,

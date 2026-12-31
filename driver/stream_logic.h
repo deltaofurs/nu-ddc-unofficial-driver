@@ -10,6 +10,7 @@
  *   6. Overflow-safe 64-bit ceil ms -> frames helper (352.8 kHz boundary QA)
  *   7. Idle SET_TUNING_LIVE rate resolution (prevents stale high-rate WASAPI clamp)
  *   8. Cold IOCTL_NUDDC_GET_ASIO_INFO (0x808) flag composition (incl. NO_MMCSS_ACTIVE)
+ *   9. Stop-time PPM cache flush guard (Item B1)
  */
 #pragma once
 
@@ -123,7 +124,7 @@ static __inline uint32_t NuddcCalcOutPoolBytes(
  * MUST execute strictly BEFORE KeMemoryBarrier() when coalesced into
  * NuddcPrepareOutSlotLocked (single CL 2 write burst).
  */
-NUDDC_STREAM_FORCEINLINE void NuddcPublishTimingSeq4Store(
+NUDDC_STREAM_FORCEINLINE uint32_t NuddcPublishTimingSeq4Store(
     NUDDC_SHM_HEADER* hdr,
     uint32_t* ioTimingSeq,
     uint64_t presentedFrames,
@@ -141,17 +142,18 @@ NUDDC_STREAM_FORCEINLINE void NuddcPublishTimingSeq4Store(
     _ReadWriteBarrier();
     WriteNoFence64((volatile LONG64*)&hdr->Consumer.PresentedFrames, (LONG64)presentedFrames);
     WriteNoFence64((volatile LONG64*)&hdr->Consumer.LastDpcQpcTicks, (LONG64)qpcTicks);
-    *ioTimingSeq = evenSeq;
     WriteRelease((volatile LONG*)&hdr->Consumer.TimingSeq, (LONG)evenSeq);
+    *ioTimingSeq = evenSeq;
 #else
     hdr->Consumer.TimingSeq = oddSeq;
     _ReadWriteBarrier();
     hdr->Consumer.PresentedFrames = presentedFrames;
     hdr->Consumer.LastDpcQpcTicks = qpcTicks;
     _ReadWriteBarrier();
-    *ioTimingSeq = evenSeq;
     hdr->Consumer.TimingSeq = evenSeq;
+    *ioTimingSeq = evenSeq;
 #endif
+    return evenSeq;
 }
 
 /*
@@ -298,6 +300,40 @@ static __inline uint32_t NuddcComposeAsioInfoFlags(
         }
     }
     return flags;
+}
+
+/*
+ * Stop-time PPM cache flush guard (Item B1):
+ * Flush converged crystal ppm into cold DevCtx cache ONLY on a clean normal stop
+ * from NUDDC_STATE_RUNNING (never on S3 suspend, error stop, surprise removal,
+ * uncaptured/unverified/rejected seed, < 64 valid FB ticks, or degraded FB state).
+ */
+static __inline int
+NuddcShouldFlushPpmCacheOnStop(
+    int32_t  prevStreamState,
+    uint8_t  forSuspend,
+    uint8_t  markErrorState,
+    uint8_t  hardwarePresent,
+    uint32_t captureRemaining,
+    uint8_t  seedVerifyPending,
+    uint8_t  seedRejected,
+    uint64_t feedbackValidCount,
+    uint32_t consecutiveFbErrors,
+    uint8_t  fbContigConsecEmptyWin,
+    uint8_t  fbSparseConsecZeroLen
+)
+{
+    return (prevStreamState == NUDDC_STATE_RUNNING &&
+            forSuspend == 0U &&
+            markErrorState == 0U &&
+            hardwarePresent != 0U &&
+            captureRemaining == 0U &&
+            seedVerifyPending == 0U &&
+            seedRejected == 0U &&
+            feedbackValidCount >= 64ULL &&
+            consecutiveFbErrors == 0U &&
+            fbContigConsecEmptyWin == 0U &&
+            fbSparseConsecZeroLen == 0U) ? 1 : 0;
 }
 
 #ifdef __cplusplus

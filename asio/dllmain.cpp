@@ -65,6 +65,33 @@ LONG SetRegStringValue(HKEY hKey, const wchar_t* valueName, const wchar_t* data)
                           byteSize);
 }
 
+__declspec(noinline) LONG WriteRegKeyStringPair(const wchar_t* subKey,
+                                                const wchar_t* name1,
+                                                const wchar_t* data1,
+                                                const wchar_t* name2,
+                                                const wchar_t* data2) noexcept
+{
+    HKEY hKey = nullptr;
+    LONG err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                               subKey,
+                               0,
+                               nullptr,
+                               REG_OPTION_NON_VOLATILE,
+                               KEY_WRITE,
+                               nullptr,
+                               &hKey,
+                               nullptr);
+    if (err != ERROR_SUCCESS) {
+        return err;
+    }
+    err = SetRegStringValue(hKey, name1, data1);
+    if (err == ERROR_SUCCESS && data2 != nullptr) {
+        err = SetRegStringValue(hKey, name2, data2);
+    }
+    RegCloseKey(hKey);
+    return err;
+}
+
 LONG DeleteRegTreeIfPresent(HKEY hRoot, const wchar_t* subKey) noexcept
 {
     const LONG status = RegDeleteTreeW(hRoot, subKey);
@@ -164,7 +191,7 @@ STDAPI DllRegisterServer(void)
 {
     using namespace nuddc::asio;
 
-    wchar_t modulePath[MAX_PATH * 4] = {};
+    wchar_t modulePath[MAX_PATH * 4];
     const DWORD pathLen = GetModuleFileNameW(DllGetModuleHandle(),
                                              modulePath,
                                              static_cast<DWORD>(_countof(modulePath)));
@@ -179,69 +206,25 @@ STDAPI DllRegisterServer(void)
     // - 32-bit nuddc_asio32.dll registered via SysWOW64\regsvr32 is automatically redirected
     //   by Windows WoW64 to HKLM\SOFTWARE\Classes\WOW6432Node\CLSID\... and
     //   HKLM\SOFTWARE\WOW6432Node\ASIO\...
-    HKEY hKey = nullptr;
-    LONG err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
-                               kClsidRegSubKey,
-                               0,
-                               nullptr,
-                               REG_OPTION_NON_VOLATILE,
-                               KEY_WRITE,
-                               nullptr,
-                               &hKey,
-                               nullptr);
-    if (err != ERROR_SUCCESS) {
-        return HRESULT_FROM_WIN32(err);
-    }
-    err = SetRegStringValue(hKey, nullptr, kAsioRegDriverNameW);
-    RegCloseKey(hKey);
-    if (err != ERROR_SUCCESS) {
-        (void)UnregisterComAndAsioKeys();
-        return HRESULT_FROM_WIN32(err);
-    }
-
-    hKey = nullptr;
-    err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
-                          kInprocServer32SubKey,
-                          0,
-                          nullptr,
-                          REG_OPTION_NON_VOLATILE,
-                          KEY_WRITE,
-                          nullptr,
-                          &hKey,
-                          nullptr);
-    if (err != ERROR_SUCCESS) {
-        (void)UnregisterComAndAsioKeys();
-        return HRESULT_FROM_WIN32(err);
-    }
-    err = SetRegStringValue(hKey, nullptr, modulePath);
+    LONG err = WriteRegKeyStringPair(kClsidRegSubKey,
+                                     nullptr,
+                                     kAsioRegDriverNameW,
+                                     nullptr,
+                                     nullptr);
     if (err == ERROR_SUCCESS) {
-        err = SetRegStringValue(hKey, L"ThreadingModel", L"Both");
+        err = WriteRegKeyStringPair(kInprocServer32SubKey,
+                                    nullptr,
+                                    modulePath,
+                                    L"ThreadingModel",
+                                    L"Both");
     }
-    RegCloseKey(hKey);
-    if (err != ERROR_SUCCESS) {
-        (void)UnregisterComAndAsioKeys();
-        return HRESULT_FROM_WIN32(err);
-    }
-
-    hKey = nullptr;
-    err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
-                          kAsioRegSubKey,
-                          0,
-                          nullptr,
-                          REG_OPTION_NON_VOLATILE,
-                          KEY_WRITE,
-                          nullptr,
-                          &hKey,
-                          nullptr);
-    if (err != ERROR_SUCCESS) {
-        (void)UnregisterComAndAsioKeys();
-        return HRESULT_FROM_WIN32(err);
-    }
-    err = SetRegStringValue(hKey, L"CLSID", kAsioClsidString);
     if (err == ERROR_SUCCESS) {
-        err = SetRegStringValue(hKey, L"Description", kAsioRegDriverNameW);
+        err = WriteRegKeyStringPair(kAsioRegSubKey,
+                                    L"CLSID",
+                                    kAsioClsidString,
+                                    L"Description",
+                                    kAsioRegDriverNameW);
     }
-    RegCloseKey(hKey);
     if (err != ERROR_SUCCESS) {
         (void)UnregisterComAndAsioKeys();
         return HRESULT_FROM_WIN32(err);

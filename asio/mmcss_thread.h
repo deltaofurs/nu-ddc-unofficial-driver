@@ -18,9 +18,18 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "nuddc_abi.h"
 #include "interleave_simd.h"
+
+#if defined(_MSC_VER)
+#define NUDDC_FORCEINLINE __forceinline
+#define NUDDC_NOINLINE    __declspec(noinline)
+#else
+#define NUDDC_FORCEINLINE inline
+#define NUDDC_NOINLINE
+#endif
 
 #pragma warning(push)
 #pragma warning(disable : 4100 4201 4996)
@@ -37,7 +46,7 @@ namespace nuddc::asio {
 
 // 1-instruction Win32 TEB ClientId.UniqueThread read (eliminates KERNEL32!GetCurrentThreadId
 // IAT call from IASIO::outputReady() hot path on both x64 and 32-bit WoW64 x86).
-inline DWORD ReadCurrentThreadIdFast() noexcept
+NUDDC_FORCEINLINE DWORD ReadCurrentThreadIdFast() noexcept
 {
 #if defined(_M_X64)
     return static_cast<DWORD>(__readgsdword(0x48U));
@@ -47,6 +56,10 @@ inline DWORD ReadCurrentThreadIdFast() noexcept
     return GetCurrentThreadId();
 #endif
 }
+
+// Pure-integer cold /Os zero-fill (0-SIMD safe: uses rep stosq/stosd + byte tail,
+// never UCRT AVX memset). Caller MUST pass only pure non-atomic POD byte ranges.
+void ZeroBytesNoSimd(void* dst, size_t bytes) noexcept;
 
 inline uint32_t ShmLoadAcquire32(volatile uint32_t* ptr) noexcept
 {
@@ -160,10 +173,15 @@ inline void ShmStoreRelease64(volatile uint64_t* ptr, uint64_t val) noexcept
 // High-Precision Timing / Sample Position Helpers
 // =========================================================================
 
+// Trivial POD snapshot (no default member initializers so hot callers avoid XMM pre-zeroing;
+// TimingSnapshot{} still zero-initializes both fields when explicitly requested).
 struct TimingSnapshot {
-    uint64_t samplePosition = 0;
-    uint64_t systemTimeNs   = 0;
+    uint64_t samplePosition;
+    uint64_t systemTimeNs;
 };
+
+static_assert(std::is_trivial_v<TimingSnapshot>,
+              "TimingSnapshot must remain trivial POD for zero-XMM / zero-STLF hot paths");
 
 // Cached QueryPerformanceFrequency() result (queried once per process).
 uint64_t GetCachedQpcFrequencyHz() noexcept;
@@ -788,7 +806,7 @@ class PersistentVaBuffer final {
 public:
     static constexpr size_t kDefaultReserveBytes = static_cast<size_t>(192U) * 1024U;
 
-    constexpr PersistentVaBuffer() noexcept = default;
+    PersistentVaBuffer() noexcept;
     ~PersistentVaBuffer() noexcept;
 
     PersistentVaBuffer(const PersistentVaBuffer&) = delete;
@@ -816,11 +834,11 @@ public:
     bool   IsLocked() const noexcept       { return m_locked; }
 
 private:
-    void*  m_base           = nullptr;
-    size_t m_reservedBytes  = 0U;
-    size_t m_committedBytes = 0U;
-    size_t m_activeBytes    = 0U;
-    bool   m_locked         = false;
+    void*  m_base;
+    size_t m_reservedBytes;
+    size_t m_committedBytes;
+    size_t m_activeBytes;
+    bool   m_locked;
 };
 
 static_assert(
@@ -934,11 +952,11 @@ public:
     bool IsCodePinned() const noexcept   { return m_codePinned; }
 
 private:
-    RefcountedCodePin* m_codePin    = nullptr;
-    void*              m_objAddr    = nullptr;
-    size_t             m_objBytes   = 0U;
-    bool               m_objLocked  = false;
-    bool               m_codePinned = false;
+    RefcountedCodePin* m_codePin;
+    void*              m_objAddr;
+    size_t             m_objBytes;
+    bool               m_objLocked;
+    bool               m_codePinned;
 };
 
 // Queries current process ProcessMemoryPriority (MEMORY_PRIORITY_*) via kernel32 dynamic lookup.
@@ -983,24 +1001,24 @@ struct MmcssThreadConfig {
     //   x64: shmHeader(8) + ringBase(8) + hNotifyEvent(8) + channelBuffers[2][2](32)
     //        + ringCapacityFrames(4) + asioBufferFrames(4) = 64 B exact.
     //   x86: 4 + 4 + 4 + 16 + 4 + 4 = 36 B.
-    NUDDC_SHM_HEADER*  shmHeader              = nullptr;
-    int32_t*           ringBase               = nullptr;
-    HANDLE             hNotifyEvent           = nullptr;
-    const int32_t*     channelBuffers[2][2]   = { {nullptr, nullptr}, {nullptr, nullptr} };
-    uint32_t           ringCapacityFrames     = 0;
-    uint32_t           asioBufferFrames       = 0;
+    NUDDC_SHM_HEADER*  shmHeader;
+    int32_t*           ringBase;
+    HANDLE             hNotifyEvent;
+    const int32_t*     channelBuffers[2][2];
+    uint32_t           ringCapacityFrames;
+    uint32_t           asioBufferFrames;
 
     // Warm callback / stream parameters (CL1 on x64, CL0 on x86).
-    ASIOCallbacks      callbacks              = {};
-    uint32_t           sampleRateHz           = 44100;
-    uint32_t           initialUrbMs           = 8;
-    uint32_t           initialQueueCount      = 3;
-    bool               useTimeInfo            = false;
-    bool               notifyLatenciesChanged = false;
+    ASIOCallbacks      callbacks;
+    uint32_t           sampleRateHz;
+    uint32_t           initialUrbMs;
+    uint32_t           initialQueueCount;
+    bool               useTimeInfo;
+    bool               notifyLatenciesChanged;
 
     // Cold setup / notification / lifecycle fields.
-    StereoInterleaveFn interleaveFn           = nullptr;
-    uint64_t           initialWriteFrameIndex = 0;
+    StereoInterleaveFn interleaveFn;
+    uint64_t           initialWriteFrameIndex;
 
     // Optional owner-provided hooks:
     // - onUnexpectedKernelStop: invoked when kernel leaves RUNNING unexpectedly while
@@ -1011,23 +1029,26 @@ struct MmcssThreadConfig {
     //   refill completes so HKCU PreferredBufferFrames updates can trigger async kAsioResetRequest.
     // - onWorkerExitFinal: invoked at the very end of ThreadEntryProc AFTER m_workerThreadId
     //   is cleared to 0 and AFTER every member access (safe point for deferred owner destroy).
-    UnexpectedStopFn   onUnexpectedKernelStop = nullptr;
-    void*              unexpectedStopCtx      = nullptr;
-    LatenciesChangedFn onLatenciesChanged     = nullptr;
-    void*              latenciesChangedCtx    = nullptr;
-    PrefBufCheckFn     onCheckPrefBufChange   = nullptr;
-    void*              prefBufCheckCtx        = nullptr;
-    WorkerExitFinalFn  onWorkerExitFinal      = nullptr;
-    void*              workerExitCtx          = nullptr;
+    UnexpectedStopFn   onUnexpectedKernelStop;
+    void*              unexpectedStopCtx;
+    LatenciesChangedFn onLatenciesChanged;
+    void*              latenciesChangedCtx;
+    PrefBufCheckFn     onCheckPrefBufChange;
+    void*              prefBufCheckCtx;
+    WorkerExitFinalFn  onWorkerExitFinal;
+    void*              workerExitCtx;
     // Optional owner-owned running flag published to true right BEFORE ResumeThread()
     // (after m_hThread / m_workerThreadId / m_running are live) and rolled back to false
     // on ResumeThread failure, eliminating startup races with first bufferSwitch().
-    std::atomic<bool>* externalRunningFlag    = nullptr;
+    std::atomic<bool>* externalRunningFlag;
 
     // Dedicated-core NO-MMCSS opt-in (default OFF; active ONLY when all 5 safety guards pass).
-    bool               noMmcssDedicatedCoreOptIn = false;
-    bool               memoryPinned              = false;
+    bool               noMmcssDedicatedCoreOptIn;
+    bool               memoryPinned;
 };
+
+static_assert(std::is_trivial_v<MmcssThreadConfig>,
+              "MmcssThreadConfig must remain trivial POD for single-pass ZeroBytesNoSimd");
 
 static_assert(offsetof(MmcssThreadConfig, hNotifyEvent) + sizeof(HANDLE) <= 64U,
               "MmcssThreadConfig::hNotifyEvent must reside in CL0 (<= 64 B)");
@@ -1041,7 +1062,7 @@ static_assert(offsetof(MmcssThreadConfig, asioBufferFrames) + sizeof(uint32_t) <
 #pragma warning(disable : 4324) // structure padded due to alignas(64) cache-line isolation
 class MmcssAudioThread final {
 public:
-    MmcssAudioThread() noexcept = default;
+    MmcssAudioThread() noexcept;
     ~MmcssAudioThread() noexcept;
 
     MmcssAudioThread(const MmcssAudioThread&) = delete;
@@ -1051,53 +1072,86 @@ public:
     void Stop() noexcept;
     void RequestAsyncStop() noexcept;
     void DetachCurrentThreadHandle() noexcept;
-    bool IsRunning() const noexcept;
-    bool IsOnWorkerThread() const noexcept;
+
+    NUDDC_FORCEINLINE bool IsRunning() const noexcept
+    {
+        return m_running.load(std::memory_order_acquire) && (m_hThread != nullptr);
+    }
+
+    NUDDC_FORCEINLINE bool IsOnWorkerThread() const noexcept
+    {
+        const DWORD workerTid = m_workerThreadId.load(std::memory_order_acquire);
+        return (workerTid != 0U) && (ReadCurrentThreadIdFast() == workerTid);
+    }
+
     bool HasThreadHandle() const noexcept;
     bool HasActiveWorkerId() const noexcept;
     bool IsUsingNoMmcss() const noexcept;
 
     // Called from IASIO::outputReady(). When invoked on the audio callback thread during
     // bufferSwitch/bufferSwitchTimeInfo, immediately commits the active output block via
-    // SIMD direct write + Release WriteFrameIndex store.
-    void OnHostOutputReady() noexcept;
+    // unchecked SIMD direct write + Release WriteFrameIndex store.
+    NUDDC_FORCEINLINE void OnHostOutputReady() noexcept
+    {
+        if (!IsOnWorkerThread()) {
+            return;
+        }
+        if (!m_inBufferSwitch || m_blockCommitted || !m_running.load(std::memory_order_acquire)) {
+            return;
+        }
+        m_blockCommitted = true;
+        CommitBufferBlock(m_pendingBufferIndex);
+    }
 
-    // Reads Consumer.PresentedFrames + Consumer.LastDpcQpcTicks with QPC interpolation.
-    // Thread-safe and monotonic (never jumps backward). Caller ensures shmHeader stays mapped.
-    TimingSnapshot ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmHeader,
-                                            uint32_t sampleRateHz) const noexcept;
+    // Hot-path output-reference timing reader (0 XMM, 0 STLF, monotonic non-decreasing).
+    // Caller ensures shmHeader stays mapped for the duration of the call.
+    void ReadInterpolatedPositionInto(NUDDC_SHM_HEADER* shmHeader,
+                                      uint32_t sampleRateHz,
+                                      _Out_ TimingSnapshot& out) const noexcept;
+
+    // Thin value-return compatibility wrapper (stripped by /OPT:REF in DLL; preserves unit tests).
+    inline TimingSnapshot ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmHeader,
+                                                   uint32_t sampleRateHz) const noexcept
+    {
+        TimingSnapshot snap;
+        ReadInterpolatedPositionInto(shmHeader, sampleRateHz, snap);
+        return snap;
+    }
 
     void ResetPositionTracking() noexcept;
 
     struct RunLoopLiveState {
         // Hot steady-state fields packed into the first 64B cache line (61B total).
-        uint32_t lastTuningGen           = 0U;
-        uint32_t targetFill              = 0U;
-        uint32_t lowWaterMark            = 0U;
-        DWORD    waitTimeoutMs           = 250U;
-        uint32_t lastRequestedCpu        = NUDDC_CPU_UNCHANGED;
-        uint32_t currentAppliedCpu       = 0U;
-        uint64_t speedBits               = 0ULL;
-        uint64_t sampleRateBits          = 0ULL;
-        uint64_t nextPrefBufPollBlock    = 0ULL;
-        bool     latencyChangedPending   = false;
-        bool     tuningGenCheckPrefBuf   = false;
-        bool     hasPrefBufCheck         = false;
-        bool     callTimeInfo            = false;
+        uint32_t lastTuningGen;
+        uint32_t targetFill;
+        uint32_t lowWaterMark;
+        DWORD    waitTimeoutMs;
+        uint32_t lastRequestedCpu;
+        uint32_t currentAppliedCpu;
+        uint64_t speedBits;
+        uint64_t sampleRateBits;
+        uint64_t nextPrefBufPollBlock;
+        bool     latencyChangedPending;
+        bool     tuningGenCheckPrefBuf;
+        bool     hasPrefBufCheck;
+        bool     callTimeInfo;
 
         // Cold live-tuning / polling state (only touched on ActiveTuningGen bump or 1 Hz poll).
-        uint32_t prefBufPollBlockStride  = 1U;
-        uint32_t defaultQueueCount       = 3U;
-        uint32_t lastPackedAsioMode      = 0U;
-        uint32_t lastActiveUrbMs         = 8U;
-        uint32_t lastActiveQueueCount    = 3U;
-        uint32_t lastBatchMult           = 1U;
-        uint32_t effBatchMult            = 1U;
-        uint32_t lastNotifyThreshold     = 0U;
-        uint32_t blockMs                 = 20U;
-        uint32_t baseProdFlags           = NUDDC_PROD_FLAG_PRIMED;
-        uint64_t lastPrefBufPollTick     = 0ULL;
+        uint32_t prefBufPollBlockStride;
+        uint32_t defaultQueueCount;
+        uint32_t lastPackedAsioMode;
+        uint32_t lastActiveUrbMs;
+        uint32_t lastActiveQueueCount;
+        uint32_t lastBatchMult;
+        uint32_t effBatchMult;
+        uint32_t lastNotifyThreshold;
+        uint32_t blockMs;
+        uint32_t baseProdFlags;
+        uint64_t lastPrefBufPollTick;
     };
+
+    static_assert(std::is_trivial_v<RunLoopLiveState>,
+                  "RunLoopLiveState must remain trivial POD for single-pass ZeroBytesNoSimd");
 
     struct CacheLineOffsets {
         size_t cfg;
@@ -1113,55 +1167,67 @@ public:
 
 private:
     static DWORD WINAPI ThreadEntryProc(LPVOID param) noexcept;
-    __declspec(noinline) uint64_t ResolveQpcFreqCold(const NUDDC_SHM_HEADER* shmHeader) const noexcept;
-    __declspec(noinline) TimingSnapshot ReadNullShmPositionCold(uint64_t qpcFreq) const noexcept;
-    __declspec(noinline) static void ReadLegacyTimingSnapshotCold(NUDDC_SHM_HEADER* shmHeader,
-                                                                  uint64_t& outPresented,
-                                                                  uint64_t& outDpcQpc) noexcept;
-    __declspec(noinline) void InitRunLoopCold(uint32_t initReqCpu,
-                                              uint32_t initTargetCpu,
-                                              bool postMmcssApplied,
-                                              uint32_t postMmcssCpu) noexcept;
-    __declspec(noinline) void SyncLiveTuningCold(uint32_t tuningGen) noexcept;
-    __declspec(noinline) void DispatchPostRefillNotificationsCold() noexcept;
-    __declspec(noinline) void FallbackEnrollMmcssCold() noexcept;
-    __declspec(noinline) bool RunLoop() noexcept;
+    NUDDC_NOINLINE uint64_t ResolveQpcFreqCold(const NUDDC_SHM_HEADER* shmHeader) const noexcept;
+    NUDDC_NOINLINE void ReadNullShmPositionCold(uint64_t qpcFreq,
+                                                _Out_ TimingSnapshot& out) const noexcept;
+    NUDDC_NOINLINE static void ReadLegacyTimingSnapshotCold(NUDDC_SHM_HEADER* shmHeader,
+                                                            _Out_ uint64_t& outPresented,
+                                                            _Out_ uint64_t& outDpcQpc) noexcept;
+    NUDDC_NOINLINE static uint64_t ReadNon10MHzTimingCold(uint64_t presented,
+                                                          uint64_t dpcQpc,
+                                                          uint64_t nowQpc,
+                                                          uint64_t qpcFreq,
+                                                          uint32_t sampleRateHz,
+                                                          _Out_ uint64_t& outSystemTimeNs) noexcept;
+    NUDDC_NOINLINE void InitRunLoopCold(uint32_t initReqCpu,
+                                        uint32_t initTargetCpu,
+                                        bool postMmcssApplied,
+                                        uint32_t postMmcssCpu) noexcept;
+    NUDDC_NOINLINE void SyncLiveTuningCold(uint32_t tuningGen) noexcept;
+    NUDDC_NOINLINE void DispatchPostRefillNotificationsCold() noexcept;
+    NUDDC_NOINLINE void FallbackEnrollMmcssCold() noexcept;
+    NUDDC_NOINLINE bool RunLoop() noexcept;
     void CommitBufferBlock(int32_t doubleBufferIndex) noexcept;
     void ApplyRequestedAffinity(uint32_t requestedCpu,
                                 uint32_t& lastRequestedCpu,
                                 uint32_t& currentAppliedCpu) noexcept;
 
-    MmcssThreadConfig           m_cfg{};
-    HANDLE                      m_hThread = nullptr;
-    std::atomic<bool>           m_running{false};
-    std::atomic<DWORD>          m_workerThreadId{0};
+    // Pure non-atomic POD prefix [0 .. offsetof(MmcssAudioThread, m_running)):
+    // zeroed in a single cold ZeroBytesNoSimd() call in MmcssAudioThread::MmcssAudioThread().
+    MmcssThreadConfig           m_cfg;
+    HANDLE                      m_hThread;
 
     // Active bufferSwitch commit coordination (accessed exclusively on worker thread
-    // after GetCurrentThreadId() == m_workerThreadId guard; plain bool avoids LOCK XCHG).
+    // after ReadCurrentThreadIdFast() == m_workerThreadId guard; plain bool avoids LOCK XCHG).
     // Isolated on its own 64B cache line so UI-polled m_running/m_workerThreadId never
     // false-share with audio worker writes on either x86 or x64.
-    alignas(64) bool            m_inBufferSwitch     = false;
-    bool                        m_blockCommitted     = true;
-    int32_t                     m_pendingBufferIndex = 0;
+    alignas(64) bool            m_inBufferSwitch;
+    bool                        m_blockCommitted;
+    int32_t                     m_pendingBufferIndex;
 
     // Producer-side state owned exclusively by the worker thread while running
-    StereoInterleaveFn          m_activeInterleaveFn  = nullptr;
-    uint64_t                    m_writeFrameIndex     = 0;
-    uint64_t                    m_blocksDone          = 0;
-    uint32_t                    m_activeSimdMode      = NUDDC_SIMD_SSE2_NT;
+    StereoInterleaveFn          m_activeInterleaveFn;
+    uint64_t                    m_writeFrameIndex;
+    uint64_t                    m_blocksDone;
+    uint32_t                    m_activeSimdMode;
 
     // Off-stack cold live-tuning state & reusable ASIOTime buffer (worker-thread-only;
     // isolated from both the hot commit line and UI-shared m_lastReportedSamplePos line).
-    alignas(64) RunLoopLiveState m_liveTuning{};
-    ASIOTime                     m_asioTime{};
-    HANDLE                       m_hAvrt         = nullptr;
-    std::atomic<bool>            m_usingNoMmcss{false};
-    uint32_t                     m_prePinnedCpu  = NUDDC_CPU_UNCHANGED;
+    alignas(64) RunLoopLiveState m_liveTuning;
+    ASIOTime                     m_asioTime;
+    HANDLE                       m_hAvrt;
+    uint32_t                     m_prePinnedCpu;
+
+    // Read-mostly lifecycle atomics placed strictly AFTER the pure POD block (NEVER touched
+    // by ZeroBytesNoSimd) and isolated on their own 64B cache line.
+    alignas(64) std::atomic<bool>  m_running;
+    std::atomic<DWORD>             m_workerThreadId;
+    std::atomic<bool>              m_usingNoMmcss;
 
     // Monotonic sample position tracking (shared with getSamplePosition; isolated on its
     // own 64B cache line so host UI queries never false-share with audio worker state).
-    alignas(64) mutable std::atomic<uint64_t> m_lastReportedSamplePos{0};
-    std::atomic<uint64_t>                     m_cachedQpcFreqHz{0};
+    alignas(64) mutable std::atomic<uint64_t> m_lastReportedSamplePos;
+    std::atomic<uint64_t>                     m_cachedQpcFreqHz;
 };
 #pragma warning(pop)
 
@@ -1188,9 +1254,14 @@ static_assert((MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch % 64U) == 
               "MmcssAudioThread::m_inBufferSwitch must be 64B cache-line aligned");
 static_assert((MmcssAudioThread::GetCacheLineOffsets().liveTuning % 64U) == 0U,
               "MmcssAudioThread::m_liveTuning must be 64B cache-line aligned");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().running % 64U) == 0U,
+              "MmcssAudioThread::m_running must be 64B cache-line aligned");
 static_assert((MmcssAudioThread::GetCacheLineOffsets().running / 64U) !=
               (MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch / 64U),
               "MmcssAudioThread::m_running and m_inBufferSwitch must be on distinct 64B cache lines");
+static_assert((MmcssAudioThread::GetCacheLineOffsets().running / 64U) !=
+              (MmcssAudioThread::GetCacheLineOffsets().lastReportedSamplePos / 64U),
+              "MmcssAudioThread::m_running and m_lastReportedSamplePos must be on distinct 64B cache lines");
 static_assert((MmcssAudioThread::GetCacheLineOffsets().workerThreadId / 64U) !=
               (MmcssAudioThread::GetCacheLineOffsets().inBufferSwitch / 64U),
               "MmcssAudioThread::m_workerThreadId and m_inBufferSwitch must be on distinct 64B cache lines");

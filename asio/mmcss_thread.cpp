@@ -221,35 +221,6 @@ FnSetProcessWorkingSetSizeEx ResolveSetProcessWorkingSetSizeEx() noexcept
         ResolveKernel32Proc(g_pfnSetProcessWorkingSetSizeEx, "SetProcessWorkingSetSizeEx"));
 }
 
-// Pure-integer zero-fill (0-SIMD safe: uses rep stosq/stosd + byte tail, never UCRT AVX memset).
-__declspec(noinline) void ZeroBytesNoSimd(void* dst, size_t bytes) noexcept
-{
-    if (dst == nullptr || bytes == 0U) {
-        return;
-    }
-    uint8_t* p = static_cast<uint8_t*>(dst);
-    size_t rem = bytes;
-#if defined(_M_X64)
-    const size_t qwords = rem >> 3;
-    if (qwords > 0U) {
-        __stosq(reinterpret_cast<unsigned __int64*>(p), 0ULL, qwords);
-        p   += qwords << 3;
-        rem &= 7U;
-    }
-#else
-    const size_t dwords = rem >> 2;
-    if (dwords > 0U) {
-        __stosd(reinterpret_cast<unsigned long*>(p), 0UL, dwords);
-        p   += dwords << 2;
-        rem &= 3U;
-    }
-#endif
-    volatile uint8_t* tail = p;
-    for (size_t i = 0U; i < rem; ++i) {
-        tail[i] = 0U;
-    }
-}
-
 void PreTouchReadOnlyPages(const void* base, size_t bytes) noexcept
 {
     if (base == nullptr || bytes == 0U) {
@@ -267,6 +238,10 @@ void PreTouchReadOnlyPages(const void* base, size_t bytes) noexcept
 // Pre-touch 32 KB of committed worker stack pages (8 x 4 KB pages) once before
 // entering the real-time loop so guard-page expansion and initial zero-page faults
 // occur during startup instead of inside the first host bufferSwitch() callback.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 6262) // intentional 32 KiB stack probe to pre-touch committed stack pages
+#endif
 __declspec(noinline) void PreTouchWorkerStackPages() noexcept
 {
     constexpr size_t kProbeBytes = 32U * 1024U;
@@ -276,6 +251,9 @@ __declspec(noinline) void PreTouchWorkerStackPages() noexcept
     }
     stackProbe[kProbeBytes - 1U] = 0U;
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 // RAII wrapper guaranteeing symmetric PlaybackProcessQosManager::Acquire()/Release()
 // across every RunLoop() exit path (normal stop, re-entrant stop, kernel abort).
@@ -316,7 +294,7 @@ constexpr SIZE_T kWorkerStackPreCommitBytes = static_cast<SIZE_T>(64U) * 1024U;
 RefcountedCodePin         g_dllCodePin;
 PlaybackProcessQosManager g_playbackProcessQos;
 
-void DisableThreadPowerThrottling(HANDLE thread) noexcept
+NUDDC_NOINLINE void DisableThreadPowerThrottling(HANDLE thread) noexcept
 {
     const auto pSetThreadInfo = reinterpret_cast<FnSetThreadInformation>(
         ResolveKernel32Proc(g_pfnSetThreadInformation, "SetThreadInformation"));
@@ -353,7 +331,7 @@ bool TryClearCpuSets(HANDLE thread) noexcept
     return pSetThreadCpuSets(thread, nullptr, 0U) != FALSE;
 }
 
-uint32_t QueryLogicalProcessorCountGroup0() noexcept
+NUDDC_NOINLINE uint32_t QueryLogicalProcessorCountGroup0() noexcept
 {
     const DWORD active = GetActiveProcessorCount(0);
     if (active > 0) {
@@ -406,7 +384,7 @@ __declspec(noinline) bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogica
 }
 
 // Computes floor((a * b) / denom) without 64-bit overflow, given a < denom and denom > 0.
-uint64_t MulDivU64Exact(uint64_t a, uint64_t b, uint64_t denom) noexcept
+NUDDC_NOINLINE uint64_t MulDivU64Exact(uint64_t a, uint64_t b, uint64_t denom) noexcept
 {
     if (a == 0ULL || b == 0ULL) {
         return 0ULL;
@@ -445,6 +423,7 @@ uint64_t MulDivU64Exact(uint64_t a, uint64_t b, uint64_t denom) noexcept
 #endif
 }
 
+#if !defined(NUDDC_ASIO_DLL_BUILD)
 struct StandaloneAsioMessageContext {
     decltype(ASIOCallbacks::asioMessage) asioMessage;
     ASIOInt32                            selector;
@@ -510,6 +489,7 @@ void LaunchStandaloneAsyncAsioMessage(decltype(ASIOCallbacks::asioMessage) asioM
     // Detached: never joined in Stop() -> zero AB-BA deadlock with host callbacks.
     CloseHandle(hThread);
 }
+#endif // !defined(NUDDC_ASIO_DLL_BUILD)
 
 // Cold /Os non-10 MHz QPC -> ns arithmetic (modern Windows 10/11 invariant TSC uses 10 MHz fast path).
 __declspec(noinline) uint64_t QpcTicksToNanosecondsSlowCold(uint64_t qpcTicks,
@@ -566,11 +546,41 @@ __declspec(noinline) uint64_t ExtrapolateFramesNon10MHzCold(uint64_t elapsedTick
 
 } // namespace
 
-uint64_t GetCachedQpcFrequencyHz() noexcept
+// Pure-integer cold /Os zero-fill (0-SIMD safe: uses rep stosq/stosd + byte tail,
+// never UCRT AVX memset). Caller MUST pass only pure non-atomic POD byte ranges.
+NUDDC_NOINLINE void ZeroBytesNoSimd(void* dst, size_t bytes) noexcept
+{
+    if (dst == nullptr || bytes == 0U) {
+        return;
+    }
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t rem = bytes;
+#if defined(_M_X64)
+    const size_t qwords = rem >> 3;
+    if (qwords > 0U) {
+        __stosq(reinterpret_cast<unsigned __int64*>(p), 0ULL, qwords);
+        p   += qwords << 3;
+        rem &= 7U;
+    }
+#else
+    const size_t dwords = rem >> 2;
+    if (dwords > 0U) {
+        __stosd(reinterpret_cast<unsigned long*>(p), 0UL, dwords);
+        p   += dwords << 2;
+        rem &= 3U;
+    }
+#endif
+    volatile uint8_t* tail = p;
+    for (size_t i = 0U; i < rem; ++i) {
+        tail[i] = 0U;
+    }
+}
+
+NUDDC_NOINLINE uint64_t GetCachedQpcFrequencyHz() noexcept
 {
     uint64_t freq = g_cachedQpcFreqHz.load(std::memory_order_acquire);
     if (freq == 0ULL) {
-        LARGE_INTEGER li{};
+        LARGE_INTEGER li;
         freq = (QueryPerformanceFrequency(&li) != FALSE && li.QuadPart > 0)
             ? static_cast<uint64_t>(li.QuadPart)
             : 10000000ULL;
@@ -579,19 +589,13 @@ uint64_t GetCachedQpcFrequencyHz() noexcept
     return freq;
 }
 
-#if defined(_MSC_VER) && !defined(_DEBUG)
-#pragma optimize("s", off)
-#pragma optimize("t", on)
-#endif
-
-uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexcept
+NUDDC_NOINLINE uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexcept
 {
     if (qpcFrequencyHz == 10000000ULL) {
         if (qpcTicks > (UINT64_MAX / 100ULL)) {
             return UINT64_MAX;
         }
 #if defined(_M_IX86)
-        // Avoid MSVC 32-bit __allmul helper call when inlined into ReadInterpolatedPosition.
         const uint32_t lo = static_cast<uint32_t>(qpcTicks);
         const uint32_t hi = static_cast<uint32_t>(qpcTicks >> 32);
         return __emulu(lo, 100U) + (static_cast<uint64_t>(hi * 100U) << 32);
@@ -602,12 +606,7 @@ uint64_t QpcTicksToNanoseconds(uint64_t qpcTicks, uint64_t qpcFrequencyHz) noexc
     return QpcTicksToNanosecondsSlowCold(qpcTicks, qpcFrequencyHz);
 }
 
-#if defined(_MSC_VER) && !defined(_DEBUG)
-#pragma optimize("t", off)
-#pragma optimize("s", on)
-#endif
-
-RingWatermarks ComputeRingWatermarks(uint32_t asioBufferFrames,
+NUDDC_NOINLINE RingWatermarks ComputeRingWatermarks(uint32_t asioBufferFrames,
                                      uint32_t activeUrbMs,
                                      uint32_t sampleRateHz,
                                      uint32_t ringCapacityFrames,
@@ -688,7 +687,7 @@ bool IsProcessHardWsMinEnabled() noexcept
     return (flags & kNuddcQuotaHardWsMinEnable) != 0U;
 }
 
-bool VerifyCurrentThreadHardPinnedToCpu(uint32_t targetCpu) noexcept
+NUDDC_NOINLINE bool VerifyCurrentThreadHardPinnedToCpu(uint32_t targetCpu) noexcept
 {
     constexpr uint32_t kMaxMaskBits = static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U);
     if (targetCpu < 2U || targetCpu >= kMaxMaskBits) {
@@ -708,7 +707,7 @@ bool VerifyCurrentThreadHardPinnedToCpu(uint32_t targetCpu) noexcept
     return GetCurrentProcessorNumber() == targetCpu;
 }
 
-bool ApplyThreadCpuAffinity(HANDLE thread,
+NUDDC_NOINLINE bool ApplyThreadCpuAffinity(HANDLE thread,
                             uint32_t targetLogicalCpu,
                             uint32_t& outAppliedCpu) noexcept
 {
@@ -804,12 +803,30 @@ bool ApplyThreadCpuAffinity(HANDLE thread,
     return false;
 }
 
+MmcssAudioThread::MmcssAudioThread() noexcept
+    : m_running(false)
+    , m_workerThreadId(0U)
+    , m_usingNoMmcss(false)
+    , m_lastReportedSamplePos(0ULL)
+    , m_cachedQpcFreqHz(0ULL)
+{
+    static_assert(offsetof(MmcssAudioThread, m_cfg) == 0U,
+                  "MmcssAudioThread POD prefix must start at offset 0");
+    static_assert(offsetof(MmcssAudioThread, m_prePinnedCpu) + sizeof(m_prePinnedCpu) <=
+                      offsetof(MmcssAudioThread, m_running),
+                  "ZeroBytesNoSimd must stop strictly before std::atomic members");
+    ZeroBytesNoSimd(this, offsetof(MmcssAudioThread, m_running));
+    m_blockCommitted = true;
+    m_activeSimdMode = NUDDC_SIMD_SSE2_NT;
+    m_prePinnedCpu   = NUDDC_CPU_UNCHANGED;
+}
+
 MmcssAudioThread::~MmcssAudioThread() noexcept
 {
     Stop();
 }
 
-bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
+NUDDC_NOINLINE bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
 {
     if (m_running.load(std::memory_order_acquire)) {
         return false;
@@ -825,10 +842,14 @@ bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
         m_hThread = nullptr;
         m_workerThreadId.store(0U, std::memory_order_release);
     }
+    // Validate all ring invariants once at startup so hot CommitBufferBlock() can dispatch
+    // directly to WriteInterleavedToRingUnchecked() with zero per-block precondition checks.
     if (config.shmHeader == nullptr ||
         config.ringBase == nullptr ||
         config.ringCapacityFrames == 0U ||
+        (config.ringCapacityFrames & (config.ringCapacityFrames - 1U)) != 0U ||
         config.asioBufferFrames == 0U ||
+        config.asioBufferFrames > config.ringCapacityFrames ||
         config.hNotifyEvent == nullptr ||
         config.interleaveFn == nullptr) {
         return false;
@@ -904,6 +925,11 @@ bool MmcssAudioThread::Start(const MmcssThreadConfig& config) noexcept
         m_cfg.ringBase            = nullptr;
         m_cfg.hNotifyEvent        = nullptr;
         m_cfg.externalRunningFlag = nullptr;
+        // Thread was created CREATE_SUSPENDED and ResumeThread failed (never executed
+        // any user/CRT code or acquired locks); TerminateThread reclaims the suspended handle.
+#if defined(_MSC_VER)
+#pragma warning(suppress : 6258)
+#endif
         (void)TerminateThread(hThread, 0);
         CloseHandle(hThread);
         return false;
@@ -935,7 +961,7 @@ void MmcssAudioThread::DetachCurrentThreadHandle() noexcept
     m_cfg.externalRunningFlag = nullptr;
 }
 
-void MmcssAudioThread::Stop() noexcept
+NUDDC_NOINLINE void MmcssAudioThread::Stop() noexcept
 {
     if (m_hThread == nullptr) {
         m_running.store(false, std::memory_order_release);
@@ -1011,7 +1037,7 @@ __declspec(noinline) void MmcssAudioThread::FallbackEnrollMmcssCold() noexcept
     }
 }
 
-__declspec(noinline) uint64_t MmcssAudioThread::ResolveQpcFreqCold(
+NUDDC_NOINLINE uint64_t MmcssAudioThread::ResolveQpcFreqCold(
     const NUDDC_SHM_HEADER* shmHeader) const noexcept
 {
     uint64_t qpcFreq = (shmHeader != nullptr) ? shmHeader->Meta.QpcFrequencyHz : 0ULL;
@@ -1021,21 +1047,23 @@ __declspec(noinline) uint64_t MmcssAudioThread::ResolveQpcFreqCold(
     return qpcFreq;
 }
 
-__declspec(noinline) TimingSnapshot MmcssAudioThread::ReadNullShmPositionCold(
-    uint64_t qpcFreq) const noexcept
+NUDDC_NOINLINE void MmcssAudioThread::ReadNullShmPositionCold(
+    uint64_t qpcFreq,
+    _Out_ TimingSnapshot& out) const noexcept
 {
-    TimingSnapshot snap{};
-    LARGE_INTEGER nowLi{};
-    QueryPerformanceCounter(&nowLi);
-    const uint64_t nowQpc = (nowLi.QuadPart > 0) ? static_cast<uint64_t>(nowLi.QuadPart) : 0ULL;
-    snap.systemTimeNs     = QpcTicksToNanoseconds(nowQpc, qpcFreq);
-    return snap;
+    LARGE_INTEGER nowLi;
+    const uint64_t nowQpc =
+        (QueryPerformanceCounter(&nowLi) != FALSE && nowLi.QuadPart > 0)
+            ? static_cast<uint64_t>(nowLi.QuadPart)
+            : 0ULL;
+    out.samplePosition = 0ULL;
+    out.systemTimeNs   = QpcTicksToNanoseconds(nowQpc, qpcFreq);
 }
 
-__declspec(noinline) void MmcssAudioThread::ReadLegacyTimingSnapshotCold(
+NUDDC_NOINLINE void MmcssAudioThread::ReadLegacyTimingSnapshotCold(
     NUDDC_SHM_HEADER* shmHeader,
-    uint64_t& outPresented,
-    uint64_t& outDpcQpc) noexcept
+    _Out_ uint64_t& outPresented,
+    _Out_ uint64_t& outDpcQpc) noexcept
 {
     uint64_t presented  = 0ULL;
     uint64_t dpcQpc     = 0ULL;
@@ -1058,6 +1086,23 @@ __declspec(noinline) void MmcssAudioThread::ReadLegacyTimingSnapshotCold(
     outDpcQpc    = consistent ? dpcQpc : 0ULL;
 }
 
+NUDDC_NOINLINE uint64_t MmcssAudioThread::ReadNon10MHzTimingCold(
+    uint64_t presented,
+    uint64_t dpcQpc,
+    uint64_t nowQpc,
+    uint64_t qpcFreq,
+    uint32_t sampleRateHz,
+    _Out_ uint64_t& outSystemTimeNs) noexcept
+{
+    outSystemTimeNs = QpcTicksToNanosecondsSlowCold(nowQpc, qpcFreq);
+    if (dpcQpc != 0ULL && nowQpc > dpcQpc && qpcFreq != 0ULL && sampleRateHz != 0U) {
+        const uint64_t extraFrames =
+            ExtrapolateFramesNon10MHzCold(nowQpc - dpcQpc, qpcFreq, sampleRateHz);
+        return (extraFrames > UINT64_MAX - presented) ? UINT64_MAX : (presented + extraFrames);
+    }
+    return presented;
+}
+
 void MmcssAudioThread::ResetPositionTracking() noexcept
 {
     m_lastReportedSamplePos.store(0ULL, std::memory_order_relaxed);
@@ -1068,39 +1113,30 @@ void MmcssAudioThread::ResetPositionTracking() noexcept
 #pragma optimize("t", on)
 #endif
 
-bool MmcssAudioThread::IsOnWorkerThread() const noexcept
-{
-    const DWORD workerTid = m_workerThreadId.load(std::memory_order_acquire);
-    return (workerTid != 0U) && (ReadCurrentThreadIdFast() == workerTid);
-}
-
 #if defined(_MSC_VER)
 #pragma code_seg(".text$01hot")
 #endif
 
-bool MmcssAudioThread::IsRunning() const noexcept
+NUDDC_NOINLINE void MmcssAudioThread::ReadInterpolatedPositionInto(
+    NUDDC_SHM_HEADER* shmHeader,
+    uint32_t sampleRateHz,
+    _Out_ TimingSnapshot& out) const noexcept
 {
-    return m_running.load(std::memory_order_acquire) && (m_hThread != nullptr);
-}
-
-TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmHeader,
-                                                          uint32_t sampleRateHz) const noexcept
-{
-    TimingSnapshot snap{};
-
     uint64_t qpcFreq = m_cachedQpcFreqHz.load(std::memory_order_acquire);
     if (qpcFreq == 0ULL) {
         qpcFreq = ResolveQpcFreqCold(shmHeader);
     }
 
     if (shmHeader == nullptr) {
-        return ReadNullShmPositionCold(qpcFreq);
+        ReadNullShmPositionCold(qpcFreq, out);
+        return;
     }
 
     // Lock-free consistent snapshot of (PresentedFrames, LastDpcQpcTicks).
     // Uses Consumer.TimingSeq seqlock (odd = kernel DPC writing, even > 0 = stable)
     // to eliminate torn (P_new, T_old) snapshots that cause +1 URB extrapolation spikes.
-    // Outlined cold fallback handles legacy TimingSeq == 0 builds without bloating .text$01hot.
+    // Legacy stack temporaries are scoped strictly inside the cold seq1 == 0U branch
+    // so the hot path keeps presented/dpcQpc in integer registers with 0 XMM/movlpd.
     uint64_t presented = 0ULL;
     uint64_t dpcQpc    = 0ULL;
 
@@ -1137,35 +1173,54 @@ TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmH
             dpcQpc    = 0ULL;
         }
     } else {
-        ReadLegacyTimingSnapshotCold(shmHeader, presented, dpcQpc);
+        uint64_t legacyPresented;
+        uint64_t legacyDpcQpc;
+        ReadLegacyTimingSnapshotCold(shmHeader, legacyPresented, legacyDpcQpc);
+        presented = legacyPresented;
+        dpcQpc    = legacyDpcQpc;
     }
 
     // Sample QPC AFTER reading the SHM snapshot so nowQpc >= dpcQpc holds for the latest DPC.
-    LARGE_INTEGER nowLi{};
-    QueryPerformanceCounter(&nowLi);
-    const uint64_t nowQpc = (nowLi.QuadPart > 0) ? static_cast<uint64_t>(nowLi.QuadPart) : 0ULL;
-    snap.systemTimeNs     = QpcTicksToNanoseconds(nowQpc, qpcFreq);
+    LARGE_INTEGER nowLi;
+    const uint64_t nowQpc =
+        (QueryPerformanceCounter(&nowLi) != FALSE && nowLi.QuadPart > 0)
+            ? static_cast<uint64_t>(nowLi.QuadPart)
+            : 0ULL;
 
+    // Single unified 10 MHz QPC check; non-10 MHz path is outlined to cold /Os.
+    // out.systemTimeNs is stored BEFORE the monotonic CAS and out.samplePosition AFTER it
+    // as two independent 8B GPR stores (0 XMM, 0 16B copy, 0 STLF stall).
     uint64_t samplePos = presented;
-    if (dpcQpc != 0ULL && nowQpc > dpcQpc && qpcFreq != 0ULL && sampleRateHz != 0U) {
-        const uint64_t elapsedTicks = nowQpc - dpcQpc;
-        uint64_t extraFrames        = 0ULL;
+    if (qpcFreq == 10000000ULL) {
+        uint64_t systemTimeNs = UINT64_MAX;
+        if (nowQpc <= (UINT64_MAX / 100ULL)) {
+#if defined(_M_IX86)
+            const uint32_t lo = static_cast<uint32_t>(nowQpc);
+            const uint32_t hi = static_cast<uint32_t>(nowQpc >> 32);
+            systemTimeNs = __emulu(lo, 100U) + (static_cast<uint64_t>(hi * 100U) << 32);
+#else
+            systemTimeNs = nowQpc * 100ULL;
+#endif
+        }
+        out.systemTimeNs = systemTimeNs;
 
-        if (qpcFreq == 10000000ULL) {
+        if (dpcQpc != 0ULL && nowQpc > dpcQpc && sampleRateHz != 0U) {
+            const uint64_t elapsedTicks = nowQpc - dpcQpc;
             const uint64_t clampedTicks =
                 (elapsedTicks > static_cast<uint64_t>(kMaxExtrapolationTicks10MHz))
                     ? static_cast<uint64_t>(kMaxExtrapolationTicks10MHz)
                     : elapsedTicks;
-            uint32_t fastFrames = 0U;
+            uint32_t fastFrames  = 0U;
+            uint64_t extraFrames = 0ULL;
             if (TryExtrapolateFrames10MHzU32(clampedTicks, sampleRateHz, fastFrames)) {
                 extraFrames = static_cast<uint64_t>(fastFrames);
             } else {
-                extraFrames = ExtrapolateFramesNon10MHzCold(clampedTicks, qpcFreq, sampleRateHz);
+                extraFrames = ExtrapolateFramesNon10MHzCold(clampedTicks, 10000000ULL, sampleRateHz);
             }
-        } else {
-            extraFrames = ExtrapolateFramesNon10MHzCold(elapsedTicks, qpcFreq, sampleRateHz);
+            samplePos = (extraFrames > UINT64_MAX - presented) ? UINT64_MAX : (presented + extraFrames);
         }
-        samplePos = (extraFrames > UINT64_MAX - presented) ? UINT64_MAX : (presented + extraFrames);
+    } else {
+        samplePos = ReadNon10MHzTimingCold(presented, dpcQpc, nowQpc, qpcFreq, sampleRateHz, out.systemTimeNs);
     }
 
     // Enforce monotonic non-decreasing sample position across concurrent readers.
@@ -1178,22 +1233,7 @@ TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmH
         samplePos = prev;
     }
 
-    snap.samplePosition = samplePos;
-    return snap;
-}
-
-void MmcssAudioThread::OnHostOutputReady() noexcept
-{
-    // Only commit synchronously when called on the active audio callback thread
-    // inside bufferSwitch / bufferSwitchTimeInfo. Out-of-band probes simply return ASE_OK.
-    if (!IsOnWorkerThread()) {
-        return;
-    }
-    if (!m_inBufferSwitch || m_blockCommitted || !m_running.load(std::memory_order_acquire)) {
-        return;
-    }
-    m_blockCommitted = true;
-    CommitBufferBlock(m_pendingBufferIndex);
+    out.samplePosition = samplePos;
 }
 
 void MmcssAudioThread::CommitBufferBlock(int32_t doubleBufferIndex) noexcept
@@ -1202,13 +1242,13 @@ void MmcssAudioThread::CommitBufferBlock(int32_t doubleBufferIndex) noexcept
     const int32_t* ch0    = m_cfg.channelBuffers[0][bufIdx];
     const int32_t* ch1    = m_cfg.channelBuffers[1][bufIdx];
 
-    WriteInterleavedToRing(m_activeInterleaveFn,
-                           m_cfg.ringBase,
-                           m_cfg.ringCapacityFrames,
-                           m_writeFrameIndex,
-                           ch0,
-                           ch1,
-                           m_cfg.asioBufferFrames);
+    WriteInterleavedToRingUnchecked(m_activeInterleaveFn,
+                                    m_cfg.ringBase,
+                                    m_cfg.ringCapacityFrames,
+                                    m_writeFrameIndex,
+                                    ch0,
+                                    ch1,
+                                    m_cfg.asioBufferFrames);
 
     m_writeFrameIndex += static_cast<uint64_t>(m_cfg.asioBufferFrames);
     m_blocksDone      += 1ULL;
@@ -1266,7 +1306,7 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
                                                             uint32_t postMmcssCpu) noexcept
 {
     RunLoopLiveState& st = m_liveTuning;
-    st = RunLoopLiveState{};
+    ZeroBytesNoSimd(&st, sizeof(st));
 
     // 1. Capture ActiveTuningGen FIRST with acquire semantics BEFORE reading any tuning
     //    field so a concurrent startup SET_TUNING_LIVE cannot slip past SyncLiveTuningCold().
@@ -1337,7 +1377,9 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
             : 3U;
     uint32_t activeUrbMs = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveUrbMs);
     if (activeUrbMs < NUDDC_MIN_URB_MS || activeUrbMs > NUDDC_MAX_URB_MS) {
-        activeUrbMs = m_cfg.initialUrbMs;
+        activeUrbMs = (m_cfg.initialUrbMs >= NUDDC_MIN_URB_MS && m_cfg.initialUrbMs <= NUDDC_MAX_URB_MS)
+            ? m_cfg.initialUrbMs
+            : 8U;
     }
     uint32_t activeQueueCount = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveQueueCount);
     if (activeQueueCount < NUDDC_MIN_QUEUE_COUNT || activeQueueCount > NUDDC_MAX_QUEUE_COUNT) {
@@ -1387,7 +1429,7 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
 
     // 5. Prepare off-stack ASIOTime and pre-encoded IEEE-754 integer bit patterns ONCE
     //    outside RunLoop() so steady-state bufferSwitchTimeInfo uses zero XMM on x64.
-    std::memset(&m_asioTime, 0, sizeof(m_asioTime));
+    ZeroBytesNoSimd(&m_asioTime, sizeof(m_asioTime));
     const double one   = 1.0;
     const double srDbl = static_cast<double>(m_cfg.sampleRateHz);
     std::memcpy(&st.speedBits, &one, sizeof(st.speedBits));
@@ -1405,10 +1447,14 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
     const uint32_t requestedCpu   = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedAsioCpu);
     const uint32_t packedAsioMode = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.RequestedSimdMode);
 
+    const uint32_t fallbackUrbMs =
+        (m_cfg.initialUrbMs >= NUDDC_MIN_URB_MS && m_cfg.initialUrbMs <= NUDDC_MAX_URB_MS)
+            ? m_cfg.initialUrbMs
+            : 8U;
     const uint32_t curUrbMs =
         (activeUrbRaw >= NUDDC_MIN_URB_MS && activeUrbRaw <= NUDDC_MAX_URB_MS)
             ? activeUrbRaw
-            : m_cfg.initialUrbMs;
+            : fallbackUrbMs;
     const uint32_t curQueueCount =
         (activeQueueRaw >= NUDDC_MIN_QUEUE_COUNT && activeQueueRaw <= NUDDC_MAX_QUEUE_COUNT)
             ? activeQueueRaw
@@ -1500,9 +1546,12 @@ __declspec(noinline) void MmcssAudioThread::DispatchPostRefillNotificationsCold(
         if (m_cfg.notifyLatenciesChanged) {
             if (m_cfg.onLatenciesChanged != nullptr) {
                 m_cfg.onLatenciesChanged(m_cfg.latenciesChangedCtx, m_cfg.callbacks.asioMessage);
-            } else if (m_cfg.callbacks.asioMessage != nullptr) {
+            }
+#if !defined(NUDDC_ASIO_DLL_BUILD)
+            else if (m_cfg.callbacks.asioMessage != nullptr) {
                 LaunchStandaloneAsyncAsioMessage(m_cfg.callbacks.asioMessage, kAsioLatenciesChanged);
             }
+#endif
         }
     }
     if (st.hasPrefBufCheck &&
@@ -1627,9 +1676,12 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
         if (self->m_cfg.onUnexpectedKernelStop != nullptr) {
             self->m_cfg.onUnexpectedKernelStop(self->m_cfg.unexpectedStopCtx,
                                                self->m_cfg.callbacks.asioMessage);
-        } else if (self->m_cfg.callbacks.asioMessage != nullptr) {
+        }
+#if !defined(NUDDC_ASIO_DLL_BUILD)
+        else if (self->m_cfg.callbacks.asioMessage != nullptr) {
             LaunchStandaloneAsyncAsioMessage(self->m_cfg.callbacks.asioMessage, kAsioResetRequest);
         }
+#endif
     }
 
     // Clear worker TID BEFORE invoking exitFinalFn and NEVER touch `self` afterwards:
@@ -1728,7 +1780,8 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             m_inBufferSwitch     = true;
 
             if (st.callTimeInfo) {
-                const TimingSnapshot timing = ReadInterpolatedPosition(shm, m_cfg.sampleRateHz);
+                TimingSnapshot timing;
+                ReadInterpolatedPositionInto(shm, m_cfg.sampleRateHz, timing);
                 m_asioTime.timeInfo.flags =
                     kSystemTimeValid | kSamplePositionValid | kSampleRateValid | kSpeedValid;
                 std::memcpy(&m_asioTime.timeInfo.speed, &st.speedBits, sizeof(st.speedBits));
@@ -1865,7 +1918,7 @@ bool TryPrefetchVirtualRange(const void* addr, SIZE_T bytes) noexcept
     return pPrefetch(GetCurrentProcess(), 1U, &entry, 0U) != FALSE;
 }
 
-bool TryExpandProcessWorkingSet(SIZE_T addBytes) noexcept
+NUDDC_NOINLINE bool TryExpandProcessWorkingSet(SIZE_T addBytes) noexcept
 {
     HANDLE hProc = GetCurrentProcess();
     const FnGetProcessWorkingSetSizeEx pGetWsEx = ResolveGetProcessWorkingSetSizeEx();
@@ -1912,9 +1965,9 @@ bool TryExpandProcessWorkingSet(SIZE_T addBytes) noexcept
     return SetProcessWorkingSetSize(hProc, newMin, newMax) != FALSE;
 }
 
-bool TryVirtualLockRangeWithQuotaFallback(void* addr,
-                                          SIZE_T bytes,
-                                          SIZE_T expandStepBytes) noexcept
+NUDDC_NOINLINE bool TryVirtualLockRangeWithQuotaFallback(void* addr,
+                                                         SIZE_T bytes,
+                                                         SIZE_T expandStepBytes) noexcept
 {
     if (addr == nullptr || bytes == 0U) {
         return false;
@@ -1946,9 +1999,16 @@ bool TryVirtualLockRangeWithQuotaFallback(void* addr,
     return VirtualLock(addr, bytes) != FALSE;
 }
 
-bool TryVirtualLockWithWsExpand(void* addr, SIZE_T bytes) noexcept
+NUDDC_NOINLINE bool TryVirtualLockWithWsExpand(void* addr, SIZE_T bytes) noexcept
 {
     return TryVirtualLockRangeWithQuotaFallback(addr, bytes, 0U);
+}
+
+PersistentVaBuffer::PersistentVaBuffer() noexcept
+{
+    static_assert(std::is_standard_layout_v<PersistentVaBuffer>,
+                  "PersistentVaBuffer must remain standard-layout POD");
+    ZeroBytesNoSimd(this, sizeof(*this));
 }
 
 PersistentVaBuffer::~PersistentVaBuffer() noexcept
@@ -1956,7 +2016,7 @@ PersistentVaBuffer::~PersistentVaBuffer() noexcept
     ReleaseAndFree();
 }
 
-bool PersistentVaBuffer::Acquire(size_t activeBytes) noexcept
+NUDDC_NOINLINE bool PersistentVaBuffer::Acquire(size_t activeBytes) noexcept
 {
     constexpr size_t kMaxSize  = static_cast<size_t>(-1);
     constexpr size_t kPageMask = static_cast<size_t>(4095U);
@@ -2005,14 +2065,14 @@ bool PersistentVaBuffer::Acquire(size_t activeBytes) noexcept
     return true;
 }
 
-void PersistentVaBuffer::ZeroActive() noexcept
+NUDDC_NOINLINE void PersistentVaBuffer::ZeroActive() noexcept
 {
     if (m_base != nullptr && m_activeBytes > 0U && m_activeBytes <= m_committedBytes) {
         ZeroBytesNoSimd(m_base, m_activeBytes);
     }
 }
 
-void PersistentVaBuffer::ReleaseActiveKeepVa() noexcept
+NUDDC_NOINLINE void PersistentVaBuffer::ReleaseActiveKeepVa() noexcept
 {
     if (m_base != nullptr && m_locked && m_activeBytes > 0U) {
         (void)VirtualUnlock(m_base, static_cast<SIZE_T>(m_activeBytes));
@@ -2021,7 +2081,7 @@ void PersistentVaBuffer::ReleaseActiveKeepVa() noexcept
     m_activeBytes = 0U;
 }
 
-void PersistentVaBuffer::ReleaseAndFree() noexcept
+NUDDC_NOINLINE void PersistentVaBuffer::ReleaseAndFree() noexcept
 {
     ReleaseActiveKeepVa();
     if (m_base != nullptr) {
@@ -2032,7 +2092,7 @@ void PersistentVaBuffer::ReleaseAndFree() noexcept
     }
 }
 
-bool FindPeHotSectionsFromImage(const void* imageBase,
+NUDDC_NOINLINE bool FindPeHotSectionsFromImage(const void* imageBase,
                                 size_t maxProbeBytes,
                                 ModuleHotSections& outSections) noexcept
 {
@@ -2456,13 +2516,16 @@ RefcountedCodePin& GetGlobalDllCodePin() noexcept
 }
 
 PersistentObjectAndCodePin::PersistentObjectAndCodePin() noexcept
-    : m_codePin(&g_dllCodePin)
+    : PersistentObjectAndCodePin(g_dllCodePin)
 {
 }
 
 PersistentObjectAndCodePin::PersistentObjectAndCodePin(RefcountedCodePin& codePin) noexcept
-    : m_codePin(&codePin)
 {
+    static_assert(std::is_standard_layout_v<PersistentObjectAndCodePin>,
+                  "PersistentObjectAndCodePin must remain standard-layout POD");
+    ZeroBytesNoSimd(this, sizeof(*this));
+    m_codePin = &codePin;
 }
 
 PersistentObjectAndCodePin::~PersistentObjectAndCodePin() noexcept
@@ -2470,7 +2533,7 @@ PersistentObjectAndCodePin::~PersistentObjectAndCodePin() noexcept
     Release();
 }
 
-void PersistentObjectAndCodePin::Acquire(void* objAddr, size_t objBytes, HMODULE moduleBase) noexcept
+NUDDC_NOINLINE void PersistentObjectAndCodePin::Acquire(void* objAddr, size_t objBytes, HMODULE moduleBase) noexcept
 {
     if (!m_objLocked && objAddr != nullptr && objBytes > 0U) {
         if (TryVirtualLockWithWsExpand(objAddr, static_cast<SIZE_T>(objBytes))) {
@@ -2484,7 +2547,7 @@ void PersistentObjectAndCodePin::Acquire(void* objAddr, size_t objBytes, HMODULE
     }
 }
 
-void PersistentObjectAndCodePin::Release() noexcept
+NUDDC_NOINLINE void PersistentObjectAndCodePin::Release() noexcept
 {
     if (m_objLocked) {
         if (m_objAddr != nullptr && m_objBytes > 0U) {

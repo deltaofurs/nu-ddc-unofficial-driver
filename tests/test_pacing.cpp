@@ -2998,7 +2998,16 @@ NUDDC_TEST(V20InfraPaceBlk16ParityPlateauFallbackSaturationAndPersist) {
         uint64_t rng = 0x517CC1B727220A95ULL;
         for (uint32_t trial = 0U; trial < 24U; ++trial) {
             rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
-            const uint32_t baseRate = blk16Rates[static_cast<size_t>((rng >> 32) % 6ULL)];
+            uint32_t baseRate = 44100U;
+            switch (static_cast<uint32_t>((rng >> 32) % 6ULL)) {
+            case 0U: baseRate = 44100U;  break;
+            case 1U: baseRate = 48000U;  break;
+            case 2U: baseRate = 88200U;  break;
+            case 3U: baseRate = 96000U;  break;
+            case 4U: baseRate = 176400U; break;
+            case 5U: baseRate = 192000U; break;
+            default: baseRate = 44100U;  break;
+            }
             rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
             const int32_t ppmTenths = static_cast<int32_t>((rng >> 32) % 6001ULL) - 3000; /* -300.0..+300.0 ppm */
             const double samplesPerUframe =
@@ -4372,6 +4381,174 @@ NUDDC_TEST(V127_TrackCv0710_Item7Item8Item6And3528CeilBoundaries) {
                 }
             }
         }
+    }
+}
+
+NUDDC_TEST(V127_TrackAv11028_PpmCacheStopPollutionGuardAndTimingSeqReturn) {
+    /*
+     * 1. Positive baseline: all 11 conditions healthy -> returns 1.
+     */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U,   /* forSuspend */
+            0U,   /* markErrorState */
+            1U,   /* hardwarePresent */
+            0U,   /* captureRemaining */
+            0U,   /* seedVerifyPending */
+            0U,   /* seedRejected */
+            64ULL,/* feedbackValidCount (exact threshold) */
+            0U,   /* consecutiveFbErrors */
+            0U,   /* fbContigConsecEmptyWin */
+            0U),  /* fbSparseConsecZeroLen */
+        1);
+
+    /* Higher valid counts and any non-zero hardwarePresent still return 1 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 0U, 0U, 65ULL, 0U, 0U, 0U),
+        1);
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 255U, 0U, 0U, 0U, 100000ULL, 0U, 0U, 0U),
+        1);
+
+    /*
+     * 2. Exact boundary check: feedbackValidCount = 63 vs 64.
+     */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 0U, 0U, 63ULL, 0U, 0U, 0U),
+        0);
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 0U, 0U, 0ULL, 0U, 0U, 0U),
+        0);
+
+    /*
+     * 3. Single-factor negative flip for EVERY ONE of the 11 conditions.
+     */
+    /* Factor 1: prevStreamState != NUDDC_STATE_RUNNING (every non-RUNNING state + out-of-range) */
+    const int32_t nonRunningStates[] = {
+        static_cast<int32_t>(NUDDC_STATE_CLOSED),
+        static_cast<int32_t>(NUDDC_STATE_OPENED),
+        static_cast<int32_t>(NUDDC_STATE_READY),
+        static_cast<int32_t>(NUDDC_STATE_STOPPING),
+        static_cast<int32_t>(NUDDC_STATE_ERROR),
+        static_cast<int32_t>(NUDDC_STATE_SUSPENDED),
+        -1,
+        99
+    };
+    for (int32_t st : nonRunningStates) {
+        NUDDC_EXPECT_EQ(
+            NuddcShouldFlushPpmCacheOnStop(st, 0U, 0U, 1U, 0U, 0U, 0U, 64ULL, 0U, 0U, 0U),
+            0);
+    }
+
+    /* Factor 2: forSuspend != 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            1U, 0U, 1U, 0U, 0U, 0U, 64ULL, 0U, 0U, 0U),
+        0);
+
+    /* Factor 3: markErrorState != 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 1U, 1U, 0U, 0U, 0U, 64ULL, 0U, 0U, 0U),
+        0);
+
+    /* Factor 4: hardwarePresent == 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 0U, 0U, 0U, 0U, 64ULL, 0U, 0U, 0U),
+        0);
+
+    /* Factor 5: captureRemaining != 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 1U, 0U, 0U, 64ULL, 0U, 0U, 0U),
+        0);
+
+    /* Factor 6: seedVerifyPending != 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 1U, 0U, 64ULL, 0U, 0U, 0U),
+        0);
+
+    /* Factor 7: seedRejected != 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 0U, 1U, 64ULL, 0U, 0U, 0U),
+        0);
+
+    /* Factor 8: feedbackValidCount < 64 (already checked 63 & 0; also check 1) */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 0U, 0U, 1ULL, 0U, 0U, 0U),
+        0);
+
+    /* Factor 9: consecutiveFbErrors != 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 0U, 0U, 64ULL, 1U, 0U, 0U),
+        0);
+
+    /* Factor 10: fbContigConsecEmptyWin != 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 0U, 0U, 64ULL, 0U, 1U, 0U),
+        0);
+
+    /* Factor 11: fbSparseConsecZeroLen != 0 */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            0U, 0U, 1U, 0U, 0U, 0U, 64ULL, 0U, 0U, 1U),
+        0);
+
+    /*
+     * 4. Realistic stop scenarios:
+     *    (a) Async DPC faulted into NUDDC_STATE_ERROR, then client calls STOP (markErrorState=0):
+     *        MUST reject flush because prevStreamState == NUDDC_STATE_ERROR!
+     *    (b) S3 suspend (D0Exit -> NuddcStreamSuspendAndDrain): forSuspend=1 -> MUST reject!
+     */
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_ERROR),
+            0U, 0U, 1U, 0U, 0U, 0U, 500ULL, 0U, 0U, 0U),
+        0);
+    NUDDC_EXPECT_EQ(
+        NuddcShouldFlushPpmCacheOnStop(
+            static_cast<int32_t>(NUDDC_STATE_RUNNING),
+            1U, 0U, 1U, 0U, 0U, 0U, 500ULL, 0U, 0U, 0U),
+        0);
+
+    /*
+     * 5. NuddcPublishTimingSeq4Store returns the newly published even sequence number
+     *    matching both *ioTimingSeq and shm.Consumer.TimingSeq.
+     */
+    {
+        alignas(64) NUDDC_SHM_HEADER shm{};
+        uint32_t tSeq = 10U;
+        const uint32_t retEven = NuddcPublishTimingSeq4Store(&shm, &tSeq, 4096ULL, 987654321ULL);
+        NUDDC_EXPECT_EQ(retEven, 12U);
+        NUDDC_EXPECT_EQ(tSeq, 12U);
+        NUDDC_EXPECT_EQ(shm.Consumer.TimingSeq, 12U);
+        NUDDC_EXPECT_EQ(shm.Consumer.PresentedFrames, 4096ULL);
+        NUDDC_EXPECT_EQ(shm.Consumer.LastDpcQpcTicks, 987654321ULL);
     }
 }
 

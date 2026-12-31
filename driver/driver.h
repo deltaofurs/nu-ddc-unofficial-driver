@@ -513,6 +513,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NUDDC_FILE_CONTEXT, NuddcGetFileContext)
  * Immune to WDF child-handle disposal during Hybrid surprise-removal teardown
  * while parent WDFDEVICE remains pinned via InterfaceReference.
  */
+_IRQL_requires_max_(APC_LEVEL)
 static __forceinline void
 NuddcAcquireControlLock(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
@@ -527,6 +528,7 @@ NuddcAcquireControlLock(
     );
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __forceinline void
 NuddcReleaseControlLock(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx

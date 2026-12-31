@@ -122,7 +122,7 @@ bool QueryNoMmcssDedicatedCoreOptIn() noexcept
     return QueryNoMmcssDedicatedCoreOptInFromSubKey(kUserConfigRegSubKey);
 }
 
-uint32_t ReadPreferredBufferRegRaw() noexcept
+NUDDC_NOINLINE uint32_t ReadPreferredBufferRegRaw() noexcept
 {
     // HKCU\Software\NuddcUnofficial is not WoW64-redirected, so x64 nuddc-ctl,
     // x64 nuddc_asio64.dll, and x86 nuddc_asio32.dll share this value without UAC.
@@ -140,12 +140,12 @@ uint32_t ReadPreferredBufferRegRaw() noexcept
     return (status == ERROR_SUCCESS) ? static_cast<uint32_t>(regVal) : NUDDC_PREF_BUF_AUTO;
 }
 
-uint32_t GetPreferredBufferSizeForRate(uint32_t rateHz) noexcept
+NUDDC_NOINLINE uint32_t GetPreferredBufferSizeForRate(uint32_t rateHz) noexcept
 {
     return ResolvePreferredBufferFramesForRate(ReadPreferredBufferRegRaw(), rateHz);
 }
 
-const wchar_t* FindLastBackslashW(const wchar_t* s) noexcept
+NUDDC_NOINLINE const wchar_t* FindLastBackslashW(const wchar_t* s) noexcept
 {
     const wchar_t* last = nullptr;
     if (s != nullptr) {
@@ -376,7 +376,7 @@ bool QueryRegStringWow64(HKEY rootKey,
     }
 
     if (valueType == REG_EXPAND_SZ) {
-        wchar_t expanded[MAX_PATH * 4] = {};
+        wchar_t expanded[MAX_PATH * 4];
         const DWORD expCap = static_cast<DWORD>(sizeof(expanded) / sizeof(expanded[0]));
         const DWORD expLen = ExpandEnvironmentStringsW(outBuf, expanded, expCap);
         if (expLen == 0U || expLen > expCap || static_cast<size_t>(expLen) > outCap) {
@@ -390,7 +390,7 @@ bool QueryRegStringWow64(HKEY rootKey,
     return outBuf[0] != L'\0';
 }
 
-bool ResolveControlPanelExePath(wchar_t* outPath, size_t outCap) noexcept
+NUDDC_NOINLINE bool ResolveControlPanelExePath(wchar_t* outPath, size_t outCap) noexcept
 {
     if (outPath == nullptr || outCap < 32U) {
         return false;
@@ -406,7 +406,7 @@ bool ResolveControlPanelExePath(wchar_t* outPath, size_t outCap) noexcept
                                  &hSelf);
     }
     if (hSelf != nullptr) {
-        wchar_t modPath[MAX_PATH * 2] = {};
+        wchar_t modPath[MAX_PATH * 2];
         const DWORD modCap = static_cast<DWORD>(sizeof(modPath) / sizeof(modPath[0]));
         const DWORD modLen = GetModuleFileNameW(hSelf, modPath, modCap);
         if (modLen > 0U && modLen < modCap) {
@@ -441,7 +441,18 @@ constexpr bool IsPowerOfTwo(uint32_t x) noexcept
     return (x != 0U) && ((x & (x - 1U)) == 0U);
 }
 
-void CopyStringBounded(char* dst, size_t dstBytes, const char* src) noexcept
+NUDDC_NOINLINE HANDLE OpenNuddcDeviceFile(const wchar_t* path) noexcept
+{
+    return CreateFileW(path,
+                       GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       nullptr,
+                       OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL,
+                       nullptr);
+}
+
+NUDDC_NOINLINE void CopyStringBounded(char* dst, size_t dstBytes, const char* src) noexcept
 {
     if (dst == nullptr || dstBytes == 0U) {
         return;
@@ -458,11 +469,13 @@ void CopyStringBounded(char* dst, size_t dstBytes, const char* src) noexcept
     dst[copyLen] = '\0';
 }
 
-__declspec(noinline) uint64_t QueryNowNanoseconds() noexcept
+NUDDC_NOINLINE uint64_t QueryNowNanoseconds() noexcept
 {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const uint64_t ticks = (now.QuadPart > 0) ? static_cast<uint64_t>(now.QuadPart) : 0ULL;
+    LARGE_INTEGER now;
+    const uint64_t ticks =
+        (QueryPerformanceCounter(&now) != FALSE && now.QuadPart > 0)
+            ? static_cast<uint64_t>(now.QuadPart)
+            : 0ULL;
     return QpcTicksToNanoseconds(ticks, GetCachedQpcFrequencyHz());
 }
 
@@ -539,15 +552,30 @@ struct PanelWatcherContext {
 
 NuddcAsioDriver::NuddcAsioDriver() noexcept
 {
+    // Safe POD-only zeroing strictly between IASIO vptr and std::atomic/RAII subobjects.
+    constexpr size_t kPodStart     = offsetof(NuddcAsioDriver, m_lifecycleLock);
+    constexpr size_t kPodEnd       = offsetof(NuddcAsioDriver, m_shmTouchedBytes) + sizeof(m_shmTouchedBytes);
+    constexpr size_t kAtomicsStart = offsetof(NuddcAsioDriver, m_refCount);
+    static_assert(kPodStart >= sizeof(void*),
+                  "NuddcAsioDriver POD zero range must start strictly after vptr");
+    static_assert(kPodEnd > kPodStart && kPodEnd <= kAtomicsStart,
+                  "NuddcAsioDriver POD zero range must stop strictly before std::atomic/RAII");
+    static_assert((offsetof(NuddcAsioDriver, m_shmLock) % 64U) == 0U,
+                  "NuddcAsioDriver::m_shmLock must be 64B cache-line aligned");
+    static_assert((offsetof(NuddcAsioDriver, m_refCount) % 64U) == 0U,
+                  "NuddcAsioDriver::m_refCount must be 64B cache-line aligned");
+    static_assert(sizeof(SRWLOCK) == sizeof(void*),
+                  "SRWLOCK must be a single pointer (SRWLOCK_INIT == 0)");
+
+    ZeroBytesNoSimd(&m_lifecycleLock, kPodEnd - kPodStart);
+    m_hDevice = INVALID_HANDLE_VALUE;
     InitializeCriticalSection(&m_lifecycleLock);
     m_devicePath[0]   = L'\0';
     m_errorMessage[0] = '\0';
-    m_channelActive[0].store(false, std::memory_order_relaxed);
-    m_channelActive[1].store(false, std::memory_order_relaxed);
     DllAddRef();
 }
 
-NuddcAsioDriver::~NuddcAsioDriver() noexcept
+NUDDC_NOINLINE NuddcAsioDriver::~NuddcAsioDriver() noexcept
 {
     Shutdown();
     m_persistentPins.Release();
@@ -595,9 +623,9 @@ bool NuddcAsioDriver::OnPrefBufCheckThunk(void* ctx) noexcept
         driver->m_activeStreamBufGen.load(std::memory_order_acquire));
 }
 
-bool NuddcAsioDriver::SpawnDetachedNotifierThread(LPTHREAD_START_ROUTINE threadProc,
-                                                  uint64_t expectedGen,
-                                                  AsioMessageFn asioMsg) noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::SpawnDetachedNotifierThread(LPTHREAD_START_ROUTINE threadProc,
+                                                                 uint64_t expectedGen,
+                                                                 AsioMessageFn asioMsg) noexcept
 {
     // Acquire a COM reference safely (never resurrect a dying object with refCount == 0).
     if (!TryAddRef()) {
@@ -1070,7 +1098,7 @@ ULONG STDMETHODCALLTYPE NuddcAsioDriver::AddRef()
     return static_cast<ULONG>(m_refCount.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-ULONG STDMETHODCALLTYPE NuddcAsioDriver::Release()
+NUDDC_NOINLINE ULONG STDMETHODCALLTYPE NuddcAsioDriver::Release()
 {
     const LONG remaining = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (remaining == 0) {
@@ -1105,6 +1133,11 @@ ULONG STDMETHODCALLTYPE NuddcAsioDriver::Release()
 // Internal Device & Buffer Management Helpers
 // =========================================================================
 
+NUDDC_NOINLINE void NuddcAsioDriver::SetErrorText(const char* msg) noexcept
+{
+    CopyStringBounded(m_errorMessage, sizeof(m_errorMessage), msg);
+}
+
 void NuddcAsioDriver::SetErrorMessage(const char* fmt, ...) noexcept
 {
     va_list args;
@@ -1113,7 +1146,7 @@ void NuddcAsioDriver::SetErrorMessage(const char* fmt, ...) noexcept
     va_end(args);
 }
 
-void NuddcAsioDriver::SignalPendingIoCancel() noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::SignalPendingIoCancel() noexcept
 {
     m_cancelPendingIo.store(true, std::memory_order_release);
     AcquireSRWLockShared(&m_shmLock);
@@ -1123,7 +1156,7 @@ void NuddcAsioDriver::SignalPendingIoCancel() noexcept
     ReleaseSRWLockShared(&m_shmLock);
 }
 
-bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(bool& outHardError) noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(bool& outHardError) noexcept
 {
     outHardError    = false;
     m_devicePath[0] = L'\0';
@@ -1188,19 +1221,10 @@ bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(bool& outHardError) noexcept
             std::wmemcpy(candidate + 4U, entry, entryLen);
             candidate[4U + entryLen] = L'\0';
 
-            HANDLE hDev = CreateFileW(candidate,
-                                      GENERIC_READ | GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                      nullptr,
-                                      OPEN_EXISTING,
-                                      FILE_ATTRIBUTE_NORMAL,
-                                      nullptr);
+            HANDLE hDev = OpenNuddcDeviceFile(candidate);
             if (hDev != INVALID_HANDLE_VALUE) {
                 std::wmemcpy(m_devicePath, candidate, 4U + entryLen + 1U);
-                AcquireSRWLockExclusive(&m_shmLock);
-                CloseDeviceHandle();
-                m_hDevice = hDev;
-                ReleaseSRWLockExclusive(&m_shmLock);
+                SwapDeviceHandle(hDev);
                 opened = true;
                 return true;
             }
@@ -1220,7 +1244,7 @@ bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(bool& outHardError) noexcept
     return opened;
 }
 
-bool NuddcAsioDriver::EnumerateDevicePath() noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::EnumerateDevicePath() noexcept
 {
     m_devicePath[0] = L'\0';
 
@@ -1250,7 +1274,7 @@ bool NuddcAsioDriver::EnumerateDevicePath() noexcept
     const auto pGetList = reinterpret_cast<FnCmGetDeviceInterfaceListW>(
         GetProcAddress(cfgMgr.Get(), "CM_Get_Device_Interface_ListW"));
     if (pGetListSize == nullptr || pGetList == nullptr) {
-        SetErrorMessage("cfgmgr32.dll missing CM_Get_Device_Interface_List*W exports");
+        SetErrorText("cfgmgr32.dll missing CM_Get_Device_Interface_List*W exports");
         return false;
     }
 
@@ -1270,7 +1294,7 @@ bool NuddcAsioDriver::EnumerateDevicePath() noexcept
             return false;
         }
         if (listChars <= 1UL) {
-            SetErrorMessage("NU-DDC KMDF device not found");
+            SetErrorText("NU-DDC KMDF device not found");
             return false;
         }
         if (listChars > kCmMaxListChars) {
@@ -1285,7 +1309,7 @@ bool NuddcAsioDriver::EnumerateDevicePath() noexcept
             heapBuf = static_cast<wchar_t*>(
                 HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(listChars) * sizeof(wchar_t)));
             if (heapBuf == nullptr) {
-                SetErrorMessage("Out of memory enumerating NU-DDC device");
+                SetErrorText("Out of memory enumerating NU-DDC device");
                 return false;
             }
             listBuf = heapBuf;
@@ -1313,7 +1337,7 @@ bool NuddcAsioDriver::EnumerateDevicePath() noexcept
         // Explicit NUL termination guard against malformed/unterminated provider output.
         if (listBuf[listChars - 1UL] != L'\0') {
             listBuf[listChars - 1UL] = L'\0';
-            SetErrorMessage("NU-DDC device interface list missing NUL terminator");
+            SetErrorText("NU-DDC device interface list missing NUL terminator");
             return false;
         }
 
@@ -1324,50 +1348,45 @@ bool NuddcAsioDriver::EnumerateDevicePath() noexcept
             return true;
         }
         if (listBuf[0] == L'\0') {
-            SetErrorMessage("NU-DDC KMDF device not found");
+            SetErrorText("NU-DDC KMDF device not found");
         } else {
-            SetErrorMessage("NU-DDC device interface path invalid");
+            SetErrorText("NU-DDC device interface path invalid");
         }
         return false;
     }
 
-    SetErrorMessage("CM_Get_Device_Interface_ListW exhausted retries (CR_BUFFER_SMALL)");
+    SetErrorText("CM_Get_Device_Interface_ListW exhausted retries (CR_BUFFER_SMALL)");
     return false;
 }
 
-bool NuddcAsioDriver::OpenDeviceHandle() noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::OpenDeviceHandle() noexcept
 {
     if (m_devicePath[0] == L'\0') {
-        AcquireSRWLockExclusive(&m_shmLock);
-        CloseDeviceHandle();
-        ReleaseSRWLockExclusive(&m_shmLock);
+        SwapDeviceHandle(INVALID_HANDLE_VALUE);
         return false;
     }
 
     // FILE_SHARE_READ | FILE_SHARE_WRITE allows nuddc-ctl.exe to open concurrent control handles.
-    HANDLE hDev = CreateFileW(m_devicePath,
-                              GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr,
-                              OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL,
-                              nullptr);
+    HANDLE hDev = OpenNuddcDeviceFile(m_devicePath);
     if (hDev == INVALID_HANDLE_VALUE) {
         SetErrorMessage("CreateFileW on NU-DDC failed (err=%lu)", GetLastError());
-        AcquireSRWLockExclusive(&m_shmLock);
-        CloseDeviceHandle();
-        ReleaseSRWLockExclusive(&m_shmLock);
+        SwapDeviceHandle(INVALID_HANDLE_VALUE);
         return false;
     }
 
-    AcquireSRWLockExclusive(&m_shmLock);
-    CloseDeviceHandle();
-    m_hDevice = hDev;
-    ReleaseSRWLockExclusive(&m_shmLock);
+    SwapDeviceHandle(hDev);
     return true;
 }
 
-void NuddcAsioDriver::CloseDeviceHandle() noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::SwapDeviceHandle(HANDLE newHandle) noexcept
+{
+    AcquireSRWLockExclusive(&m_shmLock);
+    CloseDeviceHandle();
+    m_hDevice = newHandle;
+    ReleaseSRWLockExclusive(&m_shmLock);
+}
+
+NUDDC_NOINLINE void NuddcAsioDriver::CloseDeviceHandle() noexcept
 {
     if (m_hDevice != INVALID_HANDLE_VALUE) {
         CloseHandle(m_hDevice);
@@ -1384,7 +1403,7 @@ void NuddcAsioDriver::UnlockShmLocked() noexcept
     m_shmTouchedBytes = 0U;
 }
 
-void NuddcAsioDriver::EnsureShmActiveRangeLocked(size_t desiredBytes) noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::EnsureShmActiveRangeLocked(size_t desiredBytes) noexcept
 {
     if (m_shmBase == nullptr || m_shmTotalBytes == 0U) {
         return;
@@ -1464,7 +1483,7 @@ bool NuddcAsioDriver::IsShmActiveRangeFullyLocked() const noexcept
     return (requiredBytes >= NUDDC_SHM_HEADER_BYTES) && (m_shmLockedBytes >= requiredBytes);
 }
 
-void NuddcAsioDriver::CloseNotifyEvent() noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::CloseNotifyEvent() noexcept
 {
     if (m_hNotifyEvent != nullptr) {
         CloseHandle(m_hNotifyEvent);
@@ -1487,7 +1506,7 @@ void NuddcAsioDriver::CloseEvents() noexcept
     }
 }
 
-void NuddcAsioDriver::FreeDoubleBuffers(bool releaseBackingVa) noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::FreeDoubleBuffers(bool releaseBackingVa) noexcept
 {
     for (int ch = 0; ch < 2; ++ch) {
         m_channelBuffers[ch][0] = nullptr;
@@ -1507,14 +1526,26 @@ void NuddcAsioDriver::FreeDoubleBuffers(bool releaseBackingVa) noexcept
     m_bufferSize.store(0U, std::memory_order_release);
 }
 
-void NuddcAsioDriver::ReleaseStreamAndReopenHandle() noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::StopKernelStreamBestEffort() noexcept
 {
-    // Caller guarantees m_lifecycleLock is held and worker thread is stopped/joined.
-    // Stop any Control Panel watcher BEFORE clearing m_callbacks so it can never observe
-    // torn callback pointers.
-    m_bufferGen.fetch_add(1ULL, std::memory_order_acq_rel);
-    StopPanelWatcherLocked();
+    if (m_hDevice != INVALID_HANDLE_VALUE) {
+        DWORD bytesReturned = 0;
+        (void)DeviceIoControl(m_hDevice,
+                              IOCTL_NUDDC_STOP,
+                              nullptr,
+                              0U,
+                              nullptr,
+                              0U,
+                              &bytesReturned,
+                              nullptr);
+    }
+    if (m_shmHeader != nullptr) {
+        ShmStoreRelease32(&m_shmHeader->Producer.ProducerFlags, 0U);
+    }
+}
 
+NUDDC_NOINLINE void NuddcAsioDriver::ResetStreamStateLocked() noexcept
+{
     // Hold exclusive SRWLOCK across VirtualUnlock, clearing SHM pointers, AND closing
     // the device handle (which triggers EvtFileCleanup unmap) so concurrent
     // getSamplePosition() readers can never dereference unmapped shared memory pages.
@@ -1537,6 +1568,16 @@ void NuddcAsioDriver::ReleaseStreamAndReopenHandle() noexcept
     m_hostFollowedPreferredBuf  = false;
     m_lastRateResetReqTargetBuf = 0U;
     m_callbacks          = {};
+}
+
+NUDDC_NOINLINE void NuddcAsioDriver::ReleaseStreamAndReopenHandle() noexcept
+{
+    // Caller guarantees m_lifecycleLock is held and worker thread is stopped/joined.
+    // Stop any Control Panel watcher BEFORE clearing m_callbacks so it can never observe
+    // torn callback pointers.
+    m_bufferGen.fetch_add(1ULL, std::memory_order_acq_rel);
+    StopPanelWatcherLocked();
+    ResetStreamStateLocked();
 
     FreeDoubleBuffers(/*releaseBackingVa=*/false);
     // Keep m_hIoCancelEvent open until Shutdown() so concurrent
@@ -1549,7 +1590,18 @@ void NuddcAsioDriver::ReleaseStreamAndReopenHandle() noexcept
     }
 }
 
-void NuddcAsioDriver::Shutdown() noexcept
+NUDDC_NOINLINE ASIOError NuddcAsioDriver::FailCreateBuffersReleaseStream(
+    ASIOError code,
+    const char* msg) noexcept
+{
+    ReleaseStreamAndReopenHandle();
+    if (msg != nullptr) {
+        SetErrorText(msg);
+    }
+    return code;
+}
+
+NUDDC_NOINLINE void NuddcAsioDriver::Shutdown() noexcept
 {
     m_resetGen.fetch_add(1ULL, std::memory_order_acq_rel);
     m_bufferGen.fetch_add(1ULL, std::memory_order_acq_rel);
@@ -1562,42 +1614,13 @@ void NuddcAsioDriver::Shutdown() noexcept
         m_workerThread.IsRunning() ||
         m_workerThread.HasThreadHandle()) {
         (void)stop();
-    } else if (m_streamOpened && m_hDevice != INVALID_HANDLE_VALUE) {
-        DWORD bytesReturned = 0;
-        (void)DeviceIoControl(m_hDevice,
-                              IOCTL_NUDDC_STOP,
-                              nullptr,
-                              0U,
-                              nullptr,
-                              0U,
-                              &bytesReturned,
-                              nullptr);
-        if (m_shmHeader != nullptr) {
-            ShmStoreRelease32(&m_shmHeader->Producer.ProducerFlags, 0U);
-        }
+    } else if (m_streamOpened) {
+        StopKernelStreamBestEffort();
     }
 
-    AcquireSRWLockExclusive(&m_shmLock);
-    UnlockShmLocked();
-    m_shmBase            = nullptr;
-    m_shmHeader          = nullptr;
-    m_ringBase           = nullptr;
-    m_ringCapacityFrames = 0U;
-    m_shmTotalBytes      = 0U;
-    CloseDeviceHandle();
-    ReleaseSRWLockExclusive(&m_shmLock);
-
-    m_streamOpened       = false;
-    m_buffersCreated     = false;
-    m_needsFormatReapply = false;
+    ResetStreamStateLocked();
     m_initialized.store(false, std::memory_order_release);
-    m_useTimeInfo        = false;
-    m_hostSupportsLatenciesChanged.store(false, std::memory_order_release);
-    m_hostSupportsResetRequest.store(false, std::memory_order_release);
-    m_hostFollowedPreferredBuf  = false;
-    m_lastRateResetReqTargetBuf = 0U;
-    m_callbacks          = {};
-    m_devicePath[0]      = L'\0';
+    m_devicePath[0] = L'\0';
 
     FreeDoubleBuffers(/*releaseBackingVa=*/true);
     CloseEvents();
@@ -1671,7 +1694,7 @@ bool NuddcAsioDriver::QueryStatsBestEffortLocked(NUDDC_STATS_OUT& outStats) cons
     return bytesReturned >= sizeof(NUDDC_STATS_OUT);
 }
 
-bool NuddcAsioDriver::QueryStatsBestEffort(NUDDC_STATS_OUT& outStats) const noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::QueryStatsBestEffort(NUDDC_STATS_OUT& outStats) const noexcept
 {
     AcquireSRWLockShared(&m_shmLock);
     const bool ok = QueryStatsBestEffortLocked(outStats);
@@ -1679,10 +1702,10 @@ bool NuddcAsioDriver::QueryStatsBestEffort(NUDDC_STATS_OUT& outStats) const noex
     return ok;
 }
 
-void NuddcAsioDriver::ApplyStatsTuningToCache(const NUDDC_STATS_OUT& stats,
-                                              uint32_t sampleRateHz,
-                                              uint32_t* outUrbMs,
-                                              uint32_t* outQueueCount) noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::ApplyStatsTuningToCache(const NUDDC_STATS_OUT& stats,
+                                                             uint32_t sampleRateHz,
+                                                             uint32_t* outUrbMs,
+                                                             uint32_t* outQueueCount) noexcept
 {
     uint32_t urbMs = 0U;
     uint32_t queue = 0U;
@@ -1700,10 +1723,10 @@ void NuddcAsioDriver::ApplyStatsTuningToCache(const NUDDC_STATS_OUT& stats,
     }
 }
 
-bool NuddcAsioDriver::SyncCachedTuningFromStats(uint32_t sampleRateHz,
-                                                bool clampCachedOnFailure,
-                                                uint32_t* outUrbMs,
-                                                uint32_t* outQueueCount) noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::SyncCachedTuningFromStats(uint32_t sampleRateHz,
+                                                               bool clampCachedOnFailure,
+                                                               uint32_t* outUrbMs,
+                                                               uint32_t* outQueueCount) noexcept
 {
     NUDDC_STATS_OUT stats{};
     if (QueryStatsBestEffort(stats)) {
@@ -1727,10 +1750,10 @@ bool NuddcAsioDriver::SyncCachedTuningFromStats(uint32_t sampleRateHz,
     return false;
 }
 
-void NuddcAsioDriver::SyncCachedTuningFromShmOrStats(uint32_t sampleRateHz,
-                                                     bool clampCachedOnFailure,
-                                                     uint32_t* outUrbMs,
-                                                     uint32_t* outQueueCount) noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::SyncCachedTuningFromShmOrStats(uint32_t sampleRateHz,
+                                                                    bool clampCachedOnFailure,
+                                                                    uint32_t* outUrbMs,
+                                                                    uint32_t* outQueueCount) noexcept
 {
     if (m_shmHeader != nullptr) {
         const uint32_t shmUrb    = ShmLoadAcquire32(&m_shmHeader->Consumer.ActiveUrbMs);
@@ -1756,9 +1779,9 @@ void NuddcAsioDriver::SyncCachedTuningFromShmOrStats(uint32_t sampleRateHz,
     (void)SyncCachedTuningFromStats(sampleRateHz, clampCachedOnFailure, outUrbMs, outQueueCount);
 }
 
-bool NuddcAsioDriver::ApplyFormatToKernel(uint32_t sampleRateHz,
-                                          uint32_t bufferFrames,
-                                          DWORD* outLastError) noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::ApplyFormatToKernel(uint32_t sampleRateHz,
+                                                         uint32_t bufferFrames,
+                                                         DWORD* outLastError) noexcept
 {
     if (outLastError != nullptr) {
         *outLastError = ERROR_SUCCESS;
@@ -1793,9 +1816,9 @@ bool NuddcAsioDriver::ApplyFormatToKernel(uint32_t sampleRateHz,
         }
         m_needsFormatReapply = true;
         if (err == ERROR_OPERATION_ABORTED) {
-            SetErrorMessage("ASIO format configuration cancelled");
+            SetErrorText("ASIO format configuration cancelled");
         } else if (err == ERROR_BUSY) {
-            SetErrorMessage("%s", kWasapiBusyErrorMsg);
+            SetErrorText(kWasapiBusyErrorMsg);
         } else if (err == ERROR_NOT_READY) {
             SetErrorMessage("Clock unlock at %u Hz (verify NU-DDC USB input is selected)",
                             sampleRateHz);
@@ -1811,7 +1834,7 @@ bool NuddcAsioDriver::ApplyFormatToKernel(uint32_t sampleRateHz,
             *outLastError = ERROR_OPERATION_ABORTED;
         }
         m_needsFormatReapply = true;
-        SetErrorMessage("ASIO format configuration cancelled");
+        SetErrorText("ASIO format configuration cancelled");
         return false;
     }
 
@@ -1847,7 +1870,7 @@ bool NuddcAsioDriver::ApplyFormatToKernel(uint32_t sampleRateHz,
     return true;
 }
 
-uint32_t NuddcAsioDriver::ResolveSupportedRateHz(ASIOSampleRate rate) const noexcept
+NUDDC_NOINLINE uint32_t NuddcAsioDriver::ResolveSupportedRateHz(ASIOSampleRate rate) const noexcept
 {
     // IEEE-754 range comparison rejects NaN, +/-Inf, <= 0, and out-of-range rates without <cmath>.
     if (!(rate >= 44099.5 && rate <= 384000.5)) {
@@ -1870,7 +1893,7 @@ uint32_t NuddcAsioDriver::ResolveSupportedRateHz(ASIOSampleRate rate) const noex
     return 0U;
 }
 
-void NuddcAsioDriver::ResolveEffectiveAsioUrbAndQueue(uint32_t sampleRateHz,
+NUDDC_NOINLINE void NuddcAsioDriver::ResolveEffectiveAsioUrbAndQueue(uint32_t sampleRateHz,
                                                       uint32_t& outUrbMs,
                                                       uint32_t& outQueueCount,
                                                       uint32_t* outBatchMult,
@@ -1945,7 +1968,7 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
     (void)sysHandle;
 
     if (m_workerThread.IsOnWorkerThread()) {
-        SetErrorMessage("Re-entrant init() from ASIO callback thread is not allowed");
+        SetErrorText("Re-entrant init() from ASIO callback thread is not allowed");
         return ASIOFalse;
     }
 
@@ -1974,9 +1997,7 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
         }
     }
     if (!QueryCaps()) {
-        AcquireSRWLockExclusive(&m_shmLock);
-        CloseDeviceHandle();
-        ReleaseSRWLockExclusive(&m_shmLock);
+        SwapDeviceHandle(INVALID_HANDLE_VALUE);
         m_devicePath[0] = L'\0';
         return ASIOFalse;
     }
@@ -1988,9 +2009,7 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
     if (hIoCancel == nullptr) {
         const DWORD evtErr = GetLastError();
         SetErrorMessage("CreateEventW(cancel) failed (err=%lu)", evtErr);
-        AcquireSRWLockExclusive(&m_shmLock);
-        CloseDeviceHandle();
-        ReleaseSRWLockExclusive(&m_shmLock);
+        SwapDeviceHandle(INVALID_HANDLE_VALUE);
         m_devicePath[0] = L'\0';
         return ASIOFalse;
     }
@@ -2043,7 +2062,7 @@ void NuddcAsioDriver::getErrorMessage(char* string)
 ASIOError NuddcAsioDriver::start()
 {
     if (m_workerThread.IsOnWorkerThread()) {
-        SetErrorMessage("Re-entrant start() from ASIO callback thread is not allowed");
+        SetErrorText("Re-entrant start() from ASIO callback thread is not allowed");
         return ASE_InvalidMode;
     }
 
@@ -2103,7 +2122,7 @@ ASIOError NuddcAsioDriver::start()
     }
 
     if (m_cancelPendingIo.load(std::memory_order_acquire)) {
-        SetErrorMessage("ASIO start cancelled");
+        SetErrorText("ASIO start cancelled");
         return ASE_NotPresent;
     }
 
@@ -2199,12 +2218,12 @@ ASIOError NuddcAsioDriver::start()
         ShmStoreRelease32(&m_shmHeader->Producer.ProducerFlags, 0U);
         ShmStoreRelease64(&m_shmHeader->Producer.WriteFrameIndex, 0ULL);
         if (startErr == ERROR_OPERATION_ABORTED) {
-            SetErrorMessage("ASIO start cancelled");
+            SetErrorText("ASIO start cancelled");
             return ASE_NotPresent;
         }
         if (startErr == ERROR_BUSY) {
             m_needsFormatReapply = true;
-            SetErrorMessage("%s", kWasapiBusyErrorMsg);
+            SetErrorText(kWasapiBusyErrorMsg);
             return ASE_NotPresent;
         }
         SetErrorMessage("IOCTL_NUDDC_START failed (err=%lu)", startErr);
@@ -2214,12 +2233,10 @@ ASIOError NuddcAsioDriver::start()
     // If stop()/disposeBuffers()/Shutdown() arrived concurrently while IOCTL_NUDDC_START
     // was completing, halt the kernel engine immediately instead of leaking a running stream.
     if (m_cancelPendingIo.load(std::memory_order_acquire)) {
-        DWORD stopBytes = 0;
-        (void)DeviceIoControl(m_hDevice, IOCTL_NUDDC_STOP, nullptr, 0U, nullptr, 0U, &stopBytes, nullptr);
-        ShmStoreRelease32(&m_shmHeader->Producer.ProducerFlags, 0U);
+        StopKernelStreamBestEffort();
         ShmStoreRelease64(&m_shmHeader->Producer.WriteFrameIndex, 0ULL);
         m_needsFormatReapply = true;
-        SetErrorMessage("ASIO start cancelled");
+        SetErrorText("ASIO start cancelled");
         return ASE_NotPresent;
     }
 
@@ -2288,12 +2305,10 @@ ASIOError NuddcAsioDriver::start()
 
     if (!m_workerThread.Start(cfg)) {
         m_running.store(false, std::memory_order_release);
-        DWORD stopBytes = 0;
-        (void)DeviceIoControl(m_hDevice, IOCTL_NUDDC_STOP, nullptr, 0U, nullptr, 0U, &stopBytes, nullptr);
-        ShmStoreRelease32(&m_shmHeader->Producer.ProducerFlags, 0U);
+        StopKernelStreamBestEffort();
         ShmStoreRelease64(&m_shmHeader->Producer.WriteFrameIndex, 0ULL);
         m_needsFormatReapply = true;
-        SetErrorMessage("Failed to create MMCSS audio worker thread");
+        SetErrorText("Failed to create MMCSS audio worker thread");
         return ASE_HWMalfunction;
     }
 
@@ -2301,7 +2316,7 @@ ASIOError NuddcAsioDriver::start()
 }
 
 // 6. stop
-ASIOError NuddcAsioDriver::stop()
+NUDDC_NOINLINE ASIOError NuddcAsioDriver::stop()
 {
     const bool onWorkerThread = m_workerThread.IsOnWorkerThread();
 
@@ -2335,20 +2350,7 @@ ASIOError NuddcAsioDriver::stop()
             return ASE_NotPresent;
         }
         m_running.store(false, std::memory_order_release);
-        if (m_hDevice != INVALID_HANDLE_VALUE) {
-            DWORD bytesReturned = 0;
-            (void)DeviceIoControl(m_hDevice,
-                                  IOCTL_NUDDC_STOP,
-                                  nullptr,
-                                  0U,
-                                  nullptr,
-                                  0U,
-                                  &bytesReturned,
-                                  nullptr);
-        }
-        if (m_shmHeader != nullptr) {
-            ShmStoreRelease32(&m_shmHeader->Producer.ProducerFlags, 0U);
-        }
+        StopKernelStreamBestEffort();
         m_needsFormatReapply = true;
         LeaveCriticalSection(&m_lifecycleLock);
         return ASE_OK;
@@ -2375,21 +2377,7 @@ ASIOError NuddcAsioDriver::stop()
     m_stoppingWorker.store(false, std::memory_order_release);
     m_workerThread.ResetPositionTracking();
 
-    if (m_hDevice != INVALID_HANDLE_VALUE) {
-        DWORD bytesReturned = 0;
-        (void)DeviceIoControl(m_hDevice,
-                              IOCTL_NUDDC_STOP,
-                              nullptr,
-                              0U,
-                              nullptr,
-                              0U,
-                              &bytesReturned,
-                              nullptr);
-    }
-
-    if (m_shmHeader != nullptr) {
-        ShmStoreRelease32(&m_shmHeader->Producer.ProducerFlags, 0U);
-    }
+    StopKernelStreamBestEffort();
 
     // Zero host double buffers after worker joins so a subsequent start() without host
     // pre-fill never replays stale audio from the stopped session (while still allowing
@@ -2667,8 +2655,9 @@ ASIOError NuddcAsioDriver::getSamplePosition(ASIOSamples* sPos, ASIOTimeStamp* t
         const bool streamAborted =
             (streamState != NUDDC_STATE_RUNNING ||
              !m_workerThread.IsRunning());
-        const uint32_t rateHz       = m_sampleRateHz.load(std::memory_order_acquire);
-        const TimingSnapshot timing = m_workerThread.ReadInterpolatedPosition(m_shmHeader, rateHz);
+        const uint32_t rateHz = m_sampleRateHz.load(std::memory_order_acquire);
+        TimingSnapshot timing;
+        m_workerThread.ReadInterpolatedPositionInto(m_shmHeader, rateHz, timing);
         ReleaseSRWLockShared(&m_shmLock);
         AssignAsioSamples(*sPos, timing.samplePosition);
         AssignAsioTimeStamp(*tStamp, timing.systemTimeNs);
@@ -2719,7 +2708,7 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
                                          ASIOCallbacks* callbacks)
 {
     if (m_workerThread.IsOnWorkerThread()) {
-        SetErrorMessage("Re-entrant createBuffers() from ASIO callback thread is not allowed");
+        SetErrorText("Re-entrant createBuffers() from ASIO callback thread is not allowed");
         return ASE_InvalidMode;
     }
 
@@ -2810,11 +2799,11 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
                                   openErr)) {
         CloseNotifyEvent();
         if (openErr == ERROR_OPERATION_ABORTED) {
-            SetErrorMessage("ASIO stream open cancelled");
+            SetErrorText("ASIO stream open cancelled");
             return ASE_NotPresent;
         }
         if (openErr == ERROR_BUSY) {
-            SetErrorMessage("%s", kWasapiBusyErrorMsg);
+            SetErrorText(kWasapiBusyErrorMsg);
             return ASE_NotPresent;
         }
         SetErrorMessage("IOCTL_NUDDC_OPEN_STREAM failed (err=%lu)", openErr);
@@ -2823,11 +2812,10 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
             : ASE_HWMalfunction;
     }
 
+    m_streamOpened = true;
+
     if (m_cancelPendingIo.load(std::memory_order_acquire)) {
-        m_streamOpened = true;
-        ReleaseStreamAndReopenHandle();
-        SetErrorMessage("ASIO stream open cancelled");
-        return ASE_NotPresent;
+        return FailCreateBuffersReleaseStream(ASE_NotPresent, "ASIO stream open cancelled");
     }
 
     if (bytesReturned < sizeof(NUDDC_OPEN_STREAM_OUT) ||
@@ -2835,18 +2823,14 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
         openOut.ShmTotalBytes < NUDDC_SHM_TOTAL_BYTES ||
         openOut.RingOffsetBytes != NUDDC_SHM_HEADER_BYTES ||
         !IsPowerOfTwo(openOut.RingCapacityFrames)) {
-        m_streamOpened = true;
-        ReleaseStreamAndReopenHandle();
-        SetErrorMessage("Invalid shared memory parameters from kernel");
-        return ASE_HWMalfunction;
+        return FailCreateBuffersReleaseStream(
+            ASE_HWMalfunction, "Invalid shared memory parameters from kernel");
     }
 
 #if defined(_M_IX86)
     if ((openOut.ShmUserVa >> 32) != 0ULL) {
-        m_streamOpened = true;
-        ReleaseStreamAndReopenHandle();
-        SetErrorMessage("64-bit SHM VA out of 32-bit WoW64 address range");
-        return ASE_HWMalfunction;
+        return FailCreateBuffersReleaseStream(
+            ASE_HWMalfunction, "64-bit SHM VA out of 32-bit WoW64 address range");
     }
 #endif
 
@@ -2860,13 +2844,11 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
     m_shmLockedBytes     = 0U;
     m_shmTouchedBytes    = 0U;
     ReleaseSRWLockExclusive(&m_shmLock);
-    m_streamOpened       = true;
 
     if (m_shmHeader->Meta.Magic != NUDDC_ABI_MAGIC ||
         m_shmHeader->Meta.AbiVersion != NUDDC_ABI_VERSION) {
-        ReleaseStreamAndReopenHandle();
-        SetErrorMessage("Shared memory header magic/version mismatch");
-        return ASE_HWMalfunction;
+        return FailCreateBuffersReleaseStream(
+            ASE_HWMalfunction, "Shared memory header magic/version mismatch");
     }
 
     // 3. Configure hardware sample rate (Clock Source 41) & select IF 1 Alt 1 (PCM 32-bit).
@@ -2875,22 +2857,17 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
     const uint32_t rateHz = m_sampleRateHz.load(std::memory_order_acquire);
     DWORD fmtErr = ERROR_SUCCESS;
     if (!ApplyFormatToKernel(rateHz, static_cast<uint32_t>(bufferSize), &fmtErr)) {
-        ReleaseStreamAndReopenHandle();
         if (fmtErr == ERROR_OPERATION_ABORTED) {
-            SetErrorMessage("ASIO format configuration cancelled");
-            return ASE_NotPresent;
+            return FailCreateBuffersReleaseStream(ASE_NotPresent, "ASIO format configuration cancelled");
         }
         if (fmtErr == ERROR_BUSY) {
-            SetErrorMessage("%s", kWasapiBusyErrorMsg);
-            return ASE_NotPresent;
+            return FailCreateBuffersReleaseStream(ASE_NotPresent, kWasapiBusyErrorMsg);
         }
-        return ASE_HWMalfunction;
+        return FailCreateBuffersReleaseStream(ASE_HWMalfunction, nullptr);
     }
 
     if (m_cancelPendingIo.load(std::memory_order_acquire)) {
-        ReleaseStreamAndReopenHandle();
-        SetErrorMessage("ASIO buffer creation cancelled");
-        return ASE_NotPresent;
+        return FailCreateBuffersReleaseStream(ASE_NotPresent, "ASIO buffer creation cancelled");
     }
 
     // 4. Allocate a single contiguous VirtualAlloc block (64B-aligned slots) and pin it in
@@ -2984,10 +2961,10 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
 }
 
 // 18. disposeBuffers
-ASIOError NuddcAsioDriver::disposeBuffers()
+NUDDC_NOINLINE ASIOError NuddcAsioDriver::disposeBuffers()
 {
     if (m_workerThread.IsOnWorkerThread()) {
-        SetErrorMessage("Re-entrant disposeBuffers() from ASIO callback thread is not allowed");
+        SetErrorText("Re-entrant disposeBuffers() from ASIO callback thread is not allowed");
         return ASE_InvalidMode;
     }
 
@@ -3020,7 +2997,7 @@ ASIOError NuddcAsioDriver::disposeBuffers()
 ASIOError NuddcAsioDriver::controlPanel()
 {
     if (m_workerThread.IsOnWorkerThread()) {
-        SetErrorMessage("Re-entrant controlPanel() from ASIO callback thread is not allowed");
+        SetErrorText("Re-entrant controlPanel() from ASIO callback thread is not allowed");
         return ASE_InvalidMode;
     }
     if (!m_initialized.load(std::memory_order_acquire)) {
@@ -3029,13 +3006,14 @@ ASIOError NuddcAsioDriver::controlPanel()
 
     // Zero-resident / zero-UI-thread design: spawn external NuddcPanel.exe (which
     // enforces Single-Instance + ShowMe foreground activation) and return immediately.
-    wchar_t panelPath[MAX_PATH * 2] = {};
+    wchar_t panelPath[MAX_PATH * 2];
     if (!ResolveControlPanelExePath(panelPath, sizeof(panelPath) / sizeof(panelPath[0]))) {
-        SetErrorMessage("NuddcPanel.exe not found (re-run installer or launch C:\\Program Files\\NUDDC_Unofficial\\NuddcPanel.exe)");
+        SetErrorText("NuddcPanel.exe not found (re-run installer or launch C:\\Program Files\\NUDDC_Unofficial\\NuddcPanel.exe)");
         return ASE_NotPresent;
     }
 
-    wchar_t workDir[MAX_PATH * 2] = {};
+    wchar_t workDir[MAX_PATH * 2];
+    workDir[0] = L'\0';
     const size_t workDirCap = sizeof(workDir) / sizeof(workDir[0]);
     const wchar_t* lastSlash = FindLastBackslashW(panelPath);
     if (lastSlash != nullptr) {
@@ -3046,10 +3024,10 @@ ASIOError NuddcAsioDriver::controlPanel()
         }
     }
 
-    wchar_t cmdLine[MAX_PATH * 2 + 4] = {};
+    wchar_t cmdLine[MAX_PATH * 2 + 4];
     const size_t panelLen = WideLength(panelPath);
     if (panelLen == 0U || panelLen + 3U > (sizeof(cmdLine) / sizeof(cmdLine[0]))) {
-        SetErrorMessage("NuddcPanel.exe path is too long");
+        SetErrorText("NuddcPanel.exe path is too long");
         return ASE_NotPresent;
     }
     cmdLine[0] = L'"';

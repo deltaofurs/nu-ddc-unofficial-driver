@@ -151,6 +151,10 @@ NuddcCtrlSendClassIf(
 
     PAGED_CODE();
 
+    if (BytesTransferred != NULL) {
+        *BytesTransferred = 0UL;
+    }
+
     if (ReadAcquire(&DevCtx->HardwarePresent) == 0 || DevCtx->UsbDevice == NULL) {
         return STATUS_DEVICE_REMOVED;
     }
@@ -237,11 +241,18 @@ NuddcCtrlQuerySupportedRates(
     }
 
     {
-        uint16_t numSubRanges = NuddcReadLe16(buf);
-        uint32_t maxSub = (transferred - 2U) / 12U;
-        uint32_t count  = ((uint32_t)numSubRanges < maxSub) ? (uint32_t)numSubRanges : maxSub;
+        uint16_t numSubRanges;
+        uint32_t maxSub;
+        uint32_t count;
         uint32_t sIdx;
         uint32_t rIdx;
+
+        if (transferred > (ULONG)sizeof(buf)) {
+            transferred = (ULONG)sizeof(buf);
+        }
+        numSubRanges = NuddcReadLe16(buf);
+        maxSub       = (transferred - 2U) / 12U;
+        count        = ((uint32_t)numSubRanges < maxSub) ? (uint32_t)numSubRanges : maxSub;
 
         for (sIdx = 0U; sIdx < count; ++sIdx) {
             const uint8_t* entry = buf + 2U + (sIdx * 12U);

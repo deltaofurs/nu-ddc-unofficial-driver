@@ -217,9 +217,9 @@ static __inline NUDDC_DESC_PARSE_STATUS NuddcParseUac2ConfigDescriptor(
     NUDDC_ALT_CAP pendingAlt;
     uint8_t       pendingTermLink = 0U;
     uint8_t       pendingChannels = 0U;
+    uint8_t       lastEpAddr      = 0U;
 
     NUDDC_DESC_PAGED_CODE();
-    uint8_t       lastEpAddr      = 0U;
 
     if (descBuf == NULL || outInfo == NULL) {
         return NUDDC_DESC_ERR_INVALID_PARAM;

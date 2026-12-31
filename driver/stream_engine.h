@@ -50,6 +50,7 @@ NuddcStreamSetTelemetryLease(
 );
 
 /* Mark FileObject cleaned up & release TelemetryLease under SpinLock (caller holds ControlLock) */
+_IRQL_requires_max_(DISPATCH_LEVEL)
 void
 NuddcStreamCleanupFileLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -120,12 +121,14 @@ typedef struct _NUDDC_LIVE_TUNING_SNAPSHOT {
 } NUDDC_LIVE_TUNING_SNAPSHOT;
 
 /* Shared non-paged SpinLock snapshot/commit helpers (eliminates per-TU duplicates from .text) */
+_IRQL_requires_max_(DISPATCH_LEVEL)
 void
 NuddcStreamLiveTuningSnapshotLocked(
     _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
     _Out_ NUDDC_LIVE_TUNING_SNAPSHOT* Snap
 );
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 BOOLEAN
 NuddcStreamCommitFormatLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,

@@ -27,12 +27,13 @@ NuddcShmClearSavedFormat(
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
+_Success_(return >= 0)
 static NTSTATUS
 NuddcShmAllocAndLockMdl(
     _In_  PVOID Va,
     _In_  ULONG Bytes,
     _In_  LOCK_OPERATION Operation,
-    _Out_ PMDL* OutMdl
+    _Outptr_result_nullonfailure_ PMDL* OutMdl
 );
 
 #ifdef ALLOC_PRAGMA
@@ -45,12 +46,13 @@ NuddcShmAllocAndLockMdl(
 #endif
 
 _IRQL_requires_(PASSIVE_LEVEL)
+_Success_(return >= 0)
 static NTSTATUS
 NuddcShmAllocAndLockMdl(
     _In_  PVOID Va,
     _In_  ULONG Bytes,
     _In_  LOCK_OPERATION Operation,
-    _Out_ PMDL* OutMdl
+    _Outptr_result_nullonfailure_ PMDL* OutMdl
 )
 {
     PMDL     mdl;
@@ -100,6 +102,7 @@ NuddcShmClearSavedFormat(
 }
 
 /* Non-paged SpinLock helpers so PAGE-resident SHM lifecycle code never runs at DISPATCH_LEVEL */
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcShmCommitLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
@@ -126,12 +129,13 @@ NuddcShmCommitLocked(
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcShmDetachLocked(
     _In_  PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_  BOOLEAN ClearEngineFormat,
-    _Out_ PMDL* OutDmaMdl,
-    _Out_ PKEVENT* OutNotifyEvent
+    _Outptr_result_maybenull_ PMDL* OutDmaMdl,
+    _Outptr_result_maybenull_ PKEVENT* OutNotifyEvent
 )
 {
     PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
@@ -207,7 +211,7 @@ NuddcShmOpenStreamInCallerContext(
         (PVOID*)&InParams,
         &inLen
     );
-    if (!NT_SUCCESS(status) || inLen < sizeof(NUDDC_OPEN_STREAM_IN)) {
+    if (!NT_SUCCESS(status) || InParams == NULL || inLen < sizeof(NUDDC_OPEN_STREAM_IN)) {
         WdfRequestComplete(Request, NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status);
         return;
     }
@@ -218,7 +222,7 @@ NuddcShmOpenStreamInCallerContext(
         (PVOID*)&OutParams,
         &outLen
     );
-    if (!NT_SUCCESS(status) || outLen < sizeof(NUDDC_OPEN_STREAM_OUT)) {
+    if (!NT_SUCCESS(status) || OutParams == NULL || outLen < sizeof(NUDDC_OPEN_STREAM_OUT)) {
         WdfRequestComplete(Request, NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status);
         return;
     }

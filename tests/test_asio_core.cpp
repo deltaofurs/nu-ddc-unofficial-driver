@@ -4502,7 +4502,8 @@ NUDDC_TEST(V123_B1_NoMmcssGuardsAutoFollowAndLiveFallback) {
                 break;
             }
         }
-        if (altCore == NUDDC_CPU_UNCHANGED && kMaxMaskBits > 2U &&
+        static_assert(kMaxMaskBits > 2U, "DWORD_PTR must cover CPU index 2");
+        if (altCore == NUDDC_CPU_UNCHANGED &&
             (affGuard.origProcMask & (static_cast<DWORD_PTR>(1) << 2U)) != 0) {
             altCore = 2U;
         }
@@ -5322,6 +5323,389 @@ NUDDC_TEST(V127_HighRate8msQ3AsioClampPrerollAndNoMmcssVisibility) {
         NUDDC_EXPECT_EQ((stoppedFlags & NUDDC_PROD_FLAG_WAITING), 0U);
         NUDDC_EXPECT_EQ((stoppedFlags & NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE), 0U);
         CloseHandle(hEvt);
+    }
+}
+
+NUDDC_TEST(V128_A1_ReadInterpolatedPositionIntoEquivalenceAllPaths) {
+    static_assert(std::is_trivial_v<TimingSnapshot>,
+                  "TimingSnapshot must remain trivial POD");
+
+    /* Explicit value-init TimingSnapshot{} still zero-initializes both fields */
+    {
+        const TimingSnapshot z{};
+        NUDDC_EXPECT_EQ(z.samplePosition, 0ULL);
+        NUDDC_EXPECT_EQ(z.systemTimeNs, 0ULL);
+    }
+
+    constexpr uint64_t kPoisonPos = 0xDEADBEEFCAFEBABEULL;
+    constexpr uint64_t kPoisonNs  = 0x1122334455667788ULL;
+
+    TestShm shm;
+    NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+    LARGE_INTEGER nowLi{};
+    QueryPerformanceCounter(&nowLi);
+    const uint64_t nowQpc = static_cast<uint64_t>(nowLi.QuadPart);
+    const uint64_t staleQpc = (nowQpc > 100000000ULL) ? (nowQpc - 100000000ULL) : 1ULL;
+
+    /* 1. 10 MHz QPC (TimingSeq != 0): standard U32 fast rates + cold fallback rates */
+    {
+        shm.hdr->Meta.QpcFrequencyHz = 10000000ULL;
+        const uint32_t rates[] = {
+            44100U, 48000U, 88200U, 96000U, 176400U, 192000U,
+            352800U, 384000U, 705600U, 768000U, 44101U, 1536000U
+        };
+        for (uint32_t sr : rates) {
+            ShmStoreRelease32(&shm.hdr->Consumer.TimingSeq, 4U);
+            ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 123456ULL);
+            ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, staleQpc);
+
+            MmcssAudioThread trackerInto;
+            MmcssAudioThread trackerRet;
+            TimingSnapshot outInto;
+            outInto.samplePosition = kPoisonPos;
+            outInto.systemTimeNs   = kPoisonNs;
+
+            trackerInto.ReadInterpolatedPositionInto(shm.hdr, sr, outInto);
+            const TimingSnapshot outRet = trackerRet.ReadInterpolatedPosition(shm.hdr, sr);
+
+            const uint64_t expectedPos = 123456ULL + (32ULL * static_cast<uint64_t>(sr)) / 1000ULL;
+            NUDDC_EXPECT_EQ(outInto.samplePosition, expectedPos);
+            NUDDC_EXPECT_EQ(outInto.samplePosition, outRet.samplePosition);
+            NUDDC_EXPECT_NE(outInto.systemTimeNs, kPoisonNs);
+            NUDDC_EXPECT_LT(0ULL, outInto.systemTimeNs);
+            NUDDC_EXPECT_GE(outRet.systemTimeNs, outInto.systemTimeNs);
+            NUDDC_EXPECT_LT(outRet.systemTimeNs - outInto.systemTimeNs, 1000000000ULL);
+
+            /* Zero dpcQpc path: exact presented frames without extrapolation */
+            ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, 0ULL);
+            trackerInto.ResetPositionTracking();
+            trackerRet.ResetPositionTracking();
+            outInto.samplePosition = kPoisonPos;
+            outInto.systemTimeNs   = kPoisonNs;
+            trackerInto.ReadInterpolatedPositionInto(shm.hdr, sr, outInto);
+            const TimingSnapshot outZero = trackerRet.ReadInterpolatedPosition(shm.hdr, sr);
+            NUDDC_EXPECT_EQ(outInto.samplePosition, 123456ULL);
+            NUDDC_EXPECT_EQ(outInto.samplePosition, outZero.samplePosition);
+            NUDDC_EXPECT_LT(0ULL, outInto.systemTimeNs);
+        }
+    }
+
+    /* 2. Non-10 MHz QPC (ReadNon10MHzTimingCold): 24 MHz, 3.58 MHz, and tiny 10 Hz */
+    {
+        const uint64_t non10Freqs[] = { 24000000ULL, 3579545ULL, 10ULL };
+        for (uint64_t freq : non10Freqs) {
+            shm.hdr->Meta.QpcFrequencyHz = freq;
+            ShmStoreRelease32(&shm.hdr->Consumer.TimingSeq, 6U);
+            ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 50000ULL);
+            ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, 1ULL);
+
+            MmcssAudioThread trackerInto;
+            MmcssAudioThread trackerRet;
+            TimingSnapshot outInto;
+            outInto.samplePosition = kPoisonPos;
+            outInto.systemTimeNs   = kPoisonNs;
+
+            trackerInto.ReadInterpolatedPositionInto(shm.hdr, 48000U, outInto);
+            const TimingSnapshot outRet = trackerRet.ReadInterpolatedPosition(shm.hdr, 48000U);
+
+            const uint64_t maxTicks = (freq * 32ULL) / 1000ULL;
+            const uint64_t maxExtra = (32ULL * 48000ULL) / 1000ULL;
+            const uint64_t expectedExtra =
+                (maxTicks > 0ULL) ? ((maxTicks * 48000ULL) / freq) : maxExtra;
+            const uint64_t expectedPos = 50000ULL + expectedExtra;
+            NUDDC_EXPECT_EQ(outInto.samplePosition, expectedPos);
+            NUDDC_EXPECT_EQ(outInto.samplePosition, outRet.samplePosition);
+            NUDDC_EXPECT_NE(outInto.systemTimeNs, kPoisonNs);
+            NUDDC_EXPECT_LT(0ULL, outInto.systemTimeNs);
+            NUDDC_EXPECT_GE(outRet.systemTimeNs, outInto.systemTimeNs);
+        }
+    }
+
+    /* 3. Legacy TimingSeq == 0U (ReadLegacyTimingSnapshotCold) for both 10 MHz and 24 MHz */
+    {
+        for (uint64_t freq : { 10000000ULL, 24000000ULL }) {
+            shm.hdr->Meta.QpcFrequencyHz = freq;
+            ShmStoreRelease32(&shm.hdr->Consumer.TimingSeq, 0U);
+            ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 77777ULL);
+            ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, staleQpc);
+
+            MmcssAudioThread trackerInto;
+            MmcssAudioThread trackerRet;
+            TimingSnapshot outInto;
+            outInto.samplePosition = kPoisonPos;
+            outInto.systemTimeNs   = kPoisonNs;
+
+            trackerInto.ReadInterpolatedPositionInto(shm.hdr, 48000U, outInto);
+            const TimingSnapshot outRet = trackerRet.ReadInterpolatedPosition(shm.hdr, 48000U);
+
+            const uint64_t expectedPos = 77777ULL + (32ULL * 48000ULL) / 1000ULL;
+            NUDDC_EXPECT_EQ(outInto.samplePosition, expectedPos);
+            NUDDC_EXPECT_EQ(outInto.samplePosition, outRet.samplePosition);
+            NUDDC_EXPECT_NE(outInto.systemTimeNs, kPoisonNs);
+            NUDDC_EXPECT_LT(0ULL, outInto.systemTimeNs);
+        }
+    }
+
+    /* 4. Null shmHeader (ReadNullShmPositionCold) */
+    {
+        MmcssAudioThread trackerInto;
+        MmcssAudioThread trackerRet;
+        TimingSnapshot outInto;
+        outInto.samplePosition = kPoisonPos;
+        outInto.systemTimeNs   = kPoisonNs;
+
+        trackerInto.ReadInterpolatedPositionInto(nullptr, 48000U, outInto);
+        const TimingSnapshot outRet = trackerRet.ReadInterpolatedPosition(nullptr, 48000U);
+
+        NUDDC_EXPECT_EQ(outInto.samplePosition, 0ULL);
+        NUDDC_EXPECT_EQ(outRet.samplePosition, 0ULL);
+        NUDDC_EXPECT_NE(outInto.systemTimeNs, kPoisonNs);
+        NUDDC_EXPECT_LT(0ULL, outInto.systemTimeNs);
+        NUDDC_EXPECT_GE(outRet.systemTimeNs, outInto.systemTimeNs);
+        NUDDC_EXPECT_LT(outRet.systemTimeNs - outInto.systemTimeNs, 1000000000ULL);
+    }
+
+    /* 5. Monotonic clamp on backward jump & ResetPositionTracking */
+    {
+        shm.hdr->Meta.QpcFrequencyHz = 10000000ULL;
+        ShmStoreRelease32(&shm.hdr->Consumer.TimingSeq, 8U);
+        ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 90000ULL);
+        ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, 0ULL);
+
+        MmcssAudioThread tracker;
+        TimingSnapshot s1{};
+        TimingSnapshot s2{};
+        tracker.ReadInterpolatedPositionInto(shm.hdr, 48000U, s1);
+        NUDDC_EXPECT_EQ(s1.samplePosition, 90000ULL);
+
+        ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 1000ULL);
+        tracker.ReadInterpolatedPositionInto(shm.hdr, 48000U, s2);
+        NUDDC_EXPECT_EQ(s2.samplePosition, 90000ULL);
+
+        tracker.ResetPositionTracking();
+        tracker.ReadInterpolatedPositionInto(shm.hdr, 48000U, s2);
+        NUDDC_EXPECT_EQ(s2.samplePosition, 1000ULL);
+    }
+}
+
+NUDDC_TEST(V128_A2_WriteInterleavedToRingUncheckedAllModesAndWrapBoundaries) {
+    constexpr uint32_t kCap       = 128U;
+    constexpr size_t   kGuard     = 16U; /* 8 stereo frames (64B) each side */
+    constexpr size_t   kRingWords = static_cast<size_t>(kCap) * 2U;
+    constexpr size_t   kTotalWords = kRingWords + kGuard * 2U;
+
+    std::vector<int32_t> srcL(kCap + 8U, 0);
+    std::vector<int32_t> srcR(kCap + 8U, 0);
+    for (uint32_t i = 0U; i < kCap + 8U; ++i) {
+        srcL[i] = SampleL(i + 500U);
+        srcR[i] = SampleR(i + 500U);
+    }
+
+    auto* ringMem = static_cast<int32_t*>(_aligned_malloc(kTotalWords * sizeof(int32_t), 64U));
+    NUDDC_ASSERT_TRUE(ringMem != nullptr);
+    int32_t* const ring = ringMem + kGuard; /* 64B-aligned ring base */
+
+    struct ModeCase {
+        uint32_t           abiMode;
+        StereoInterleaveFn fn;
+    };
+    std::vector<ModeCase> modes = {
+        { NUDDC_SIMD_NOSIMD,    ResolvePcmS32InterleaverForMode(NUDDC_SIMD_NOSIMD) },
+        { NUDDC_SIMD_NOSIMD_NT, ResolvePcmS32InterleaverForMode(NUDDC_SIMD_NOSIMD_NT) },
+        { NUDDC_SIMD_SSE2,      ResolvePcmS32InterleaverForMode(NUDDC_SIMD_SSE2) },
+        { NUDDC_SIMD_SSE2_NT,   ResolvePcmS32InterleaverForMode(NUDDC_SIMD_SSE2_NT) },
+        { NUDDC_SIMD_AVX2,      ResolvePcmS32InterleaverForMode(NUDDC_SIMD_AVX2) },
+    };
+    if (GetMaxSupportedSimdLevel() == SimdLevel::Avx2) {
+        modes.push_back({ NUDDC_SIMD_AVX2, &InterleavePcmS32_Avx2 });
+    }
+
+    struct WriteCase {
+        uint64_t writeIdx;
+        uint32_t frameCount;
+    };
+    const WriteCase cases[] = {
+        /* Non-wrap straight paths (even/odd frame starts, tails, full ring, 64-bit wrap index) */
+        { 0ULL,                      1U },
+        { 0ULL,                      3U },
+        { 0ULL,                      8U },
+        { 0ULL,                     17U },
+        { 0ULL,                    128U },
+        { 1ULL,                      1U },
+        { 1ULL,                      5U },
+        { 1ULL,                     16U },
+        { 1ULL,                     33U },
+        { 1ULL,                    127U },
+        { 65536ULL + 3ULL,          29U },
+        /* Wrap boundaries (WriteInterleavedToRingWrappedWarm): 1/2/3/15 frames before end + >4G index */
+        { 127ULL,                    2U },
+        { 127ULL,                    5U },
+        { 127ULL,                   17U },
+        { 127ULL,                  128U },
+        { 126ULL,                    3U },
+        { 126ULL,                    9U },
+        { 126ULL,                   19U },
+        { 126ULL,                  128U },
+        { 125ULL,                    4U },
+        { 125ULL,                   11U },
+        { 125ULL,                   20U },
+        { 125ULL,                  128U },
+        { 113ULL,                   16U },
+        { 113ULL,                   32U },
+        { 113ULL,                   65U },
+        { (1ULL << 33) + 123ULL,    19U },
+    };
+
+    for (const ModeCase& mc : modes) {
+        NUDDC_ASSERT_TRUE(mc.fn != nullptr);
+        for (const WriteCase& wc : cases) {
+            for (int chMode = 0; chMode < 4; ++chMode) {
+                const int32_t* ch0 = (chMode == 0 || chMode == 1) ? srcL.data() : nullptr;
+                const int32_t* ch1 = (chMode == 0 || chMode == 2) ? srcR.data() : nullptr;
+
+                for (size_t k = 0U; k < kTotalWords; ++k) {
+                    ringMem[k] = kCanary;
+                }
+
+                WriteInterleavedToRingUnchecked(mc.fn, ring, kCap, wc.writeIdx, ch0, ch1, wc.frameCount);
+
+                std::vector<int32_t> refRing(kRingWords, kCanary);
+                for (uint32_t i = 0U; i < wc.frameCount; ++i) {
+                    const uint32_t pos = static_cast<uint32_t>((wc.writeIdx + i) & (kCap - 1U));
+                    refRing[static_cast<size_t>(pos) * 2U]      = (ch0 != nullptr) ? ch0[i] : 0;
+                    refRing[static_cast<size_t>(pos) * 2U + 1U] = (ch1 != nullptr) ? ch1[i] : 0;
+                }
+
+                NUDDC_EXPECT_EQ(std::memcmp(ring, refRing.data(), kRingWords * sizeof(int32_t)), 0);
+                for (size_t g = 0U; g < kGuard; ++g) {
+                    NUDDC_EXPECT_EQ(ringMem[g], kCanary);
+                    NUDDC_EXPECT_EQ(ringMem[kGuard + kRingWords + g], kCanary);
+                }
+            }
+        }
+    }
+
+    _aligned_free(ringMem);
+
+    /* Startup invariant validation in MmcssAudioThread::Start() for unchecked ring path */
+    {
+        TestShm shm;
+        NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+        HANDLE hNotify = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        NUDDC_ASSERT_TRUE(hNotify != nullptr);
+        int32_t chBuf[64]{};
+
+        MmcssThreadConfig cfg{};
+        cfg.shmHeader            = shm.hdr;
+        cfg.ringBase             = shm.ring;
+        cfg.hNotifyEvent         = hNotify;
+        cfg.interleaveFn         = &NuddcInterleavePcmS32Sse2Nt;
+        cfg.channelBuffers[0][0] = chBuf;
+        cfg.channelBuffers[0][1] = chBuf;
+        cfg.channelBuffers[1][0] = chBuf;
+        cfg.channelBuffers[1][1] = chBuf;
+        cfg.sampleRateHz         = 48000U;
+        cfg.initialUrbMs         = 8U;
+        cfg.callbacks.bufferSwitch = [](ASIOInt32, ASIOBool) {};
+
+        MmcssAudioThread worker;
+        /* Non-power-of-two ringCapacityFrames must be rejected */
+        cfg.ringCapacityFrames = 100U;
+        cfg.asioBufferFrames   = 64U;
+        NUDDC_EXPECT_FALSE(worker.Start(cfg));
+
+        cfg.ringCapacityFrames = 48000U;
+        cfg.asioBufferFrames   = 256U;
+        NUDDC_EXPECT_FALSE(worker.Start(cfg));
+
+        /* asioBufferFrames > ringCapacityFrames must be rejected */
+        cfg.ringCapacityFrames = 1024U;
+        cfg.asioBufferFrames   = 2048U;
+        NUDDC_EXPECT_FALSE(worker.Start(cfg));
+
+        /* Zero capacity / zero block size must be rejected */
+        cfg.ringCapacityFrames = 0U;
+        cfg.asioBufferFrames   = 64U;
+        NUDDC_EXPECT_FALSE(worker.Start(cfg));
+
+        cfg.ringCapacityFrames = 1024U;
+        cfg.asioBufferFrames   = 0U;
+        NUDDC_EXPECT_FALSE(worker.Start(cfg));
+
+        CloseHandle(hNotify);
+    }
+}
+
+NUDDC_TEST(V128_A2_A3_FallbackQueueMatrixAndPodCtorSafety) {
+    /* 1. Complete ClampAsioQueueCountForRate matrix across <=192k, 352.8/384k (8ms vs 4ms), >=705.6k */
+    for (uint32_t lowRate : { 44100U, 48000U, 88200U, 96000U, 176400U, 192000U }) {
+        for (uint32_t urbMs : { 0U, 1U, 4U, 8U, 16U }) {
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(0U, lowRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(1U, lowRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(2U, lowRate, urbMs), 2U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(3U, lowRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(4U, lowRate, urbMs), 4U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(5U, lowRate, urbMs), 5U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(6U, lowRate, urbMs), 6U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(7U, lowRate, urbMs), 3U);
+        }
+    }
+
+    for (uint32_t midHighRate : { 352800U, 384000U }) {
+        /* 8 ms+ -> clamped to Q3 */
+        for (uint32_t urbMs : { 8U, 16U }) {
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(2U, midHighRate, urbMs), 2U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(3U, midHighRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(4U, midHighRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(5U, midHighRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(6U, midHighRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(0U, midHighRate, urbMs), 3U);
+        }
+        /* < 8 ms (including 4 ms & default 0) -> clamped to Q4 */
+        for (uint32_t urbMs : { 0U, 1U, 2U, 4U }) {
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(2U, midHighRate, urbMs), 2U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(3U, midHighRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(4U, midHighRate, urbMs), 4U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(5U, midHighRate, urbMs), 4U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(6U, midHighRate, urbMs), 4U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(9U, midHighRate, urbMs), 3U);
+        }
+    }
+
+    for (uint32_t ultraRate : { 705600U, 768000U }) {
+        for (uint32_t urbMs : { 0U, 1U, 4U, 8U }) {
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(2U, ultraRate, urbMs), 2U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(3U, ultraRate, urbMs), 3U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(4U, ultraRate, urbMs), 4U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(5U, ultraRate, urbMs), 4U);
+            NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(6U, ultraRate, urbMs), 4U);
+        }
+    }
+
+    /* 2. Safe POD-only ZeroBytesNoSimd constructor initialization checks */
+    {
+        PersistentVaBuffer vaBuf;
+        NUDDC_EXPECT_TRUE(vaBuf.Data() == nullptr);
+        NUDDC_EXPECT_EQ(vaBuf.ActiveBytes(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(vaBuf.CommittedBytes(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_EQ(vaBuf.ReservedBytes(), static_cast<size_t>(0U));
+        NUDDC_EXPECT_FALSE(vaBuf.IsLocked());
+
+        PersistentObjectAndCodePin pins;
+        NUDDC_EXPECT_FALSE(pins.IsObjectLocked());
+        NUDDC_EXPECT_FALSE(pins.IsCodePinned());
+
+        MmcssAudioThread worker;
+        NUDDC_EXPECT_FALSE(worker.IsRunning());
+        NUDDC_EXPECT_FALSE(worker.IsOnWorkerThread());
+        NUDDC_EXPECT_FALSE(worker.HasThreadHandle());
+        NUDDC_EXPECT_FALSE(worker.HasActiveWorkerId());
+        NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+
+        constexpr auto off = MmcssAudioThread::GetCacheLineOffsets();
+        NUDDC_EXPECT_EQ(off.running % 64U, static_cast<size_t>(0U));
+        NUDDC_EXPECT_NE(off.running / 64U, off.inBufferSwitch / 64U);
+        NUDDC_EXPECT_NE(off.running / 64U, off.lastReportedSamplePos / 64U);
     }
 }
 

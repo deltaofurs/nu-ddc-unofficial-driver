@@ -14,8 +14,10 @@
 #include <unknwn.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cwchar>
+#include <type_traits>
 
 #include "nuddc_abi.h"
 #include "interleave_simd.h"
@@ -43,9 +45,9 @@ inline constexpr bool IsNuddcAccessConflictError(DWORD err) noexcept
            (err == ERROR_ACCESS_DENIED);
 }
 
-inline bool ContainsAsciiCaseInsensitiveN(const wchar_t* haystack,
-                                          size_t haystackLen,
-                                          const wchar_t* needle) noexcept
+inline NUDDC_NOINLINE bool ContainsAsciiCaseInsensitiveN(const wchar_t* haystack,
+                                                         size_t haystackLen,
+                                                         const wchar_t* needle) noexcept
 {
     if (haystack == nullptr || needle == nullptr || needle[0] == L'\0') {
         return false;
@@ -302,15 +304,19 @@ private:
     bool      ProbeAndOpenNuddcDosDevice(bool& outHardError) noexcept;
     bool      EnumerateDevicePath() noexcept;
     bool      OpenDeviceHandle() noexcept;
+    void      SwapDeviceHandle(HANDLE newHandle) noexcept;
     void      CloseDeviceHandle() noexcept;
     void      UnlockShmLocked() noexcept;
     void      EnsureShmActiveRangeLocked(size_t desiredBytes) noexcept;
     void      CloseNotifyEvent() noexcept;
     void      CloseEvents() noexcept;
     void      FreeDoubleBuffers(bool releaseBackingVa) noexcept;
+    void      StopKernelStreamBestEffort() noexcept;
+    void      ResetStreamStateLocked() noexcept;
     void      ReleaseStreamAndReopenHandle() noexcept;
     void      Shutdown() noexcept;
     void      SignalPendingIoCancel() noexcept;
+    ASIOError FailCreateBuffersReleaseStream(ASIOError code, const char* msg) noexcept;
 
     bool      QueryCaps() noexcept;
     bool      QueryStatsBestEffortLocked(NUDDC_STATS_OUT& outStats) const noexcept;
@@ -338,83 +344,81 @@ private:
                                               uint32_t* outBatchMult = nullptr,
                                               uint32_t* outRingCap = nullptr) const noexcept;
     uint32_t  ComputeUsbQueueFrames(uint32_t sampleRateHz) const noexcept;
+    void      SetErrorText(const char* msg) noexcept;
     void      SetErrorMessage(const char* fmt, ...) noexcept;
 
-    std::atomic<LONG>   m_refCount{1};
-
-    // Recursive lifecycle mutex serializing init/createBuffers/start/stop/disposeBuffers/
-    // Shutdown/setSampleRate. Strict lock order: m_lifecycleLock -> m_shmLock.
+    // Pure non-atomic POD block (strictly after IASIO vptr, strictly before std::atomic
+    // and RAII subobjects). Zero-initialized in one cold ZeroBytesNoSimd() call inside
+    // NuddcAsioDriver::NuddcAsioDriver() (zero UB, zero double-zeroing).
+    // Strict lock order: m_lifecycleLock -> m_shmLock.
     // RunLoop, getSamplePosition, getLatencies, and outputReady NEVER acquire m_lifecycleLock.
-    mutable CRITICAL_SECTION m_lifecycleLock{};
-
-    // Device & kernel communication state (fixed path buffer: zero heap / zero MSVCP140;
-    // NUL-terminated in constructor rather than full-array zero-filled on every CreateInstance).
-    wchar_t             m_devicePath[512];
-    HANDLE              m_hDevice        = INVALID_HANDLE_VALUE;
-    HANDLE              m_hNotifyEvent   = nullptr;
-    HANDLE              m_hIoCancelEvent = nullptr;
-    uint32_t            m_supportedRatesMask = 0U;
-    std::atomic<bool>   m_initialized{false};
-    bool                m_streamOpened       = false;
-    bool                m_buffersCreated     = false;
-    bool                m_needsFormatReapply = false;
+    mutable CRITICAL_SECTION m_lifecycleLock;
+    HANDLE                   m_hDevice;
+    HANDLE                   m_hNotifyEvent;
+    HANDLE                   m_hIoCancelEvent;
+    uint32_t                 m_supportedRatesMask;
+    bool                     m_streamOpened;
+    bool                     m_buffersCreated;
+    bool                     m_needsFormatReapply;
+    bool                     m_hostFollowedPreferredBuf;
+    uint32_t                 m_lastRateResetReqTargetBuf;
+    HANDLE                   m_hPanelWatcherThread;
+    HANDLE                   m_hPanelWatcherCancelEvent;
+    int32_t*                 m_channelBuffers[2][2];
+    ASIOCallbacks            m_callbacks;
+    bool                     m_useTimeInfo;
 
     // Shared memory view mapped by IOCTL_NUDDC_OPEN_STREAM (unmapped in EvtFileCleanup).
     // m_shmLock guards m_shmHeader mapping lifetime between concurrent getSamplePosition()
     // shared readers and disposeBuffers()/Shutdown() exclusive teardown (never held across
     // m_workerThread.Stop(), eliminating any deadlock with audio callback queries).
-    // Isolated on its own 64B cache line so UI getSamplePosition() SRWLOCK traffic never
-    // false-shares with audio worker outputReady() / worker state.
-    alignas(64) mutable SRWLOCK m_shmLock    = SRWLOCK_INIT;
-    uint8_t*            m_shmBase            = nullptr;
-    NUDDC_SHM_HEADER*   m_shmHeader          = nullptr;
-    int32_t*            m_ringBase           = nullptr;
-    uint32_t            m_ringCapacityFrames = 0;
-    size_t              m_shmTotalBytes      = 0;
-    size_t              m_shmLockedBytes     = 0;
-    size_t              m_shmTouchedBytes    = 0;
+    // Isolated on its own 64B cache line (SRWLOCK_INIT == 0, covered by ZeroBytesNoSimd).
+    alignas(64) mutable SRWLOCK m_shmLock;
+    uint8_t*                    m_shmBase;
+    NUDDC_SHM_HEADER*           m_shmHeader;
+    int32_t*                    m_ringBase;
+    uint32_t                    m_ringCapacityFrames;
+    size_t                      m_shmTotalBytes;
+    size_t                      m_shmLockedBytes;
+    size_t                      m_shmTouchedBytes;
 
-    // Stream parameters & double buffers (single contiguous VirtualAlloc + VirtualLock, 64B aligned)
-    alignas(64) std::atomic<uint32_t> m_sampleRateHz{44100U};
-    std::atomic<bool>     m_running{false};
-    std::atomic<bool>     m_cancelPendingIo{false};
-    std::atomic<bool>     m_stoppingWorker{false};
-    std::atomic<bool>     m_doubleBufNeedsZero{false};
-    std::atomic<uint64_t> m_resetGen{0ULL};
-    std::atomic<uint64_t> m_activeStreamResetGen{0ULL};
-    std::atomic<uint64_t> m_bufferGen{0ULL};
-    std::atomic<uint64_t> m_activeStreamBufGen{0ULL};
-    std::atomic<bool>     m_deferredDestroy{false};
-    std::atomic<HMODULE>  m_deferredDestroyModule{nullptr};
-    std::atomic<uint32_t> m_bufferSize{0U};
-    std::atomic<uint32_t> m_lockDelaySamples{8U};
-    std::atomic<uint32_t> m_cachedUrbMs{16U};
-    std::atomic<uint32_t> m_cachedQueueCount{3U};
-    std::atomic<uint32_t> m_cachedBatchMult{1U};
-    std::atomic<uint32_t> m_lastObservedPrefBufRegVal{NUDDC_PREF_BUF_AUTO};
-    std::atomic<uint32_t> m_lastQueriedPrefBuf{0U};
-    std::atomic<bool>     m_hostSupportsLatenciesChanged{false};
-    std::atomic<bool>     m_hostSupportsResetRequest{false};
-    std::atomic<uint64_t> m_latencyNotifyInFlightGen{0ULL};
-    std::atomic<bool>     m_latencyNotifyPending{false};
-    bool                  m_hostFollowedPreferredBuf = false;
-    uint32_t              m_lastRateResetReqTargetBuf = 0U;
-    HANDLE                m_hPanelWatcherThread       = nullptr;
-    HANDLE                m_hPanelWatcherCancelEvent  = nullptr;
-    PersistentVaBuffer         m_doubleBuf;
-    PersistentObjectAndCodePin m_persistentPins;
-    std::atomic<bool>          m_channelActive[2]{};
-    int32_t*            m_channelBuffers[2][2] = { {nullptr, nullptr}, {nullptr, nullptr} };
+    // All std::atomic<T> members placed strictly AFTER the pure POD block so
+    // ZeroBytesNoSimd() never touches any std::atomic; isolated on a dedicated 64B line.
+    alignas(64) std::atomic<LONG> m_refCount{1};
+    std::atomic<bool>             m_initialized{false};
+    std::atomic<uint32_t>         m_sampleRateHz{44100U};
+    std::atomic<bool>             m_running{false};
+    std::atomic<bool>             m_cancelPendingIo{false};
+    std::atomic<bool>             m_stoppingWorker{false};
+    std::atomic<bool>             m_doubleBufNeedsZero{false};
+    std::atomic<uint64_t>         m_resetGen{0ULL};
+    std::atomic<uint64_t>         m_activeStreamResetGen{0ULL};
+    std::atomic<uint64_t>         m_bufferGen{0ULL};
+    std::atomic<uint64_t>         m_activeStreamBufGen{0ULL};
+    std::atomic<bool>             m_deferredDestroy{false};
+    std::atomic<HMODULE>          m_deferredDestroyModule{nullptr};
+    std::atomic<uint32_t>         m_bufferSize{0U};
+    std::atomic<uint32_t>         m_lockDelaySamples{8U};
+    std::atomic<uint32_t>         m_cachedUrbMs{16U};
+    std::atomic<uint32_t>         m_cachedQueueCount{3U};
+    std::atomic<uint32_t>         m_cachedBatchMult{1U};
+    std::atomic<uint32_t>         m_lastObservedPrefBufRegVal{NUDDC_PREF_BUF_AUTO};
+    std::atomic<uint32_t>         m_lastQueriedPrefBuf{0U};
+    std::atomic<bool>             m_hostSupportsLatenciesChanged{false};
+    std::atomic<bool>             m_hostSupportsResetRequest{false};
+    std::atomic<uint64_t>         m_latencyNotifyInFlightGen{0ULL};
+    std::atomic<bool>             m_latencyNotifyPending{false};
+    std::atomic<bool>             m_channelActive[2]{};
 
-    // Host callbacks
-    ASIOCallbacks       m_callbacks{};
-    bool                m_useTimeInfo          = false;
+    // RAII subobjects (initialized via their own cold POD-zeroing constructors).
+    PersistentVaBuffer            m_doubleBuf;
+    PersistentObjectAndCodePin    m_persistentPins;
+    MmcssAudioThread              m_workerThread;
 
-    // Real-time MMCSS worker thread
-    MmcssAudioThread    m_workerThread;
-
-    // Last human-readable error message (max kASIOErrorMessageLength = 124 bytes; NUL-init in ctor)
-    char                m_errorMessage[kASIOErrorMessageLength];
+    // Large NUL-terminated string buffers (first element NUL-initialized in ctor;
+    // kept outside ZeroBytesNoSimd to avoid zeroing > 1 KB on every CreateInstance).
+    wchar_t                       m_devicePath[512];
+    char                          m_errorMessage[kASIOErrorMessageLength];
 };
 #pragma warning(pop)
 

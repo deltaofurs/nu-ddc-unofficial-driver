@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,6 +28,60 @@ struct CleanupScopeGuard final {
     ~CleanupScopeGuard() noexcept { LeaveCleanupGuard(); }
     CleanupScopeGuard(const CleanupScopeGuard&) = delete;
     CleanupScopeGuard& operator=(const CleanupScopeGuard&) = delete;
+};
+
+/* Lightweight, bounds-checked, zero-vsnprintf, always-NUL-terminated string builder. */
+class StrBuf {
+public:
+    StrBuf(char* buf, size_t cap) noexcept;
+
+    StrBuf(const StrBuf&) = delete;
+    StrBuf& operator=(const StrBuf&) = delete;
+
+    void        Reset() noexcept;
+    const char* Data() const noexcept { return (buf_ != nullptr) ? buf_ : ""; }
+    const char* CStr() const noexcept { return Data(); }
+    size_t      Size() const noexcept { return len_; }
+    size_t      Capacity() const noexcept { return cap_; }
+    bool        Empty() const noexcept { return len_ == 0U; }
+    bool        Truncated() const noexcept { return truncated_; }
+
+    StrBuf& PutChar(char c) noexcept;
+    StrBuf& PutStr(const char* s) noexcept;
+    StrBuf& PutStrLen(const char* s, size_t n) noexcept;
+    StrBuf& PutU64(uint64_t val) noexcept;
+    StrBuf& PutU32(uint32_t val) noexcept { return PutU64(static_cast<uint64_t>(val)); }
+    StrBuf& PutI64(int64_t val) noexcept;
+    StrBuf& PutI32(int32_t val) noexcept { return PutI64(static_cast<int64_t>(val)); }
+    StrBuf& PutHex(uint64_t val, bool uppercase = false, uint32_t minWidth = 0U) noexcept;
+    StrBuf& PutFixed(double val, uint32_t fracDigits) noexcept;
+    StrBuf& PutFixedX100(uint32_t valX100) noexcept;
+
+    std::string ToString() const;
+
+protected:
+    StrBuf() noexcept : buf_(nullptr), cap_(0U), len_(0U), truncated_(false) {}
+    void Init(char* buf, size_t cap) noexcept;
+
+    char*  buf_;
+    size_t cap_;
+    size_t len_;
+    bool   truncated_;
+};
+
+template <size_t N>
+class StackBuf final : public StrBuf {
+    static_assert(N >= 1U, "StackBuf capacity must be at least 1 byte");
+public:
+    StackBuf() noexcept : StrBuf() {
+        Init(storage_, N);
+    }
+
+    StackBuf(const StackBuf&) = delete;
+    StackBuf& operator=(const StackBuf&) = delete;
+
+private:
+    char storage_[N];
 };
 
 /* Lightweight Win32 CfgMgr32 + DeviceIoControl client for concurrent CLI control. */
@@ -89,6 +144,7 @@ const char* AsioBatchCodeToString(uint32_t batchCode);
 const char* TelemetryModeToString(uint32_t mode);
 bool        IsValidPreferredBufferFrames(uint32_t frames);
 bool        ParseBufferFramesArg(const char* val, uint32_t& outFrames, std::string& outError);
+void        FormatBufferSettingTo(StrBuf& out, bool exists, uint32_t frames) noexcept;
 std::string FormatBufferSetting(bool exists, uint32_t frames);
 uint32_t    ResolvePreferredBufferFramesForRate(uint32_t prefFrames, uint32_t sampleRateHz);
 uint32_t    ComputeCompactAsioRingCapForCtl(uint32_t sampleRateHz, uint32_t asioBufFrames, uint32_t batchMult);
@@ -98,22 +154,37 @@ uint32_t    ComputeEffectiveAsioBatchMultiplier(uint32_t asioBufferFrames,
                                                 uint32_t ringCapacityFrames,
                                                 uint32_t activeQueueCount,
                                                 uint32_t requestedBatch);
+void        FormatAsioBatchSummaryTo(StrBuf& out,
+                                     const NUDDC_TUNING_PARAMS& tuning,
+                                     uint32_t sampleRateHz,
+                                     bool hasPrefBuf,
+                                     uint32_t prefBufFrames) noexcept;
 std::string FormatAsioBatchSummary(const NUDDC_TUNING_PARAMS& tuning,
                                    uint32_t sampleRateHz,
                                    bool hasPrefBuf,
                                    uint32_t prefBufFrames);
+void        FormatAsioBatchSummaryLiveTo(StrBuf& out,
+                                         const NUDDC_TUNING_PARAMS& tuning,
+                                         uint32_t sampleRateHz,
+                                         uint32_t activeBufFrames,
+                                         uint32_t activeRingCap) noexcept;
 std::string FormatAsioBatchSummaryLive(const NUDDC_TUNING_PARAMS& tuning,
                                        uint32_t sampleRateHz,
                                        uint32_t activeBufFrames,
                                        uint32_t activeRingCap);
+void        FormatClampedFlagsTo(StrBuf& out, uint32_t flags) noexcept;
 std::string ClampedFlagsToString(uint32_t flags);
+void        FormatContiguousDmaFlagsTo(StrBuf& out, uint32_t flags) noexcept;
 std::string ContiguousDmaFlagsToString(uint32_t flags);
+void        FormatExtFlagsTo(StrBuf& out, uint16_t extFlags) noexcept;
 std::string ExtFlagsToString(uint16_t extFlags);
+void        FormatSupportedRatesTo(StrBuf& out, uint32_t mask) noexcept;
 std::string SupportedRatesToString(uint32_t mask);
 double Fixed16_16ToDouble(uint32_t val);
 double Fixed32_32ToDouble(uint64_t val);
 double PpmFromNominal(double samplesPerUframe, uint32_t sampleRateHz) noexcept;
 /* Formats "(<ppm> ppm)" when sampleRateHz > 0 and samplesPerUframe > 0, else "(N/A)". */
+void        FormatPpmTagTo(StrBuf& out, double samplesPerUframe, uint32_t sampleRateHz) noexcept;
 std::string FormatPpmTag(double samplesPerUframe, uint32_t sampleRateHz);
 
 /* Production CLI `stats` argument parser (shared by main.cpp and unit tests). */

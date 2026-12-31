@@ -29,7 +29,10 @@
 #include "../include/nuddc_abi.h"
 #include "../include/nuddc_ks_bus.h"
 #include "uac2_desc_parse.h"
+#pragma warning(push)
+#pragma warning(disable: 28170) /* frozen pacing_core.h PAGE inline helpers */
 #include "pacing_core.h"
+#pragma warning(pop)
 
 /* 4-byte pool tags (little-endian display in PoolMon / Driver Verifier) */
 #define NUDDC_POOL_TAG_DESC  'DDUN'  /* USB config descriptor buffer */

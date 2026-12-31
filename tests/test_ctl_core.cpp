@@ -13,7 +13,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1192,6 +1194,306 @@ NUDDC_TEST(V127_HighRate8msRingCapAndClassifyTuningClampsDiag) {
             NUDDC_EXPECT_TRUE(wrtExcl65Res.isInfo);
             NUDDC_EXPECT_FALSE(wrtExcl65Res.isWarn);
         }
+    }
+}
+
+NUDDC_TEST(V28_StackBufFormattingEquivalenceAndBoundsSafety) {
+    /* 1. Signed/unsigned integer equivalence against std::snprintf */
+    {
+        char ref[64]{};
+        StackBuf<64> sb;
+
+        const uint64_t uVals[] = { 0ULL, 1ULL, 9ULL, 10ULL, 42ULL, 0xFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL };
+        for (uint64_t v : uVals) {
+            std::snprintf(ref, sizeof(ref), "%llu", static_cast<unsigned long long>(v));
+            sb.Reset();
+            sb.PutU64(v);
+            NUDDC_EXPECT_FALSE(sb.Truncated());
+            NUDDC_EXPECT_EQ(sb.ToString(), std::string(ref));
+            NUDDC_EXPECT_EQ(sb.Size(), std::strlen(ref));
+            NUDDC_EXPECT_EQ(sb.Data()[sb.Size()], '\0');
+        }
+
+        const int64_t iVals[] = {
+            0LL, 1LL, -1LL, -9LL, -10LL,
+            static_cast<int64_t>((std::numeric_limits<int32_t>::min)()),
+            static_cast<int64_t>((std::numeric_limits<int32_t>::max)()),
+            (std::numeric_limits<int64_t>::min)(),
+            (std::numeric_limits<int64_t>::max)()
+        };
+        for (int64_t v : iVals) {
+            std::snprintf(ref, sizeof(ref), "%lld", static_cast<long long>(v));
+            sb.Reset();
+            sb.PutI64(v);
+            NUDDC_EXPECT_FALSE(sb.Truncated());
+            NUDDC_EXPECT_EQ(sb.ToString(), std::string(ref));
+            NUDDC_EXPECT_EQ(sb.Data()[sb.Size()], '\0');
+        }
+    }
+
+    /* 2. Hex formatting: lower/upper, width padding, wider-than-width values */
+    {
+        StackBuf<64> sb;
+        sb.PutHex(0ULL, false, 0U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0"));
+
+        sb.Reset();
+        sb.PutHex(0ULL, true, 4U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0000"));
+
+        sb.Reset();
+        sb.PutHex(0x20B1ULL, true, 4U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("20B1"));
+
+        sb.Reset();
+        sb.PutHex(0x00010000ULL, false, 8U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("00010000"));
+
+        sb.Reset();
+        sb.PutHex(0xC0010000ULL, true, 8U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("C0010000"));
+
+        sb.Reset();
+        sb.PutHex(0x1A2BULL, false, 2U); /* Value wider than minWidth must not truncate */
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("1a2b"));
+
+        sb.Reset();
+        sb.PutHex(0xFFFFFFFFFFFFFFFFULL, true, 0U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("FFFFFFFFFFFFFFFF"));
+
+        sb.Reset();
+        sb.PutHex(0x1ULL, true, 20U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("00000000000000000001"));
+    }
+
+    /* 3. Fixed-point & floating-point formatting edge cases */
+    {
+        StackBuf<64> sb;
+        sb.PutFixed(0.0, 1U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0.0"));
+
+        sb.Reset();
+        sb.PutFixed(-0.0, 1U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0.0"));
+
+        sb.Reset();
+        sb.PutFixed(-0.04, 1U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0.0"));
+
+        sb.Reset();
+        sb.PutFixed(-12.34, 1U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("-12.3"));
+
+        sb.Reset();
+        sb.PutFixed(24.00012, 5U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("24.00012"));
+
+        sb.Reset();
+        sb.PutFixed(100.0, 2U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("100.00"));
+
+        sb.Reset();
+        sb.PutFixed(99.996, 2U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("100.00"));
+
+        sb.Reset();
+        sb.PutFixed(0.25, 1U); /* Round half to even */
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0.2"));
+
+        sb.Reset();
+        sb.PutFixed(0.75, 1U); /* Round half to even */
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0.8"));
+
+        sb.Reset();
+        sb.PutFixed(42.6, 0U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("43"));
+
+        sb.Reset();
+        sb.PutFixed(std::numeric_limits<double>::quiet_NaN(), 2U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("nan"));
+
+        sb.Reset();
+        sb.PutFixed(1.0e300, 2U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("inf"));
+
+        sb.Reset();
+        sb.PutFixed(-1.0e300, 2U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("-inf"));
+
+        sb.Reset();
+        sb.PutFixedX100(0U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0.00"));
+
+        sb.Reset();
+        sb.PutFixedX100(5U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("0.05"));
+
+        sb.Reset();
+        sb.PutFixedX100(1425U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("14.25"));
+
+        sb.Reset();
+        sb.PutFixedX100(0xFFFFFFFFU);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("42949672.95"));
+    }
+
+    /* 4. Small-buffer truncation safety, NUL-termination, sentinel guards & null/zero cap */
+    {
+        StackBuf<1> b1;
+        NUDDC_EXPECT_TRUE(b1.Empty());
+        NUDDC_EXPECT_FALSE(b1.Truncated());
+        NUDDC_EXPECT_EQ(b1.Data()[0], '\0');
+        b1.PutChar('A').PutStr("hello").PutU64(12345ULL).PutHex(0xABCDULL, true, 8U);
+        NUDDC_EXPECT_TRUE(b1.Empty());
+        NUDDC_EXPECT_TRUE(b1.Truncated());
+        NUDDC_EXPECT_EQ(b1.Data()[0], '\0');
+
+        StackBuf<4> b4; /* 3 usable chars + NUL */
+        b4.PutStr("abc");
+        NUDDC_EXPECT_FALSE(b4.Truncated());
+        NUDDC_EXPECT_EQ(b4.ToString(), std::string("abc"));
+        NUDDC_EXPECT_EQ(b4.Data()[3], '\0');
+        b4.PutChar('d');
+        NUDDC_EXPECT_TRUE(b4.Truncated());
+        NUDDC_EXPECT_EQ(b4.ToString(), std::string("abc"));
+        NUDDC_EXPECT_EQ(b4.Data()[3], '\0');
+
+        b4.Reset();
+        NUDDC_EXPECT_FALSE(b4.Truncated());
+        b4.PutHex(0xABULL, true, 4U); /* "00AB" truncated to "00A" */
+        NUDDC_EXPECT_TRUE(b4.Truncated());
+        NUDDC_EXPECT_EQ(b4.ToString(), std::string("00A"));
+        NUDDC_EXPECT_EQ(b4.Data()[3], '\0');
+
+        b4.Reset();
+        b4.PutHex(0xABULL, true, 1000000U); /* Huge minWidth bounded O(cap) */
+        NUDDC_EXPECT_TRUE(b4.Truncated());
+        NUDDC_EXPECT_EQ(b4.ToString(), std::string("000"));
+        NUDDC_EXPECT_EQ(b4.Data()[3], '\0');
+
+        b4.Reset();
+        b4.PutI64((std::numeric_limits<int64_t>::min)());
+        NUDDC_EXPECT_TRUE(b4.Truncated());
+        NUDDC_EXPECT_EQ(b4.ToString(), std::string("-92"));
+        NUDDC_EXPECT_EQ(b4.Data()[3], '\0');
+
+        /* Sentinel guard around raw StrBuf(buf, cap) */
+        char guarded[8];
+        std::memset(guarded, 0x5A, sizeof(guarded));
+        StrBuf raw(guarded + 1, 5U); /* indices 1..5, sentinels at 0 and 6..7 */
+        raw.PutStr("0123456789");
+        NUDDC_EXPECT_TRUE(raw.Truncated());
+        NUDDC_EXPECT_EQ(raw.Size(), static_cast<size_t>(4U));
+        NUDDC_EXPECT_EQ(raw.ToString(), std::string("0123"));
+        NUDDC_EXPECT_EQ(guarded[0], static_cast<char>(0x5A));
+        NUDDC_EXPECT_EQ(guarded[5], '\0');
+        NUDDC_EXPECT_EQ(guarded[6], static_cast<char>(0x5A));
+        NUDDC_EXPECT_EQ(guarded[7], static_cast<char>(0x5A));
+
+        /* Null/zero capacity StrBuf and null input strings */
+        StrBuf nullBuf(nullptr, 0U);
+        nullBuf.PutStr("abc").PutU32(42U);
+        NUDDC_EXPECT_TRUE(nullBuf.Truncated());
+        NUDDC_EXPECT_EQ(std::string(nullBuf.CStr()), std::string(""));
+        StackBuf<16> sNull;
+        sNull.PutStr(nullptr).PutStrLen(nullptr, 4U).PutStr("").PutStrLen("abcdef", 3U);
+        NUDDC_EXPECT_FALSE(sNull.Truncated());
+        NUDDC_EXPECT_EQ(sNull.ToString(), std::string("abc"));
+    }
+
+    /* 5. Format*To direct chaining into non-empty StrBuf matches std::string wrappers exactly */
+    {
+        StackBuf<256> sb;
+        sb.PutStr("P=");
+        FormatClampedFlagsTo(sb, NUDDC_CLAMP_URB_MS | 0x80000000U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("P=") + ClampedFlagsToString(NUDDC_CLAMP_URB_MS | 0x80000000U));
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("P=UrbMs|0x80000000"));
+
+        sb.Reset();
+        sb.PutStr("D=");
+        FormatContiguousDmaFlagsTo(sb, NUDDC_DMA_FLAG_OUT_BELOW_4GB | 0x10000U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("D=") + ContiguousDmaFlagsToString(NUDDC_DMA_FLAG_OUT_BELOW_4GB | 0x10000U));
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("D=Out<4GB|0x10000"));
+
+        sb.Reset();
+        sb.PutStr("R=");
+        FormatSupportedRatesTo(sb, NUDDC_RATE_BIT_44100 | NUDDC_RATE_BIT_384000);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("R=44.1k, 384k"));
+
+        sb.Reset();
+        sb.PutStr("R0=");
+        FormatSupportedRatesTo(sb, 0U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("R0=(none)"));
+
+        sb.Reset();
+        sb.PutStr("PPM=");
+        FormatPpmTagTo(sb, 24.00012, 192000U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("PPM=(5.0 ppm)"));
+
+        sb.Reset();
+        sb.PutStr("BUF=");
+        FormatBufferSettingTo(sb, true, 132U);
+        NUDDC_EXPECT_EQ(sb.ToString(), std::string("BUF=") + FormatBufferSetting(true, 132U));
+        NUDDC_EXPECT_TRUE(sb.ToString().find("[WARN:") != std::string::npos);
+    }
+}
+
+NUDDC_TEST(V28_HighRate352_384InvalidUrbFallback8ms) {
+    /* Verify invalid/unset UrbMs & EffectiveUrbMs fallback at 352.8/384 kHz uses 8 ms (not 4 ms).
+     * At buf=4096, ringCap=32768 (maxSafeFill=16384), Q=3, reqBatch=2x:
+     *   - 8 ms fallback: inFlight >= 8484 -> 8484 + 8192 > 16384 -> snaps 2x -> eff 1x
+     *   - 4 ms explicit: inFlight <= 4624 -> 4624 + 8192 <= 16384 -> stays 2x
+     */
+    for (uint32_t rate : { 352800U, 384000U }) {
+        NUDDC_TUNING_PARAMS tInvalid{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, rate, tInvalid);
+        tInvalid.UrbMs               = 0U;
+        tInvalid.EffectiveUrbMs      = 0U;
+        tInvalid.UrbQueueCount       = 3U;
+        tInvalid.EffectiveQueueCount = 3U;
+        tInvalid.ExtFlags            = NUDDC_EXT_SET_BATCH_CODE(tInvalid.ExtFlags, NUDDC_ASIO_BATCH_2X);
+
+        const std::string fallbackStr = FormatAsioBatchSummaryLive(tInvalid, rate, 4096U, 32768U);
+        NUDDC_EXPECT_TRUE(fallbackStr.find("2x -> eff 1x") == 0U);
+
+        /* Contrast with explicit 4 ms URB -> stays 2x */
+        NUDDC_TUNING_PARAMS t4ms = tInvalid;
+        t4ms.EffectiveUrbMs = 4U;
+        const std::string fourMsStr = FormatAsioBatchSummaryLive(t4ms, rate, 4096U, 32768U);
+        NUDDC_EXPECT_TRUE(fourMsStr.find("2x (playback-only") == 0U);
+
+        /* Out-of-range UrbMs (32) also uses 8 ms fallback */
+        NUDDC_TUNING_PARAMS tOor = tInvalid;
+        tOor.UrbMs          = 32U;
+        tOor.EffectiveUrbMs = 32U;
+        const std::string oorStr = FormatAsioBatchSummaryLive(tOor, rate, 4096U, 32768U);
+        NUDDC_EXPECT_EQ(oorStr, fallbackStr);
+    }
+
+    /* >= 705.6 kHz invalid URB falls back to 1 ms (stays 2x at buf=4096, ringCap=32768, Q=3) */
+    for (uint32_t rate : { 705600U, 768000U }) {
+        NUDDC_TUNING_PARAMS tUltra{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, rate, tUltra);
+        tUltra.UrbMs               = 0U;
+        tUltra.EffectiveUrbMs      = 0U;
+        tUltra.UrbQueueCount       = 3U;
+        tUltra.EffectiveQueueCount = 3U;
+        tUltra.ExtFlags            = NUDDC_EXT_SET_BATCH_CODE(tUltra.ExtFlags, NUDDC_ASIO_BATCH_2X);
+        const std::string ultraStr = FormatAsioBatchSummaryLive(tUltra, rate, 4096U, 32768U);
+        NUDDC_EXPECT_TRUE(ultraStr.find("2x (playback-only") == 0U);
+    }
+
+    /* <= 192 kHz invalid URB falls back to 16 ms (snaps 2x -> eff 1x at 192k, buf=4096, ringCap=32768, Q=3) */
+    {
+        NUDDC_TUNING_PARAMS t192{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, 192000U, t192);
+        t192.UrbMs               = 0U;
+        t192.EffectiveUrbMs      = 0U;
+        t192.UrbQueueCount       = 3U;
+        t192.EffectiveQueueCount = 3U;
+        t192.ExtFlags            = NUDDC_EXT_SET_BATCH_CODE(t192.ExtFlags, NUDDC_ASIO_BATCH_2X);
+        const std::string s192 = FormatAsioBatchSummaryLive(t192, 192000U, 4096U, 32768U);
+        NUDDC_EXPECT_TRUE(s192.find("2x -> eff 1x") == 0U);
     }
 }
 

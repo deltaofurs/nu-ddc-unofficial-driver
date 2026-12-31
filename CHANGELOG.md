@@ -9,38 +9,57 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
 
 ## `[Unreleased]`（次期アップデート予定）
 
-常時 100% ビットパーフェクト再生および ABI 構造体互換（`NUDDC_ABI_VERSION = 0x00010000`）を維持したまま、**Hybrid 版 WaveRT 子ドライバ（`nuddc_ks.sys`）の大幅軽量化・完全 0-XMM 化** と、**スリープ復帰競合および USB エラー後のスリープ阻害（電源要求リーク）を解消する安定性修正** を取り込んでいます。
+常時 100% ビットパーフェクト再生および ABI 構造体互換（`NUDDC_ABI_VERSION = 0x00010000`）を維持したまま、**ASIO 再生コアの真の 0-XMM / 0-STLF 化と軽量化**、**親ドライバ Hot-6 の 2 ページ完全収容・WaveRT 子ドライバの完全 0-XMM 化**、**スリープ復帰競合・電源要求リーク・異常終了時クロック学習汚染を防ぐ安定性修正**、および **CLI の大幅軽量化・コントロールパネルの要再起動案内と `NO-MMCSS` 実稼働表示** を取り込んでいます。
 
 ### 音質・静粛性への寄与
+- **ASIO 再生コアを真の 0-XMM ＆ 0-STLF 化（x64 / x86 両対応）**：毎ブロックの再生位置・時刻取得を出力参照渡し（`ReadInterpolatedPositionInto`）へ刷新し、厳格な `0-SIMD` / `0-SIMD-NT` モードで最後まで残っていた XMM レジスタ起床と全モード共通の 16 バイト STLF ストールを根絶しました。あわせてリング書込みの毎ブロック事前検査を撤去し、折り返し処理を単一ウォーム関数へ集約して ASIO DLL のメモリ常駐ページを x64 / x86 とも **-1 ページ（-4 KiB）** 削減しています。
+- **親ドライバ（`nuddc_drv.sys`）の再生ホットパス（Hot-6）を 2 ページ内へ完全奪還**：毎 URB 転送の中核 6 関数を 2 ページ（8 KiB）以内へ完全に収め直して iTLB 圧迫を解消し、完了ハンドラのスタック使用量縮小と共有メモリ `TimingSeq` 更新区間の短縮を実施しました。
 - **WaveRT 子ドライバ（`nuddc_ks.sys`）を約 40% 軽量化 ＆ 常駐コードを完全 0-XMM 化**：初期化コード経由で非ページ常駐領域へ引き込まれていた CRT ランタイムの XMM `memset` 一式を完全追放し、常駐 `.text` を **`3,302 B → 1,982 B`（-40.0%）** へ縮小しました（再生ホットパスは `+0 B` 維持）。
 
-### バグ修正 ＆ 安定性改善
+### バグ修正 ＆ 安定性・CLI / GUI の改善
+- **異常終了・スリープ停止時のクロック学習（PPM キャッシュ）汚染を防止**：USB エラーやフィードバック劣化、スリープ停止（`ForSuspend`）のタイミングで誤ったクロック値がキャッシュへ書き込まれないよう厳密ガードを追加しました。
 - **スリープ（S3）復帰失敗時の WASAPI 永久待機競合を根絶**：スリープ復帰時のストリーム再開失敗や親ドライバ `D0Entry` 異常復帰時に、子ドライバ側で失敗フラグを公開した**後**に明示的に通知イベントを起床させる順序へ厳密化し、別 CPU の WASAPI スレッドが再待機へ陥るレースを解消しました。
 - **USB エラー放置時に PC が自動スリープしなくなる不具合を修正**：再生中に非同期 DPC 側で致命的な USB／フィードバックエラーが発生したあと、アプリが `STOP` を呼ばず放置した場合でも、スリープ抑止（`PowerRequestSystemRequired`）を安全に自動解放するようにしました（エラー状態表示は維持、再生ホットパス `+0 B`）。
+- **静的解析（WDK PREfast ＆ ユーザー空間 `/analyze`）の全 TU 0 欠陥化**：カーネル 12 TU・ユーザー空間全 TU のバッファ長境界ガードと SAL 注釈を整備し、静的解析欠陥 0 を達成しました。
+- **CLI（`nuddc-ctl.exe`）を約 25 KiB 軽量化**：すべての診断・統計フォーマットを境界チェック付きスタックバッファ（`StackBuf`・ゼロ `vsnprintf`）へ移行し、公開版（静的 CRT `/MT`）の `.text` を **`-19,568 B`（-4 ページ）**・PE 合計 **`-5 ページ`** 圧縮しました。
+- **コントロールパネル（`NuddcPanel.exe`）の要再起動案内と `NO-MMCSS` 実稼働ピル表示を追加**：ドライバ切替後に Windows の再起動が必要な状態（`DN_NEED_RESTART` / `Code 14`）を正確に案内し、既存のオンデマンド診断結果から `Sched=NO-MMCSS` / `MMCSS` を自動抽出して上級者向けピルへ実稼働状態を反映します（新規タイマー 0・常駐監視 0・正規表現 0 を厳守）。
 
 <details>
 <summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
 
-Track C `v0.7.1.0` の汎用安全項目（Item 4A / Item 7 / Item 8 / Item 6 検証 / §5 テスト拡充）のみを WDF/USBDI 公開版へ移植しています（Bare-Metal xHCI 専用コードは一切混入なし）。
+Track C `v0.7.1.0` の汎用安全項目（Item 4A / Item 7 / Item 8 / Item 6 検証 / §5 テスト）および Track A `v1.1.0.28` の汎用安全項目（ASIO A1–A3 / カーネル B1–B4 / CLI C1 / GUI C2 汎用部）のみを公開 WDF/USBDI 版へ移植しています（Direct-xHCI / Track C 専用コード・`UNSIGNED_STAGING.lock` 分岐は一切非混入、凍結 `driver/pacing_core.h` 差分 0 行）。
 
-- **WaveRT 子ドライバ非ページ `.text` 完全 0-XMM 化（Item 4A — `driver_ks/`）**：
-  - `driver_ks/precomp.h`・`adapter.cpp`：`PAGE` セクション常駐のスカラーゼロ埋め関数 `NuddcKsZeroMemScalar`（`84 B`・`volatile` ストアによる `call memset` 変換抑止・`Dst==NULL` / `Bytes==0` / 非整列対応）を導入。
-  - `adapter.cpp`・`mintopo.cpp`・`minwavert.cpp`・`minwavertstream.cpp` の全 `PAGE` `RtlZeroMemory`（23 箇所＋冗長ローカルイベント配列 1 箇所削除）を置換。
-  - 実測（`v1.2.6` 対比）：`nuddc_ks.sys` `.text = 1,982 B`（`3,302 B` から **`-1,320 B` / `-40.0%`**, 0.48 pg ≤ 1 pg）、`.rdata = 3,892 B`（`4,080 B` から `-188 B`, 1 pg）、`.data = 880 B`（`960 B` から `-80 B`）、`PAGE = 12,498 B`（4 pg・SpinLock/RaiseIrql `0`）。非ページ `.text` 全域で `memset` / `__memset_*` / `__cpu_features_init` = **0**、XMM/YMM/ZMM = **0**（`22 → 0`）、`cpuid`/`xgetbv` = **0**（`4 → 0`）、`lfence` = **4**（`5 → 4`）、`.text → PAGE` 呼出 = **0**。Hot-4＋`QueryBusPositionFast` の `/PDATA` コードサイズは全関数 **`+0 B`**（`160 / 82 / 92 / 99 / 72 B`）。
-- **S3 スリープ復帰時の WASAPI 通知ウェイクアップ順序競合修正（Item 7 — `include/`・`driver/`・`driver_ks/`）**：
-  - `include/nuddc_ks_bus.h`：`NUDDC_KS_BUS_INTERFACE_VERSION` を `1U → 2U` へ更新（13 コールバック、`C_ASSERT` 両側同期）、末尾に `PFN_NUDDC_KS_SIGNAL_NOTIFY_EVENTS SignalNotifyEvents` を追加。
-  - `driver/ks_bus.{h,c}`：コールド非ページ `NuddcKsSignalNotifyEventsCallback`（`SpinLock` 下でハンドル検証＋イベント捕捉しロック外で通知）を追加、`NuddcKsSignalAllNotifyEvents` を `__declspec(noinline)` 化して Hot-6 LTCG 肥大化を防止し、`NuddcKsStartWaveRtStream` 失敗時の先行通知を削除（Path A）。
-  - `driver/driver.c`・`driver/stream_logic.h`：`NuddcShouldSignalWaveRtOnD0Resume` の早期 WaveRT 通知を `HardwarePresent == 0` のみへ限定（Path B：`HardwarePresent == 1` かつ UAC2 再初期化失敗時は子 `OnPowerResumeLocked()` へ委譲）。
-  - `driver_ks/precomp.h`・`adapter.cpp`・`minwavertstream.{h,cpp}`：`PAGE` 常駐 `CAdapterCommon::SignalNotifyEvents` を実装し、`OnPowerResumeLocked()` の両失敗分岐で必ず `WriteRelease(&m_ResumeFailed, 1L)` の**後**に `m_Adapter->SignalNotifyEvents(m_StreamHandle)` を呼ぶよう統一（親側通知へ一本化したため重複していた子側 `m_NotifyEvents` / `m_EventLock` ローカル追跡を撤去）。
-- **非同期 DPC `NUDDC_STATE_ERROR` 後の `PowerRequestSystemRequired` リーク防止（Item 8 — `driver/`）**：
-  - `driver/driver.{h,c}`：`NuddcEvtDeviceAdd` で `WDFWORKITEM ErrorCleanupWorkItem`（`AutomaticSerialization = FALSE`・`ParentObject = device`・`NUDDC_DEVICE_CONTEXT` コールド末尾配置で 4 ホット原子変数の単一 64 B キャッシュライン `+0xEC..+0xFB` 配置を維持）を事前確保し、`PAGE` 常駐 `NuddcEvtErrorCleanupWorkItem` が `ControlLock` 下で `PowerRequest != NULL && StreamState == NUDDC_STATE_ERROR && SystemPowerRequestActive` を再確認したときのみ `PoClearPowerRequest` を実行（`STOP → START` 再開セッション保護・`ERROR` 状態維持）。
-  - `driver/stream_engine.c`：全非同期 DPC エラー遷移の単一合流点であるコールド `NuddcFailOutStreamLockedCold` 内でのみ `WdfWorkItemEnqueue` を呼出。
-  - `driver/driver.c`：`D0Exit`・`SurpriseRemoval`・`ReleaseHardware` で全 URB ドレイン後に `ControlLock` 外で `WdfWorkItemFlush` を実行（`ReleaseHardware` は `PoDeletePowerRequest` より前にフラッシュ完了を保証）。
-  - 実測（`v1.2.6` 対比）：`nuddc_drv.sys` Hot-6 = **`6,684 B (+0 B)`**（exact `/PDATA` `6,653 B (+0 B)`・先頭 14 ホット項目 `0x1000..0x3336` バイト完全一致・0 XMM / 0 `lfence` / 0 DIV / 0 `/GS` / 0 ObRef）、`PAGE = 36,366 B`（9 pg ≤ 36,864 B・SpinLock/RaiseIrql `0`）、`.data = 1,000 B (+0 B)`、`.rdata = 6,800 B (-8 B)`、`.text = 28,793 B`（8 pg・+128 B、`.text → PAGE` 呼出 `0`・XMM/lfence 増分 `0`）。
-- **Item 6 整合監査 ＆ §5 テスト拡充（`driver/stream_logic.h`・`tests/test_pacing.cpp`）**：
-  - 公開 WDF/USBDI 版 `nuddc_drv.sys` の WaveRT Zero-Copy（`PartialMdl`＋Chained-MDL）は `NuddcCalcWasapiSafeUrbQueue` / `NuddcIsWasapiUrbQueueSafe` でクランプとプール幾何が一元整合しており、Track C 固有の `+2 ms` 無言コピー落ち崖が存在しないことを確認。
-  - `NuddcShouldClearPowerRequestOnErrorCleanup`・`NuddcCalcFramesCeilFromMs`（`352.8 kHz` 64-bit 切上げ、`352×30=10560` 切捨て罠検出）を追加し、`tests/test_pacing.cpp` に Item 7/8 真理値表・競合モデル・全 8 レート×`P=3..100 ms`×3 モード WaveRT 整合スイープテストを追加（`test_pacing` 40/40 PASS）。
-- **検証ゲート全通過**：Kernel Release/Debug x64（4/4）＆ CMake Release/Debug x64（`nuddc-ctl`＋5 スイート）0 エラー / 0 警告、WDK PREfast `nuddc_drv` 8 TU・`nuddc_ks` 4 TU とも 0 欠陥、CTest Debug 5/5（69/69）・Release 10 周連続全 PASS（フレーク 0）、`InfVerif 6/6 VALID`、`ApiValidator 2/2 Universal`、`Inf2Cat 3/3 PASS`、静的 CRT・パス漏洩 0・Pure 7-bit ASCII 14/14 合格。
+#### 1. ASIO DLL 移植（項目 A1〜A3 — `asio/*`, `tests/test_asio_core.cpp`）
+- **A1（`ReadInterpolatedPositionInto` — 真の 0-XMM ＆ 0-STLF）**：`TimingSnapshot` を trivial POD 化し、出力参照渡し `ReadInterpolatedPositionInto(shmHeader, sampleRateHz, _Out_ TimingSnapshot& out)` を `.text$01hot` 本体へ昇格（既存の値返し `ReadInterpolatedPosition` は `/OPT:REF` で DLL から消去される互換ラッパとして維持）。`out.systemTimeNs` を単調 CAS **前**、`out.samplePosition` を CAS **後** に独立 8B GPR ストア×2 で書き込み、`legacyPresented`/`legacyDpcQpc` をコールド `seq1 == 0U` 分岐へスコープ限定、非 10 MHz 経路をコールド `/Os` `ReadNon10MHzTimingCold` へ外出し。
+- **A2（`CommitBufferBlock` 無検査高速パス＋単一 `.text$02warm` ラップ＋フォールバック Q 同期）**：`MmcssAudioThread::Start()` で `ringCapacityFrames`（2 の冪）と `0 < asioBufferFrames <= ringCapacityFrames` を起動時 1 回検証し、`.text$01hot` `WriteInterleavedToRingUnchecked` から毎ブロック 6 個の事前検査を撤去。折り返し分割は Page 0 内 `.text$02warm` `WriteInterleavedToRingWrappedWarm`（`0x1C10`、`InterleavePcmS32NoSimdNtUnfenced` 直後）1 関数へ統合。`352.8/384 kHz` `>= 8 ms → Q3` クランプの全 4 呼出元整合を確認・単体テスト化。
+- **A3（`/O1 /Ob2 /GL` + `/OPT:ICF=8` + 安全 POD ゼロ化・`__forceinline`）**：
+  - `asio/CMakeLists.txt` で `/Ob*` を除去した上でコールド TU に `/O1 /Ob2 /GL`（`/Ob1 + /GL` LTCG 罠を完全回避）、ホット TU に `/O2 /Ob2 /GL`、`interleave_avx2.cpp` に `/O2 /Ob2 /arch:AVX2`（`/GL` なし）、リンカに `/OPT:ICF=8`、DLL ターゲット限定で `NUDDC_ASIO_DLL_BUILD=1`（`StandaloneAsioMessage*` 除外）を設定。
+  - `ReadCurrentThreadIdFast()` / `IsRunning()` / `IsOnWorkerThread()` / `OnHostOutputReady()` に `__forceinline` を付与し、`outputReady` の `gs:[48h]` / `fs:[24h]` インライン展開を保証。
+  - `NuddcAsioDriver` / `MmcssAudioThread` / `PersistentVaBuffer` / `PersistentObjectAndCodePin` で `std::atomic<T>`・RAII サブオブジェクトを POD 区間外へ厳密分離し、`static_assert`＋`offsetof` 検証付きでコールド `/Os` `ZeroBytesNoSimd` による安全な POD 限定ゼロ化を実装。
+- **実バイナリ `dumpbin` 実測（`v1.2.6` 公開版 `/MT` 対比）**：
+  - `nuddc_asio64.dll`（静的 CRT `/MT`）：`.text = 0x17B70`（`99,568 B → 97,136 B`, **`-2,432 B` / `-1 pg`**；自前コード `[0x1000..0x9FCB)` = **`0x8FCB` ≤ `0x9000` [9 pg]**）、`.rdata = 0xB892`（`-256 B`, 12 pg）、`.data = 0x1C08`（2 pg）、**Locked PE `39 pg → 38 pg`（`-1 pg`）**。Page 0（`< 0x2000`）の `Sse2*` 以外で **0 XMM / 0 YMM / 0 `lfence`**、`ReadInterpolatedPositionInto` 8B GPR×2（0 STLF）、全 `.text` で **`0` `std::_Atomic_*`**・**`0` `Standalone*`**・**`0` ICF ホット/ウォーム誤統合**、`outputReady` `gs:[48h]` インライン、`Volatile = 0`、`CET = 1`。
+  - `nuddc_asio32.dll`（静的 CRT `/MT`）：`.text = 0x16A0C`（`94,556 B → 92,684 B`, **`-1,872 B` / `-1 pg`**）、**Locked PE `34 pg → 33 pg`（`-1 pg`）**。Page 0 で **0 hot `lfence` / 0 hot `cmp ecx,ecx` / 0 hot `xorps;movlpd` / 0 STLF / 0 `_Atomic_*`**、全 `.text` で `0` `std::_Atomic_address_as`/`_Atomic_reinterpret_as`・`0` `Standalone*`、`outputReady` `fs:[24h]` インライン。
+
+#### 2. Track A 親・子カーネル移植（項目 B1〜B4・Item 4A/7/8 — `include/`, `driver/*`, `driver_ks/*`, `tests/test_pacing.cpp`）
+- **B1（PPM キャッシュ異常終了／FB 劣化／スリープ停止汚染ガード — `driver/stream_logic.h`, `driver/stream_engine.c`）**：全 11 条件を検証する純 C `NuddcShouldFlushPpmCacheOnStop` を追加し、`NuddcStreamStopBeginLocked` で `STOPPING` 上書き**前**の `PrevStateOut` を捕捉して非ページ `.text` の `NuddcStreamStopFlushPpmCacheLocked` で評価（Hot-6 増分 `0 B`、`PAGE` 増分 `<= 0 B`）。
+- **B2（Hot-6 2 ページ完全奪還 ＆ `OutUrbCompletion` スタック `0x160` — `driver/stream_engine.c`, `driver/stream_logic.h`）**：
+  - `NuddcPrepareOutSlotLocked` を 11 → 8 引数（スカラービットパック `PrepFlags`［`C_ASSERT` 検証済］＋`Slot->DevCtx`、スタック構造体ポインタ渡し不使用）へ圧縮し、`NuddcTryExpandOutSlotLockedCold`（9→7）・`NuddcTrySetupZeroCopyOutLocked`（11→8）・`NuddcClassifyOutErrorLockedCold`（5→4）・`NuddcQueryBusTimeCold`（`int64_t` 戻り値化）・`NuddcDispatchPreparedOutSlot`（3→2 ビットマスク戻り値）等の引数削減と非定常コールド外出しを実施。
+  - `CompletedQpcTicks` のロードを奇数 `TimingSeq` ストアより前へ外出しし、`NuddcPublishTimingSeq4Store` 戻り値再利用と `*ioTimingSeq` の 4-store 窓外配置を完了。`C_ASSERT(sizeof(NUDDC_FB_SUBMIT_PLAN) == 32)` を追加。
+- **B3（S3 復帰 Path A/B・`nuddc_ks` 0-XMM・`ErrorCleanupWorkItem` 非ページ配置 — `include/nuddc_ks_bus.h`, `driver/*`, `driver_ks/*`）**：
+  - `NUDDC_KS_BUS_INTERFACE_VERSION` `1U → 2U`（`SignalNotifyEvents` 追加・Path A/B 順序保証）、`nuddc_ks.sys` `PAGE` 常駐 `NuddcKsZeroMemScalar`（23 箇所置換）、および `NuddcEvtErrorCleanupWorkItem`（`0x32B0`）・`NuddcFlushErrorCleanupWorkItem`（`0x3224`、`ControlLock` 外フラッシュ）の非ページ `.text` 配置により `PAGE <= 9 pg` と `.text <= 8 pg` を同時達成。
+- **B4（WDK PREfast 12/12 TU 完全 0 欠陥化）**：`driver/{ks_bus,driver,stream_engine,shm_ring,ioctl,uac2_ctrl}.c`, `driver/{uac2_desc_parse,precomp}.h` の SAL・境界ガード・4 配列個別 `RtlZeroMemory`・`pacing_core.h` 周辺 `28170` 保護（`pacing_core.h` 変更 0 行）を完備。
+- **実バイナリ `dumpbin` 実測（`v1.2.6` 対比）**：
+  - `nuddc_drv.sys`：`.text = 0x7439`（`29,753 B`, **8 pg** ≤ `0x8000`, 余白 `3,015 B`）、`.rdata = 0x1A70`（`-40 B`, 2 pg）、`.data = 0x3E8`（`+0 B`, 1 pg）、`PAGE = 0x8D80`（`36,224 B`, **9 pg** ≤ `0x9000`, 余白 `640 B`, SpinLock/RaiseIrql **0**）。**Hot-6 終端（`NuddcFbUrbCompletion`）= `0x2C42`（`< 0x3000`, 厳密 2 ページ収容・余白 `958 B`）**、`[0x1000..0x2C42]` 全域で **0 XMM / 0 `lfence` / 0 DIV / 0 `/GS` / 0 ObRef**、`NuddcOutUrbCompletion` スタック = **`0x160`**、`NuddcPrepareOutSlotLocked` = **`1,492 B`**。
+  - `nuddc_ks.sys`：`.text = 0x7BE`（`3,302 B → 1,982 B`, **`-1,320 B` / `-40.0%`**, 1 pg）、`.rdata = 0xF34`（`-188 B`, 1 pg）、`.data = 0x370`（`-80 B`, 1 pg）、`PAGE = 0x30D2`（4 pg）。非ページ `.text` 全域で **0 XMM / 0 `memset` / 0 `__cpu_features_init`**、Hot-4＋`QueryBusPositionFast` = **`+0 B`**（`160/82/92/99/72 B`）。
+
+#### 3. CLI / GUI 移植（項目 C1〜C2 — `ctl/*`, `gui/NuddcPanel.cs`, `tests/test_ctl_core.cpp`）
+- **C1（`ctl/` `StackBuf` 移行 ＆ `352.8/384 kHz` `8 ms` フォールバック整合）**：境界チェック・常時 NUL 終端・`INT64_MIN` 安全・ゼロ `vsnprintf` の `StrBuf` / `StackBuf<N>` を導入し、`ctl/{ctl_core,main}.cpp` の全出力経路から `printf`/`snprintf`/`vsnprintf`/`ostringstream` を完全撤去（既存 `std::string` API は互換維持）。公開版 `/MT` `nuddc-ctl.exe` は `.text = 0x20300`（`151,408 B → 131,840 B`, **`-19,568 B` / `-4 pg`**）、`.rdata = 0x10318`（`-3,576 B`, `-1 pg`）、`.data = 0x1D38`（`-24 B`）、PE 合計 **`57 pg → 52 pg`（`-5 pg`）**・ファイルサイズ **`-25,528 B`**。
+- **C2（`gui/NuddcPanel.cs` 汎用改善）**：`DetectPnpBinding()` で親 USB・子 KS の `DN_NEED_RESTART (0x100)` / `CM_PROB_NEED_RESTART (14)` を `NeedRestart` へ伝播し要再起動案内を追加；停止時 `8 ms`（`IirShiftK` 4..6）プリセット検出と自動保存抑止を単体検証化；オンデマンド `stats`/`diag`/`snapshot` からゼロ正規表現 `TryExtractLiveAsioSchedulerFromLine` で `Sched=NO-MMCSS`/`MMCSS`/`idle` を抽出し NO-MMCSS ピルと技術サマリへ反映（新規タイマー 0・常駐監視 0・Track C 非混入）。
+
+#### 4. 全受け入れ検証ゲート通過実績
+- **ビルド ＆ 静的解析**：Kernel x64 Release/Debug 0 警告、**WDK PREfast 12/12 TU 0 欠陥**（`nuddc_drv` 8/8, `nuddc_ks` 4/4）；User-space x64/x86 Release/Debug 0 警告、**ユーザー空間 `/analyze` 全 TU（`/WX`）0 欠陥**；WPF GUI `/warnaserror+` 0 警告・`--self-test`（100/125/150% DPI 0 クリップ・`NeedRestart`・停止時 `8 ms`・`Sched=NO-MMCSS`・`Threads=11`）100% PASS。
+- **CTest 4 構成全通過（6/6 スイート・117/117 テスト）**：x64 Release **10 周連続ソーク（60/60・フレーク 0）**、x64 Debug（6/6）、x64 Release-`/analyze`（6/6）、x86 Release（6/6）すべて PASS（`abi:5, pacing:41, uac2:4, spsc:6, asio:45, ctl:16`）。
+- **INF / Universal / 公開衛生**：`InfVerif /v /w` ＆ `/v /u` **6/6 VALID**、`ApiValidator` **2/2 Universal**、`Inf2Cat` **3/3 PASS**、静的 CRT（3/3）、全 6 バイナリ `FileVersion=1.2.6.0`・パス漏洩 0、Pure 7-bit ASCII 100%、`driver/pacing_core.h` 差分 0 行。
 
 </details>
 

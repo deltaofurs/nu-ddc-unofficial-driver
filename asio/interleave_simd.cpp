@@ -15,6 +15,11 @@ namespace nuddc::asio {
 
 namespace {
 
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
+
 // Lock-free atomic SIMD level cache (0=uninit, 1=Scalar, 2=Sse2, 3=Avx2; 0 _Init_thread_*).
 std::atomic<uint32_t> g_cachedSimdLevel{0U};
 
@@ -94,7 +99,7 @@ __declspec(noinline) bool FillSilenceContiguousNoSimdNtNoFence(int32_t* dst,
 #endif
 }
 
-// Default SSE2 temporal silence fill (SSE2 is mandatory baseline on Win10 x86/x64;
+// Default SSE2 temporal silence fill (cold /Os; SSE2 is mandatory baseline on Win10 x86/x64;
 // explicit 0-SIMD / 0-SIMD-NT modes dispatch to FillSilenceContiguousNoSimd* above).
 __declspec(noinline) void FillSilenceContiguous(int32_t* dst,
                                                 uint32_t frames,
@@ -109,14 +114,9 @@ __declspec(noinline) void FillSilenceContiguous(int32_t* dst,
 
 #if defined(_M_X64) || defined(_M_IX86)
     const __m128i fillVec = _mm_set1_epi32(word);
-    const size_t end8 = totalWords & ~static_cast<size_t>(7U);
-    for (; i < end8; i += 8U) {
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),      fillVec);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 4U), fillVec);
-    }
-    if (i + 4U <= totalWords) {
+    const size_t end4 = totalWords & ~static_cast<size_t>(3U);
+    for (; i < end4; i += 4U) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), fillVec);
-        i += 4U;
     }
 #endif
     for (; i < totalWords; ++i) {
@@ -124,7 +124,7 @@ __declspec(noinline) void FillSilenceContiguous(int32_t* dst,
     }
 }
 
-// Non-inlined SSE2 non-temporal silence fill core (MOVNTDQ, no SFENCE).
+// Non-inlined SSE2 non-temporal silence fill core (cold /Os, MOVNTDQ, no SFENCE).
 // Returns true iff at least one weakly-ordered MOVNTDQ store was issued.
 __declspec(noinline) bool FillSilenceContiguousSse2NtNoFence(int32_t* dst,
                                                              uint32_t frames,
@@ -155,29 +155,12 @@ __declspec(noinline) bool FillSilenceContiguousSse2NtNoFence(int32_t* dst,
 
     const __m128i fillVec = _mm_set1_epi32(word);
     const size_t  rem     = total - i;
-    const size_t  end8    = i + (rem & ~static_cast<size_t>(7U));
-    if (i < end8) {
+    const size_t  end2    = i + (rem & ~static_cast<size_t>(1U));
+    if (i < end2) {
         issuedNtStore = true;
-        for (; i < end8; i += 8U) {
-            int32_t* p = dst + i * 2U;
-            _mm_stream_si128(reinterpret_cast<__m128i*>(p),       fillVec);
-            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 4U),  fillVec);
-            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 8U),  fillVec);
-            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 12U), fillVec);
+        for (; i < end2; i += 2U) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i * 2U), fillVec);
         }
-    }
-    if (i + 4U <= total) {
-        int32_t* p = dst + i * 2U;
-        _mm_stream_si128(reinterpret_cast<__m128i*>(p),      fillVec);
-        _mm_stream_si128(reinterpret_cast<__m128i*>(p + 4U), fillVec);
-        i += 4U;
-        issuedNtStore = true;
-    }
-    if (i + 2U <= total) {
-        int32_t* p = dst + i * 2U;
-        _mm_stream_si128(reinterpret_cast<__m128i*>(p), fillVec);
-        i += 2U;
-        issuedNtStore = true;
     }
     for (; i < total; ++i) {
         dst[i * 2U]      = word;
@@ -322,15 +305,103 @@ __declspec(noinline) bool InterleaveNullSafe_Sse2NtNoFence(int32_t* dst,
 #endif
 }
 
-// Non-inlined SSE2 non-temporal stereo interleave core (MOVNTDQ, no SFENCE).
+// Cold mono-channel pure-integer GPR fallback (/Os, noinline keeps hot stereo loop tight).
+__declspec(noinline) void InterleaveMono_NoSimd(int32_t* dstInterleaved,
+                                                const int32_t* ch0,
+                                                const int32_t* ch1,
+                                                size_t total) noexcept
+{
+#if defined(_M_X64)
+    auto* dst64 = reinterpret_cast<volatile uint64_t*>(dstInterleaved);
+    if (ch0 != nullptr) {
+        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            dst64[i] = static_cast<uint64_t>(l[i]);
+        }
+    } else {
+        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            dst64[i] = static_cast<uint64_t>(r[i]) << 32;
+        }
+    }
+#else
+    auto* dst32 = reinterpret_cast<volatile int32_t*>(dstInterleaved);
+    if (ch0 != nullptr) {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            dst32[i * 2U]      = ch0[i];
+            dst32[i * 2U + 1U] = 0;
+        }
+    } else {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            dst32[i * 2U]      = 0;
+            dst32[i * 2U + 1U] = ch1[i];
+        }
+    }
+#endif
+}
+
+// Cold mono-channel pure-integer MOVNTI fallback (/Os, noinline keeps hot stereo loop tight).
+__declspec(noinline) void InterleaveMono_NoSimdNtNoFence(int32_t* dstInterleaved,
+                                                         const int32_t* ch0,
+                                                         const int32_t* ch1,
+                                                         size_t total) noexcept
+{
+#if defined(_M_X64)
+    auto* dst64 = reinterpret_cast<__int64*>(dstInterleaved);
+    if (ch0 != nullptr) {
+        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(l[i])));
+        }
+    } else {
+        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(r[i]) << 32));
+        }
+    }
+#elif defined(_M_IX86)
+    auto* dst32 = reinterpret_cast<int*>(dstInterleaved);
+    if (ch0 != nullptr) {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
+            _mm_stream_si32(dst32 + i * 2U + 1U, 0);
+        }
+    } else {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < total; ++i) {
+            _mm_stream_si32(dst32 + i * 2U,      0);
+            _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
+        }
+    }
+#else
+    (void)dstInterleaved;
+    (void)ch0;
+    (void)ch1;
+    (void)total;
+#endif
+}
+
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("s", off)
+#pragma optimize("t", on)
+#endif
+
+// Non-inlined SSE2 non-temporal stereo interleave core (MOVNTDQ, unfenced).
 // Returns true iff at least one weakly-ordered MOVNTDQ store was issued.
 #if defined(_MSC_VER)
 #pragma code_seg(".text$01hot")
 #endif
-__declspec(noinline) bool InterleavePcmS32Sse2NtNoFence(int32_t* dstInterleaved,
-                                                        const int32_t* ch0,
-                                                        const int32_t* ch1,
-                                                        uint32_t frameCount) noexcept
+__declspec(noinline) bool InterleavePcmS32Sse2NtUnfenced(int32_t* dstInterleaved,
+                                                         const int32_t* ch0,
+                                                         const int32_t* ch1,
+                                                         uint32_t frameCount) noexcept
 {
     if (dstInterleaved == nullptr || frameCount == 0U) {
         return false;
@@ -408,99 +479,16 @@ __declspec(noinline) bool InterleavePcmS32Sse2NtNoFence(int32_t* dstInterleaved,
 #pragma code_seg()
 #endif
 
-// Cold mono-channel pure-integer GPR fallback (100% /O2, noinline keeps hot stereo loop tight).
-__declspec(noinline) void InterleaveMono_NoSimd(int32_t* dstInterleaved,
-                                                const int32_t* ch0,
-                                                const int32_t* ch1,
-                                                size_t total) noexcept
-{
-#if defined(_M_X64)
-    auto* dst64 = reinterpret_cast<volatile uint64_t*>(dstInterleaved);
-    if (ch0 != nullptr) {
-        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            dst64[i] = static_cast<uint64_t>(l[i]);
-        }
-    } else {
-        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            dst64[i] = static_cast<uint64_t>(r[i]) << 32;
-        }
-    }
-#else
-    auto* dst32 = reinterpret_cast<volatile int32_t*>(dstInterleaved);
-    if (ch0 != nullptr) {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            dst32[i * 2U]      = ch0[i];
-            dst32[i * 2U + 1U] = 0;
-        }
-    } else {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            dst32[i * 2U]      = 0;
-            dst32[i * 2U + 1U] = ch1[i];
-        }
-    }
-#endif
-}
-
-// Cold mono-channel pure-integer MOVNTI fallback (100% /O2, noinline keeps hot stereo loop tight).
-__declspec(noinline) void InterleaveMono_NoSimdNtNoFence(int32_t* dstInterleaved,
-                                                         const int32_t* ch0,
-                                                         const int32_t* ch1,
-                                                         size_t total) noexcept
-{
-#if defined(_M_X64)
-    auto* dst64 = reinterpret_cast<__int64*>(dstInterleaved);
-    if (ch0 != nullptr) {
-        const auto* l = reinterpret_cast<const uint32_t*>(ch0);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(l[i])));
-        }
-    } else {
-        const auto* r = reinterpret_cast<const uint32_t*>(ch1);
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si64(dst64 + i, static_cast<__int64>(static_cast<uint64_t>(r[i]) << 32));
-        }
-    }
-#elif defined(_M_IX86)
-    auto* dst32 = reinterpret_cast<int*>(dstInterleaved);
-    if (ch0 != nullptr) {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si32(dst32 + i * 2U,      static_cast<int>(ch0[i]));
-            _mm_stream_si32(dst32 + i * 2U + 1U, 0);
-        }
-    } else {
-#pragma loop(no_vector)
-        for (size_t i = 0; i < total; ++i) {
-            _mm_stream_si32(dst32 + i * 2U,      0);
-            _mm_stream_si32(dst32 + i * 2U + 1U, static_cast<int>(ch1[i]));
-        }
-    }
-#else
-    (void)dstInterleaved;
-    (void)ch0;
-    (void)ch1;
-    (void)total;
-#endif
-}
-
-// Non-inlined true 0-SIMD pure-integer GPR non-temporal stereo interleave core (MOVNTI, no SFENCE).
+// Non-inlined true 0-SIMD pure-integer GPR non-temporal stereo interleave core (MOVNTI, unfenced).
 // Emits ZERO XMM/YMM/ZMM instructions and ZERO CRT memcpy/memset calls.
 // Returns true iff at least one weakly-ordered MOVNTI store was issued.
 #if defined(_MSC_VER)
 #pragma code_seg(".text$02warm")
 #endif
-__declspec(noinline) bool InterleavePcmS32NoSimdNtNoFence(int32_t* dstInterleaved,
-                                                          const int32_t* ch0,
-                                                          const int32_t* ch1,
-                                                          uint32_t frameCount) noexcept
+__declspec(noinline) bool InterleavePcmS32NoSimdNtUnfenced(int32_t* dstInterleaved,
+                                                           const int32_t* ch0,
+                                                           const int32_t* ch1,
+                                                           uint32_t frameCount) noexcept
 {
     if (dstInterleaved == nullptr || frameCount == 0U) {
         return false;
@@ -584,6 +572,42 @@ __declspec(noinline) bool InterleavePcmS32NoSimdNtNoFence(int32_t* dstInterleave
     return false;
 #endif
 }
+
+// Single consolidated warm wrap-around ring split helper placed in .text$02warm
+// right after InterleavePcmS32NoSimdNtUnfenced (Page 0, 0 XMM, single outer SFENCE).
+__declspec(noinline) void WriteInterleavedToRingWrappedWarm(StereoInterleaveFn fn,
+                                                            int32_t* ringBase,
+                                                            int32_t* seg1Dst,
+                                                            uint32_t firstPart,
+                                                            const int32_t* ch0,
+                                                            const int32_t* ch1,
+                                                            uint32_t frameCount) noexcept
+{
+    const uint32_t secondPart = frameCount - firstPart;
+    const int32_t* ch0Rest    = (ch0 != nullptr) ? (ch0 + firstPart) : nullptr;
+    const int32_t* ch1Rest    = (ch1 != nullptr) ? (ch1 + firstPart) : nullptr;
+
+#if defined(_M_X64) || defined(_M_IX86)
+    using NtUnfencedFn = bool (*)(int32_t*, const int32_t*, const int32_t*, uint32_t) noexcept;
+    NtUnfencedFn ntFn = nullptr;
+    if (fn == &NuddcInterleavePcmS32Sse2Nt) {
+        ntFn = &InterleavePcmS32Sse2NtUnfenced;
+    } else if (fn == &NuddcInterleavePcmS32NoSimdNt) {
+        ntFn = &InterleavePcmS32NoSimdNtUnfenced;
+    }
+    if (ntFn != nullptr) {
+        const bool issued1 = ntFn(seg1Dst, ch0, ch1, firstPart);
+        const bool issued2 = ntFn(ringBase, ch0Rest, ch1Rest, secondPart);
+        if (issued1 || issued2) {
+            _mm_sfence();
+        }
+        return;
+    }
+#endif
+
+    fn(seg1Dst, ch0, ch1, firstPart);
+    fn(ringBase, ch0Rest, ch1Rest, secondPart);
+}
 #if defined(_MSC_VER)
 #pragma code_seg()
 #endif
@@ -654,7 +678,7 @@ StereoInterleaveFn SelectPcmS32Interleaver(SimdLevel level) noexcept
     }
 }
 
-StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t requestedSimdMode) noexcept
+__declspec(noinline) StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t requestedSimdMode) noexcept
 {
     if (requestedSimdMode == NUDDC_SIMD_NOSIMD) {
         return &NuddcInterleavePcmS32NoSimd;
@@ -683,12 +707,7 @@ StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t requestedSimdMode) n
     return SelectPcmS32Interleaver(clamped);
 }
 
-#if defined(_MSC_VER) && !defined(_DEBUG)
-#pragma optimize("s", off)
-#pragma optimize("t", on)
-#endif
-
-// Portable scalar reference / pre-SSE2 fallback (SSE2 is baseline on Win10 x86/x64;
+// Portable scalar reference / pre-SSE2 fallback (cold /Os; SSE2 is baseline on Win10 x86/x64;
 // callers requesting strict zero-XMM codegen use NuddcInterleavePcmS32NoSimd*).
 void InterleavePcmS32_Scalar(int32_t* dstInterleaved,
                              const int32_t* ch0,
@@ -711,16 +730,29 @@ void InterleavePcmS32_Scalar(int32_t* dstInterleaved,
     }
 }
 
-#if defined(_MSC_VER)
-#pragma code_seg(".text$02warm")
+// Cold public NT wrappers (called by start() preroll and unit tests; hot ring commits
+// dispatch directly to InterleavePcmS32*Unfenced inside WriteInterleavedToRingUnchecked).
+__declspec(noinline) void NuddcInterleavePcmS32Sse2Nt(int32_t* dstInterleaved,
+                                                      const int32_t* ch0,
+                                                      const int32_t* ch1,
+                                                      uint32_t frameCount) noexcept
+{
+#if defined(_M_X64) || defined(_M_IX86)
+    if (InterleavePcmS32Sse2NtUnfenced(dstInterleaved, ch0, ch1, frameCount)) {
+        _mm_sfence();
+    }
+#else
+    InterleavePcmS32_Sse2(dstInterleaved, ch0, ch1, frameCount);
 #endif
+}
+
 __declspec(noinline) void NuddcInterleavePcmS32NoSimdNt(int32_t* dstInterleaved,
                                                         const int32_t* ch0,
                                                         const int32_t* ch1,
                                                         uint32_t frameCount) noexcept
 {
 #if defined(_M_X64) || defined(_M_IX86)
-    if (InterleavePcmS32NoSimdNtNoFence(dstInterleaved, ch0, ch1, frameCount)) {
+    if (InterleavePcmS32NoSimdNtUnfenced(dstInterleaved, ch0, ch1, frameCount)) {
         _mm_sfence();
     }
 #else
@@ -728,6 +760,14 @@ __declspec(noinline) void NuddcInterleavePcmS32NoSimdNt(int32_t* dstInterleaved,
 #endif
 }
 
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("s", off)
+#pragma optimize("t", on)
+#endif
+
+#if defined(_MSC_VER)
+#pragma code_seg(".text$02warm")
+#endif
 void InterleavePcmS32_Sse2(int32_t* dstInterleaved,
                            const int32_t* ch0,
                            const int32_t* ch1,
@@ -782,35 +822,7 @@ void InterleavePcmS32_Sse2(int32_t* dstInterleaved,
         dstInterleaved[i * 2U + 1U] = ch1[i];
     }
 }
-#if defined(_MSC_VER)
-#pragma code_seg()
-#endif
 
-#if defined(_MSC_VER)
-#pragma code_seg(".text$01hot")
-#endif
-__declspec(noinline) void NuddcInterleavePcmS32Sse2Nt(int32_t* dstInterleaved,
-                                                      const int32_t* ch0,
-                                                      const int32_t* ch1,
-                                                      uint32_t frameCount) noexcept
-{
-#if defined(_M_X64) || defined(_M_IX86)
-    // Flush Write-Combining buffers once per single-buffer call so weakly-ordered MOVNTDQ
-    // stores are globally visible to the xHCI DPC core and USB DMA before WriteFrameIndex.
-    if (InterleavePcmS32Sse2NtNoFence(dstInterleaved, ch0, ch1, frameCount)) {
-        _mm_sfence();
-    }
-#else
-    InterleavePcmS32_Sse2(dstInterleaved, ch0, ch1, frameCount);
-#endif
-}
-#if defined(_MSC_VER)
-#pragma code_seg()
-#endif
-
-#if defined(_MSC_VER)
-#pragma code_seg(".text$02warm")
-#endif
 __declspec(noinline) void NuddcInterleavePcmS32NoSimd(int32_t* dstInterleaved,
                                                       const int32_t* ch0,
                                                       const int32_t* ch1,
@@ -889,56 +901,40 @@ __declspec(noinline) void NuddcInterleavePcmS32NoSimd(int32_t* dstInterleaved,
 #if defined(_MSC_VER)
 #pragma code_seg(".text$01hot")
 #endif
-__declspec(noinline) void WriteInterleavedToRing(StereoInterleaveFn fn,
-                                                 int32_t* ringBase,
-                                                 uint32_t ringCapacityFrames,
-                                                 uint64_t writeFrameIndex,
-                                                 const int32_t* ch0,
-                                                 const int32_t* ch1,
-                                                 uint32_t frameCount) noexcept
+__declspec(noinline) void WriteInterleavedToRingUnchecked(StereoInterleaveFn fn,
+                                                          int32_t* ringBase,
+                                                          uint32_t ringCapacityFrames,
+                                                          uint64_t writeFrameIndex,
+                                                          const int32_t* ch0,
+                                                          const int32_t* ch1,
+                                                          uint32_t frameCount) noexcept
 {
-    if (fn == nullptr ||
-        ringBase == nullptr ||
-        !IsPowerOfTwo(ringCapacityFrames) ||
-        frameCount == 0U ||
-        frameCount > ringCapacityFrames) {
-        return;
-    }
-
     const uint32_t mask      = ringCapacityFrames - 1U;
     const uint32_t startIdx  = static_cast<uint32_t>(writeFrameIndex & static_cast<uint64_t>(mask));
     const uint32_t firstPart = ringCapacityFrames - startIdx;
     int32_t* const seg1Dst   = ringBase + static_cast<size_t>(startIdx) * 2U;
 
-    if (firstPart >= frameCount) {
+    if (firstPart < frameCount) {
+        WriteInterleavedToRingWrappedWarm(fn, ringBase, seg1Dst, firstPart, ch0, ch1, frameCount);
+        return;
+    }
+
+#if defined(_M_X64) || defined(_M_IX86)
+    bool issuedNt = false;
+    if (fn == &NuddcInterleavePcmS32Sse2Nt) {
+        issuedNt = InterleavePcmS32Sse2NtUnfenced(seg1Dst, ch0, ch1, frameCount);
+    } else if (fn == &NuddcInterleavePcmS32NoSimdNt) {
+        issuedNt = InterleavePcmS32NoSimdNtUnfenced(seg1Dst, ch0, ch1, frameCount);
+    } else {
         fn(seg1Dst, ch0, ch1, frameCount);
         return;
     }
-
-    const uint32_t secondPart = frameCount - firstPart;
-    const int32_t* ch0Rest    = (ch0 != nullptr) ? (ch0 + firstPart) : nullptr;
-    const int32_t* ch1Rest    = (ch1 != nullptr) ? (ch1 + firstPart) : nullptr;
-
-#if defined(_M_X64) || defined(_M_IX86)
-    using NtNoFenceFn = bool (*)(int32_t*, const int32_t*, const int32_t*, uint32_t) noexcept;
-    NtNoFenceFn ntFn = nullptr;
-    if (fn == &NuddcInterleavePcmS32Sse2Nt) {
-        ntFn = &InterleavePcmS32Sse2NtNoFence;
-    } else if (fn == &NuddcInterleavePcmS32NoSimdNt) {
-        ntFn = &InterleavePcmS32NoSimdNtNoFence;
+    if (issuedNt) {
+        _mm_sfence();
     }
-    if (ntFn != nullptr) {
-        const bool issued1 = ntFn(seg1Dst, ch0, ch1, firstPart);
-        const bool issued2 = ntFn(ringBase, ch0Rest, ch1Rest, secondPart);
-        if (issued1 || issued2) {
-            _mm_sfence();
-        }
-        return;
-    }
+#else
+    fn(seg1Dst, ch0, ch1, frameCount);
 #endif
-
-    fn(seg1Dst, ch0, ch1, firstPart);
-    fn(ringBase, ch0Rest, ch1Rest, secondPart);
 }
 #if defined(_MSC_VER)
 #pragma code_seg()
@@ -947,6 +943,32 @@ __declspec(noinline) void WriteInterleavedToRing(StereoInterleaveFn fn,
 #pragma optimize("s", on)
 #endif
 #endif
+
+// Checked public ring writer (cold /Os, stripped by /OPT:REF in DLL, retains full
+// parameter validation for unit tests).
+void WriteInterleavedToRing(StereoInterleaveFn fn,
+                            int32_t* ringBase,
+                            uint32_t ringCapacityFrames,
+                            uint64_t writeFrameIndex,
+                            const int32_t* ch0,
+                            const int32_t* ch1,
+                            uint32_t frameCount) noexcept
+{
+    if (fn == nullptr ||
+        ringBase == nullptr ||
+        !IsPowerOfTwo(ringCapacityFrames) ||
+        frameCount == 0U ||
+        frameCount > ringCapacityFrames) {
+        return;
+    }
+    WriteInterleavedToRingUnchecked(fn,
+                                    ringBase,
+                                    ringCapacityFrames,
+                                    writeFrameIndex,
+                                    ch0,
+                                    ch1,
+                                    frameCount);
+}
 
 __declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,
                                                     uint32_t ringCapacityFrames,
@@ -959,19 +981,17 @@ __declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,
         return;
     }
 
-    const uint32_t mask = ringCapacityFrames - 1U;
-    int32_t* seg1Dst    = ringBase;
-    uint32_t seg1Frames = ringCapacityFrames;
-    uint32_t seg2Frames = 0U;
+    int32_t* segDsts[2]   = { ringBase, ringBase };
+    uint32_t segFrames[2] = { ringCapacityFrames, 0U };
     if (frameCount < ringCapacityFrames) {
-        const uint32_t startIdx  = static_cast<uint32_t>(writeFrameIndex & static_cast<uint64_t>(mask));
+        const uint32_t startIdx  = static_cast<uint32_t>(writeFrameIndex & static_cast<uint64_t>(ringCapacityFrames - 1U));
         const uint32_t firstPart = ringCapacityFrames - startIdx;
-        seg1Dst = ringBase + static_cast<size_t>(startIdx) * 2U;
+        segDsts[0] = ringBase + static_cast<size_t>(startIdx) * 2U;
         if (firstPart >= frameCount) {
-            seg1Frames = frameCount;
+            segFrames[0] = frameCount;
         } else {
-            seg1Frames = firstPart;
-            seg2Frames = frameCount - firstPart;
+            segFrames[0] = firstPart;
+            segFrames[1] = frameCount - firstPart;
         }
     }
 
@@ -988,10 +1008,11 @@ __declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,
         }
     }
     if (ntFillFn != nullptr) {
-        bool issuedNt = ntFillFn(seg1Dst, seg1Frames, silenceWord);
-        if (seg2Frames > 0U) {
-            const bool issued2 = ntFillFn(ringBase, seg2Frames, silenceWord);
-            issuedNt = (issuedNt || issued2);
+        bool issuedNt = false;
+        for (int seg = 0; seg < 2; ++seg) {
+            if (segFrames[seg] > 0U && ntFillFn(segDsts[seg], segFrames[seg], silenceWord)) {
+                issuedNt = true;
+            }
         }
         if (issuedNt) {
             _mm_sfence();
@@ -1009,9 +1030,10 @@ __declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,
         ? &FillSilenceContiguousNoSimd
         : &FillSilenceContiguous;
 
-    fillFn(seg1Dst, seg1Frames, silenceWord);
-    if (seg2Frames > 0U) {
-        fillFn(ringBase, seg2Frames, silenceWord);
+    for (int seg = 0; seg < 2; ++seg) {
+        if (segFrames[seg] > 0U) {
+            fillFn(segDsts[seg], segFrames[seg], silenceWord);
+        }
     }
 }
 

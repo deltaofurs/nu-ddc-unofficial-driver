@@ -23,10 +23,10 @@
 #pragma alloc_text(PAGE, NuddcEvtDeviceD0Entry)
 #pragma alloc_text(PAGE, NuddcEvtDeviceD0Exit)
 #pragma alloc_text(PAGE, NuddcEvtDeviceSurpriseRemoval)
-#pragma alloc_text(PAGE, NuddcEvtErrorCleanupWorkItem)
 #endif
 
 /* Non-paged helper so PAGE-resident PnP callbacks never acquire SpinLock directly */
+_IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcInvalidatePpmCacheLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
@@ -47,6 +47,21 @@ NuddcInvalidatePpmCacheLocked(
     DevCtx->Hot->Engine.FbSparseFallbackLatched = 0U;
     DevCtx->Hot->Engine.FbSparseConsecZeroLen   = 0U;
     KeReleaseSpinLock(&DevCtx->Hot->LockLine.SpinLock, oldIrql);
+}
+
+/*
+ * Non-paged helper: flush async error-cleanup work item strictly OUTSIDE ControlLock.
+ * Placed in non-paged .text (along with NuddcEvtErrorCleanupWorkItem) so PAGE stays <= 9 pages.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+static __declspec(noinline) void
+NuddcFlushErrorCleanupWorkItem(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    if (DevCtx->ErrorCleanupWorkItem != NULL) {
+        WdfWorkItemFlush(DevCtx->ErrorCleanupWorkItem);
+    }
 }
 
 _Use_decl_annotations_
@@ -567,15 +582,14 @@ NuddcEvtDeviceD0Exit(
     NuddcReleaseControlLock(devCtx);
 
     /* Flush async error-cleanup work item strictly OUTSIDE ControlLock (0 URBs in flight) */
-    if (devCtx->ErrorCleanupWorkItem != NULL) {
-        WdfWorkItemFlush(devCtx->ErrorCleanupWorkItem);
-    }
+    NuddcFlushErrorCleanupWorkItem(devCtx);
 
     return STATUS_SUCCESS;
 }
 
 /*
- * PASSIVE_LEVEL async DPC error cleanup work item (Item 8):
+ * PASSIVE_LEVEL async DPC error cleanup work item (Item 8; placed in non-paged .text
+ * to preserve PAGE <= 9 pg while still running strictly at PASSIVE_LEVEL):
  * Releases PowerRequestSystemRequired if an async DPC faulted StreamState into
  * NUDDC_STATE_ERROR and the client never called STOP, preventing indefinite host
  * sleep inhibition while keeping StreamState == NUDDC_STATE_ERROR visible.
@@ -588,8 +602,6 @@ NuddcEvtErrorCleanupWorkItem(
 {
     WDFDEVICE             device;
     PNUDDC_DEVICE_CONTEXT devCtx;
-
-    PAGED_CODE();
 
     device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     if (device == NULL) {
@@ -639,9 +651,7 @@ NuddcEvtDeviceSurpriseRemoval(
     NuddcReleaseControlLock(devCtx);
 
     /* Flush async error-cleanup work item strictly OUTSIDE ControlLock (0 URBs in flight) */
-    if (devCtx->ErrorCleanupWorkItem != NULL) {
-        WdfWorkItemFlush(devCtx->ErrorCleanupWorkItem);
-    }
+    NuddcFlushErrorCleanupWorkItem(devCtx);
 }
 
 _Use_decl_annotations_
@@ -669,9 +679,7 @@ NuddcEvtDeviceReleaseHardware(
      * Flush ErrorCleanupWorkItem strictly OUTSIDE ControlLock after 100% of URBs
      * are drained (zero new enqueues possible) and strictly BEFORE PoDeletePowerRequest.
      */
-    if (devCtx->ErrorCleanupWorkItem != NULL) {
-        WdfWorkItemFlush(devCtx->ErrorCleanupWorkItem);
-    }
+    NuddcFlushErrorCleanupWorkItem(devCtx);
 
     NuddcAcquireControlLock(devCtx);
 

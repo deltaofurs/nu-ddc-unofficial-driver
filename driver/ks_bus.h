@@ -33,12 +33,14 @@ typedef struct _NUDDC_WAVERT_EVENT_PACK {
 } NUDDC_WAVERT_EVENT_PACK;
 C_ASSERT(FIELD_OFFSET(NUDDC_WAVERT_EVENT_PACK, E7) == (7U * sizeof(PKEVENT)));
 
+_IRQL_requires_(DISPATCH_LEVEL)
 void
 NuddcCaptureWaveRtEventsLocked(
     _In_    PNUDDC_KS_STATE Ks,
     _Inout_ NUDDC_WAVERT_EVENT_PACK* Pack
 );
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
 void
 NuddcSignalWaveRtEventPack(
     _In_ const NUDDC_WAVERT_EVENT_PACK* Pack
