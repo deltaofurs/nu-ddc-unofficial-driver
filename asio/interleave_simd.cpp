@@ -590,6 +590,11 @@ __declspec(noinline) bool InterleavePcmS32NoSimdNtNoFence(int32_t* dstInterleave
 
 } // namespace
 
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
+
 SimdLevel DetectSimdLevel() noexcept
 {
     int cpuInfo[4] = {0, 0, 0, 0};
@@ -677,6 +682,11 @@ StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t requestedSimdMode) n
         : SimdLevel::Sse2;
     return SelectPcmS32Interleaver(clamped);
 }
+
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("s", off)
+#pragma optimize("t", on)
+#endif
 
 // Portable scalar reference / pre-SSE2 fallback (SSE2 is baseline on Win10 x86/x64;
 // callers requesting strict zero-XMM codegen use NuddcInterleavePcmS32NoSimd*).
@@ -932,6 +942,10 @@ __declspec(noinline) void WriteInterleavedToRing(StereoInterleaveFn fn,
 }
 #if defined(_MSC_VER)
 #pragma code_seg()
+#if !defined(_DEBUG)
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
 #endif
 
 __declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,

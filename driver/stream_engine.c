@@ -15,6 +15,7 @@
 #include "precomp.h"
 #include "trace.h"
 #include "stream_engine.h"
+#include "stream_logic.h"
 #include "shm_ring.h"
 #include "ks_bus.h"
 #include "uac2_ctrl.h"
@@ -733,6 +734,8 @@ NuddcPublishTuningToShmLocked(
 {
     NUDDC_SHM_HEADER* hdr = (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa;
 
+    DevCtx->Hot->Engine.ShmUrbMetaDirty = 1U;
+
     if (hdr != NULL) {
         const NUDDC_TUNING_PARAMS* t = &DevCtx->Hot->Engine.ActiveTuning;
         /*
@@ -969,6 +972,7 @@ NuddcStreamSetPoolMetaLocked(
     eng->PoolOutStackSize      = Meta->OutStackSize;
     eng->PoolFbStackSize       = Meta->FbStackSize;
     eng->PoolAllocated         = Meta->PoolAllocated;
+    eng->ShmUrbMetaDirty       = 1U;
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
@@ -1370,7 +1374,7 @@ NuddcStreamResetPoolsForIdleReuse(
 /*
  * Compute rate-adaptive and WaveRT-session-adaptive DMA pool geometry:
  *   - <= 192 kHz ASIO:    allows up to 16 ms (128-pkt) OUT URBs; outBufBytes <= 28 KB (<= 64 KB boundary)
- *   - 352.8 / 384 kHz:    <= 4 ms OUT (32-pkt), <= 4 slots, <= 16 ms FB
+ *   - 352.8 / 384 kHz:    <= 8 ms OUT (64-pkt, 24/28 KB <= 64 KB), <= 4 slots (live 8msxQ3 <-> 4msxQ4), <= 16 ms FB
  *   - >= 705.6 kHz:       <= 1 ms OUT (8-pkt),  <= 4 slots, <= 4 ms FB
  *   - WASAPI:             clamped cleanly per WaveRT periodMs
  */
@@ -1391,14 +1395,11 @@ NuddcCalcPoolGeometry(
     PNUDDC_STREAM_ENGINE eng          = &DevCtx->Hot->Engine;
     uint32_t             sampleRateHz = eng->SampleRateHz;
     uint32_t             outMaxPkt    = eng->ActiveAltCap.OutMaxPacketSize;
-    uint32_t             maxUrbMs     = NUDDC_MAX_URB_MS; /* 16 ms for <= 192 kHz */
+    uint32_t             maxUrbMs     = NUDDC_MAX_URB_MS;
     uint32_t             maxSlots     = NUDDC_OUT_URB_SLOTS;
     uint32_t             maxFbMs      = 16U;
     uint32_t             fbStride     = eng->ActiveAltCap.FbMaxPacketSize;
     uint32_t             fbBytes;
-    uint64_t             maxFramesByRate;
-    uint64_t             maxFramesByHw;
-    uint64_t             neededFrames;
     uint32_t             outBytes;
 
     PAGED_CODE();
@@ -1411,15 +1412,7 @@ NuddcCalcPoolGeometry(
     }
 
     /* Rate-based hard ceilings matching NuddcTuningApplyClamp */
-    if (sampleRateHz >= 705600U) {
-        maxUrbMs = 1U;
-        maxSlots = 4U;
-        maxFbMs  = 4U;
-    } else if (sampleRateHz >= 352800U) {
-        maxUrbMs = 4U;
-        maxSlots = 4U;
-        maxFbMs  = 16U;
-    }
+    NuddcCalcRatePoolLimits(sampleRateHz, &maxUrbMs, &maxSlots, &maxFbMs);
 
     /* WaveRT session ceilings unified via NuddcCalcWasapiSafeUrbQueue (dual query) */
     if (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_WASAPI &&
@@ -1471,13 +1464,7 @@ NuddcCalcPoolGeometry(
     }
 
     /* +2% (+20,000 ppm, 4x the +/-0.5% FB sanity gate) + 16 frames headroom, rounded to PAGE_SIZE */
-    maxFramesByRate = (((uint64_t)sampleRateHz * (uint64_t)maxUrbMs * 102ULL) / 100000ULL) + 16ULL;
-    maxFramesByHw   = (uint64_t)(maxUrbMs * 8U) * (uint64_t)(outMaxPkt / NUDDC_FRAME_STRIDE_BYTES);
-    neededFrames    = (maxFramesByRate < maxFramesByHw) ? maxFramesByRate : maxFramesByHw;
-    outBytes        = (uint32_t)ROUND_TO_PAGES((SIZE_T)(neededFrames * (uint64_t)NUDDC_FRAME_STRIDE_BYTES));
-    if (outBytes < PAGE_SIZE) {
-        outBytes = PAGE_SIZE;
-    }
+    outBytes = NuddcCalcOutPoolBytes(sampleRateHz, maxUrbMs, outMaxPkt);
 
     if (fbStride < 4U || fbStride > 16U) {
         fbStride = 4U;
@@ -1877,33 +1864,39 @@ NuddcApplyAsioUrbRampLockedCold(
     if (urbMs >= TargetUrbMs) {
         Eng->AsioUrbRampHoldCount = 0U;
         Eng->FbFrameSeeded        = 0U; /* Re-align Sparse FB once final TargetUrbMs is reached */
+        Eng->ShmUrbMetaDirty      = 1U;
     } else {
         Eng->AsioUrbRampHoldCount--;
-        *InOutUrbMs   = urbMs;
-        *InOutPoolIdx = NuddcUrbMsToPoolIndex(urbMs);
+        Eng->ShmUrbMetaDirty      = 1U;
+        *InOutUrbMs               = urbMs;
+        *InOutPoolIdx             = NuddcUrbMsToPoolIndex(urbMs);
     }
 }
 
 static __declspec(noinline) void
 NuddcSyncAsioShmUrbMetaLockedCold(
-    _In_ const NUDDC_STREAM_ENGINE* Eng,
-    _In_ NUDDC_SHM_HEADER* Hdr,
-    _In_ uint32_t TargetUrbMs
+    _Inout_ PNUDDC_STREAM_ENGINE Eng,
+    _In_    NUDDC_SHM_HEADER* Hdr,
+    _In_    uint32_t TargetUrbMs
 )
 {
-    if ((uint32_t)ReadNoFence((volatile LONG*)&Hdr->Consumer.ActiveUrbMs) != TargetUrbMs) {
-        WriteNoFence((volatile LONG*)&Hdr->Consumer.ActiveUrbMs, (LONG)TargetUrbMs);
-    }
-    if ((uint32_t)ReadNoFence((volatile LONG*)&Hdr->Consumer.ActiveQueueCount) !=
-        Eng->ActiveTuning.EffectiveQueueCount) {
-        WriteNoFence((volatile LONG*)&Hdr->Consumer.ActiveQueueCount,
-            (LONG)Eng->ActiveTuning.EffectiveQueueCount);
-    }
-    if ((uint32_t)ReadNoFence((volatile LONG*)&Hdr->Consumer.ActiveTuningGen) !=
-        Eng->ActiveTuning.TuningGeneration) {
-        WriteRelease((volatile LONG*)&Hdr->Consumer.ActiveTuningGen,
-            (LONG)Eng->ActiveTuning.TuningGeneration);
-    }
+    NuddcSyncShmUrbMetaAndClearDirty(
+        Hdr,
+        TargetUrbMs,
+        Eng->ActiveTuning.EffectiveQueueCount,
+        Eng->ActiveTuning.TuningGeneration,
+        &Eng->ShmUrbMetaDirty
+    );
+}
+
+static __declspec(noinline) void
+NuddcPublishAsioTimingSeqLockedCold(
+    _Inout_ PNUDDC_STREAM_ENGINE Eng,
+    _In_    NUDDC_SHM_HEADER* Hdr,
+    _In_    uint64_t QpcTicks
+)
+{
+    NuddcPublishTimingSeq4Store(Hdr, &Eng->TimingSeq, Eng->PresentedFrames, QpcTicks);
 }
 
 static __declspec(noinline) uint32_t
@@ -1935,6 +1928,8 @@ NuddcPrepareOutPrerollLockedCold(
     _In_ PNUDDC_OUT_URB_SLOT Slot,
     _In_ uint32_t TargetUrbMs,
     _In_ uint32_t TotalFrames,
+    _In_ BOOLEAN PublishAsioTiming,
+    _In_ uint64_t TimingQpcTicks,
     _Inout_ NUDDC_OUT_SUBMIT_PLAN* Plan
 )
 {
@@ -1958,7 +1953,12 @@ NuddcPrepareOutPrerollLockedCold(
     Plan->IsPreroll = 1U;
 
     if (Owner == NUDDC_OWNER_ASIO && Hdr != NULL) {
-        NuddcSyncAsioShmUrbMetaLockedCold(eng, Hdr, TargetUrbMs);
+        if (PublishAsioTiming) {
+            NuddcPublishAsioTimingSeqLockedCold(eng, Hdr, TimingQpcTicks);
+        }
+        if (eng->ShmUrbMetaDirty != 0U) {
+            NuddcSyncAsioShmUrbMetaLockedCold(eng, Hdr, TargetUrbMs);
+        }
     }
 }
 
@@ -2417,6 +2417,8 @@ NuddcPrepareOutSlotLocked(
     _In_ BOOLEAN ForceAsap,
     _In_ BOOLEAN HasCurBusFrame,
     _In_ ULONG CurBusFrame,
+    _In_ BOOLEAN PublishAsioTiming,
+    _In_ uint64_t TimingQpcTicks,
     _Out_ NUDDC_OUT_SUBMIT_PLAN* Plan,
     _Inout_ PBOOLEAN ShouldSignal
 )
@@ -2537,7 +2539,17 @@ NuddcPrepareOutSlotLocked(
         if (Owner == NUDDC_OWNER_WASAPI && NuddcKsIsPacketModeLocked(DevCtx) != 0U) {
             eng->PrerollFramesRemaining = 0U;
         } else {
-            NuddcPrepareOutPrerollLockedCold(hot, Owner, Hdr, Slot, targetUrbMs, totalFrames, Plan);
+            NuddcPrepareOutPrerollLockedCold(
+                hot,
+                Owner,
+                Hdr,
+                Slot,
+                targetUrbMs,
+                totalFrames,
+                PublishAsioTiming,
+                TimingQpcTicks,
+                Plan
+            );
             goto Prepared;
         }
     }
@@ -2591,19 +2603,24 @@ NuddcPrepareOutSlotLocked(
             );
         }
 
-        /* Publish SubmittedFrameIndex and advance DMA-safe ReadFrameIndex once per submission */
+        /*
+         * Single SHM->Consumer CL 2 write burst strictly BEFORE KeMemoryBarrier():
+         * SubmittedFrameIndex + ReadFrameIndex + deferred 4-store TimingSeq + 1 B dirty check
+         * (eliminates split CL 2 bursts and 3 per-URB SHM CL 2 volatile reads).
+         */
         WriteRelease64((volatile LONG64*)&Hdr->Consumer.SubmittedFrameIndex, (LONG64)eng->SubmittedFrameIndex);
         NuddcUpdateSafeReadLocked(hot, Hdr);
-
-        if ((uint32_t)ReadNoFence((volatile LONG*)&Hdr->Consumer.ActiveUrbMs) != targetUrbMs ||
-            (uint32_t)ReadNoFence((volatile LONG*)&Hdr->Consumer.ActiveTuningGen) != eng->ActiveTuning.TuningGeneration) {
+        if (PublishAsioTiming) {
+            NuddcPublishTimingSeq4Store(Hdr, &eng->TimingSeq, eng->PresentedFrames, TimingQpcTicks);
+        }
+        if (eng->ShmUrbMetaDirty != 0U) {
             NuddcSyncAsioShmUrbMetaLockedCold(eng, Hdr, targetUrbMs);
         }
 
         /*
          * Dekker wakeup protocol:
-         * Full memory barrier ensures Consumer.SubmittedFrameIndex / ReadFrameIndex stores
-         * are globally visible BEFORE inspecting Producer.ProducerFlags (NUDDC_PROD_FLAG_WAITING).
+         * Full memory barrier ensures Consumer.SubmittedFrameIndex / ReadFrameIndex /
+         * TimingSeq stores are globally visible BEFORE inspecting ProducerFlags (WAITING).
          */
         KeMemoryBarrier();
 
@@ -3519,6 +3536,8 @@ NuddcTryExpandOutSlotLockedCold(
                 FALSE,
                 HasCurBusFrame,
                 CurBusFrame,
+                FALSE,
+                0ULL,
                 dstPlan,
                 InOutShouldSignal)) {
             InterlockedIncrement(&hot->DrainLine.TotalActiveUrbCount);
@@ -3681,9 +3700,10 @@ NuddcOutUrbCompletion(
     atDpc = NuddcAcquireEngineLock(&hot->LockLine.SpinLock, &oldIrql);
 
     {
-        BOOLEAN           wasPreroll     = (slot->UsedPreroll != 0U) ? TRUE : FALSE;
-        BOOLEAN           wasPostroll    = (slot->UsedPostroll != 0U) ? TRUE : FALSE;
-        BOOLEAN           submitPostroll = FALSE;
+        BOOLEAN           wasPreroll        = (slot->UsedPreroll != 0U) ? TRUE : FALSE;
+        BOOLEAN           wasPostroll       = (slot->UsedPostroll != 0U) ? TRUE : FALSE;
+        BOOLEAN           submitPostroll    = FALSE;
+        BOOLEAN           publishAsioTiming = FALSE;
         NUDDC_SHM_HEADER* hdr;
         BOOLEAN           dataSourceValid;
         BOOLEAN           isStopCancel;
@@ -3755,19 +3775,12 @@ NuddcOutUrbCompletion(
                 USBD_SUCCESS(urbStatus) &&
                 !isBadStart) {
                 /*
-                 * TimingSeq seqlock protecting (PresentedFrames, LastDpcQpcTicks).
-                 * Maintained in kernel-private engine state (always even at rest)
-                 * and published write-only into UserMode-writable Page 0.
+                 * Defer 4-store TimingSeq seqlock publish into NuddcPrepareOutSlotLocked
+                 * (single SHM->Consumer CL 2 burst immediately before KeMemoryBarrier);
+                 * retire / prep-fail / preroll cold branches flush via NuddcPublishAsioTimingSeqLockedCold.
                  */
-                LONG tSeq = eng->TimingSeq;
                 eng->PresentedFrames += (uint64_t)slot->SubmittedFrames;
-
-                WriteNoFence((volatile LONG*)&hdr->Consumer.TimingSeq, tSeq + 1L);
-                _ReadWriteBarrier();
-                WriteNoFence64((volatile LONG64*)&hdr->Consumer.PresentedFrames, (LONG64)eng->PresentedFrames);
-                WriteNoFence64((volatile LONG64*)&hdr->Consumer.LastDpcQpcTicks, (LONG64)qpcStart.QuadPart);
-                eng->TimingSeq = tSeq + 2L;
-                WriteRelease((volatile LONG*)&hdr->Consumer.TimingSeq, eng->TimingSeq);
+                publishAsioTiming     = TRUE;
             }
             if (telemFull && !wasPostroll) {
                 WriteNoFence((volatile LONG*)&hdr->LiveTelem.DroppedPackets, (LONG)eng->DroppedPacketCount);
@@ -3846,9 +3859,12 @@ NuddcOutUrbCompletion(
                     forceAsap,
                     hasCurBusFrame,
                     curBusFrame,
+                    publishAsioTiming,
+                    (uint64_t)qpcStart.QuadPart,
                     &plan0,
                     &shouldSignal)) {
-                planCount = 1U;
+                planCount         = 1U;
+                publishAsioTiming = FALSE;
             } else {
                 NuddcResetOutSlotLocked(hot, slot);
                 NuddcUpdateSafeReadLocked(hot, hdr);
@@ -3869,6 +3885,9 @@ NuddcOutUrbCompletion(
                     &shouldSignal
                 );
             }
+        }
+        if (publishAsioTiming && hdr != NULL) {
+            NuddcPublishAsioTimingSeqLockedCold(eng, hdr, (uint64_t)qpcStart.QuadPart);
         }
         NT_ASSERT(planCount <= 2U);
 
@@ -4250,11 +4269,17 @@ NuddcFillLiveTuningCasLocked(
     _Out_ NUDDC_LIVE_TUNING_CAS_META* Cas
 )
 {
-    PNUDDC_STREAM_ENGINE eng = &DevCtx->Hot->Engine;
+    PNUDDC_STREAM_ENGINE eng      = &DevCtx->Hot->Engine;
+    LONG                 curOwner = ReadAcquire(&DevCtx->ActiveStreamOwner);
 
     NuddcZeroStructCold(Cas, sizeof(*Cas));
-    Cas->RateHz              = (eng->SampleRateHz != 0U) ? eng->SampleRateHz : 44100U;
-    Cas->IsWasapiWithBuf     = (ReadAcquire(&DevCtx->ActiveStreamOwner) == NUDDC_OWNER_WASAPI &&
+    Cas->RateHz              = NuddcResolveIdleTuningRateHz(
+        (int)curOwner,
+        eng->SampleRateHz,
+        DevCtx->Shm.FormatConfigured ? 1 : 0,
+        DevCtx->Shm.ConfiguredRateHz
+    );
+    Cas->IsWasapiWithBuf     = (curOwner == NUDDC_OWNER_WASAPI &&
                                 DevCtx->Ks.BufferAttached != 0U &&
                                 DevCtx->Ks.BufferFrames > 0U) ? 1U : 0U;
     Cas->KsPacketMode        = (DevCtx->Ks.BufferAttached != 0U)
@@ -4340,11 +4365,14 @@ NuddcStreamCommitFormatLocked(
     eng->ActiveRateSlot     = RateSlot;
     NuddcCopyStructCold(&eng->ActiveAltCap, AltCap, sizeof(*AltCap));
     eng->RequestedPrerollMs = NewRequestedPrerollMs;
+    eng->ShmUrbMetaDirty    = 1U;
 
     if (IsAsio) {
-        eng->AsioBufferFrames    = BufferFrames;
-        eng->ActiveRingCapFrames = RingCap;
-        eng->ActiveRingMask      = RingCap - 1U;
+        eng->AsioBufferFrames        = BufferFrames;
+        eng->ActiveRingCapFrames     = RingCap;
+        eng->ActiveRingMask          = RingCap - 1U;
+        DevCtx->Shm.FormatConfigured = TRUE;
+        DevCtx->Shm.ConfiguredRateHz = SampleRateHz;
         NuddcPublishTuningToShmLocked(DevCtx, FALSE);
     }
 
@@ -4409,6 +4437,7 @@ NuddcStreamStartInitStateLocked(
     eng->SafeReadFrameIndex      = eng->SubmittedFrameIndex;
     eng->LastNotifiedWriteIdx    = ~0ULL;
     eng->LastOutEndedWithSilence = 1U;
+    eng->ShmUrbMetaDirty         = 1U;
 
     /* Zero contiguous hot (124B) & cold per-session reset blocks with 0 XMM */
     NuddcZeroStructCold(
@@ -4546,6 +4575,8 @@ NuddcStreamStartPrepOutBatchLocked(
                     FALSE,
                     FALSE,
                     0UL,
+                    FALSE,
+                    0ULL,
                     &Plans[planCount],
                     &shouldSignal)) {
                 InterlockedIncrement(&hot->DrainLine.TotalActiveUrbCount);
@@ -4795,6 +4826,7 @@ NuddcStreamReclampIdleTuningCommitLocked(
         KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
         return FALSE;
     }
+    eng->ShmUrbMetaDirty = 1U;
     if (PublishToAsioShm) {
         NuddcPublishTuningToShmLocked(DevCtx, FALSE);
         if (AsioShmUrbOverride != 0U && DevCtx->Shm.ShmKernelVa != NULL) {
@@ -5493,6 +5525,7 @@ NuddcStreamLiveTuningCommitLocked(
 
     NuddcCopyStructCold(&eng->ActiveTuning, Updated, sizeof(*Updated));
     NuddcRefreshEffectiveTelemLocked(eng);
+    eng->ShmUrbMetaDirty       = 1U;
     Out->FbSparseActive        = eng->FbSparseActive;
     Out->FbSparseFallback      = eng->FbSparseFallbackLatched;
     Out->ChainedMdlFallback    = eng->ChainedMdlFallbackLatched;
@@ -6295,21 +6328,14 @@ NuddcStreamGetAsioInfo(
         OutInfo->EffectiveQueueCount = raw.EffQueueCount;
     }
 
-    if (raw.ShmMapped != 0U) {
-        flags |= NUDDC_ASIO_INFO_FLAG_SHM_MAPPED;
-        if (OutInfo->SampleRateHz != 0U && OutInfo->AsioBufferFrames != 0U) {
-            flags |= NUDDC_ASIO_INFO_FLAG_FORMAT_READY;
-        }
-        if (raw.ActiveOwner == NUDDC_OWNER_ASIO) {
-            flags |= NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER;
-        }
-        if ((raw.ProdFlags & NUDDC_PROD_FLAG_PRIMED) != 0U) {
-            flags |= NUDDC_ASIO_INFO_FLAG_PRIMED;
-        }
-        if ((raw.ProdFlags & NUDDC_PROD_FLAG_WAITING) != 0U) {
-            flags |= NUDDC_ASIO_INFO_FLAG_WAITING;
-        }
-    } else {
+    flags = NuddcComposeAsioInfoFlags(
+        (raw.ShmMapped != 0U) ? 1 : 0,
+        OutInfo->SampleRateHz,
+        OutInfo->AsioBufferFrames,
+        (int)raw.ActiveOwner,
+        raw.ProdFlags
+    );
+    if (raw.ShmMapped == 0U) {
         OutInfo->RequestedSimdMode = NUDDC_SHM_PACK_ASIO_MODE(
             raw.AsioSimdMode,
             NUDDC_EXT_GET_BATCH_CODE(raw.ExtFlags)

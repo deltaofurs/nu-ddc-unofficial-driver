@@ -985,6 +985,18 @@ __declspec(noinline) void MmcssAudioThread::FallbackEnrollMmcssCold() noexcept
         return;
     }
     m_usingNoMmcss.store(false, std::memory_order_release);
+    m_liveTuning.baseProdFlags &= ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE;
+    if (m_cfg.shmHeader != nullptr) {
+        const uint32_t curFlags   = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.ProducerFlags);
+        const uint32_t waitingBit = curFlags & NUDDC_PROD_FLAG_WAITING;
+        const uint32_t newFlags   = (curFlags & ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE) | waitingBit;
+        m_liveTuning.baseProdFlags = newFlags & ~NUDDC_PROD_FLAG_WAITING;
+        ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, newFlags);
+        if (waitingBit != 0U) {
+            // Preserve Dekker StoreLoad ordering while WAITING remains armed.
+            ShmStoreLoadFenceStackLocal();
+        }
+    }
     if (m_hAvrt == nullptr) {
         DWORD taskIndex = 0;
         HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
@@ -997,6 +1009,53 @@ __declspec(noinline) void MmcssAudioThread::FallbackEnrollMmcssCold() noexcept
         (void)SetThreadPriorityBoost(GetCurrentThread(), TRUE);
         DisableThreadPowerThrottling(GetCurrentThread());
     }
+}
+
+__declspec(noinline) uint64_t MmcssAudioThread::ResolveQpcFreqCold(
+    const NUDDC_SHM_HEADER* shmHeader) const noexcept
+{
+    uint64_t qpcFreq = (shmHeader != nullptr) ? shmHeader->Meta.QpcFrequencyHz : 0ULL;
+    if (qpcFreq == 0ULL) {
+        qpcFreq = GetCachedQpcFrequencyHz();
+    }
+    return qpcFreq;
+}
+
+__declspec(noinline) TimingSnapshot MmcssAudioThread::ReadNullShmPositionCold(
+    uint64_t qpcFreq) const noexcept
+{
+    TimingSnapshot snap{};
+    LARGE_INTEGER nowLi{};
+    QueryPerformanceCounter(&nowLi);
+    const uint64_t nowQpc = (nowLi.QuadPart > 0) ? static_cast<uint64_t>(nowLi.QuadPart) : 0ULL;
+    snap.systemTimeNs     = QpcTicksToNanoseconds(nowQpc, qpcFreq);
+    return snap;
+}
+
+__declspec(noinline) void MmcssAudioThread::ReadLegacyTimingSnapshotCold(
+    NUDDC_SHM_HEADER* shmHeader,
+    uint64_t& outPresented,
+    uint64_t& outDpcQpc) noexcept
+{
+    uint64_t presented  = 0ULL;
+    uint64_t dpcQpc     = 0ULL;
+    bool     consistent = false;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        const uint64_t p1 = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
+        const uint64_t t1 = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
+        const uint64_t p2 = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
+        const uint64_t t2 = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
+        if (p1 == p2 && t1 == t2) {
+            presented  = p1;
+            dpcQpc     = t1;
+            consistent = true;
+            break;
+        }
+        presented = p2;
+        dpcQpc    = t2;
+    }
+    outPresented = presented;
+    outDpcQpc    = consistent ? dpcQpc : 0ULL;
 }
 
 void MmcssAudioThread::ResetPositionTracking() noexcept
@@ -1030,26 +1089,18 @@ TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmH
     TimingSnapshot snap{};
 
     uint64_t qpcFreq = m_cachedQpcFreqHz.load(std::memory_order_acquire);
-    if (qpcFreq == 0ULL && shmHeader != nullptr) {
-        qpcFreq = shmHeader->Meta.QpcFrequencyHz;
-    }
     if (qpcFreq == 0ULL) {
-        qpcFreq = GetCachedQpcFrequencyHz();
+        qpcFreq = ResolveQpcFreqCold(shmHeader);
     }
 
     if (shmHeader == nullptr) {
-        LARGE_INTEGER nowLi{};
-        QueryPerformanceCounter(&nowLi);
-        const uint64_t nowQpc = (nowLi.QuadPart > 0) ? static_cast<uint64_t>(nowLi.QuadPart) : 0ULL;
-        snap.systemTimeNs     = QpcTicksToNanoseconds(nowQpc, qpcFreq);
-        return snap;
+        return ReadNullShmPositionCold(qpcFreq);
     }
 
     // Lock-free consistent snapshot of (PresentedFrames, LastDpcQpcTicks).
     // Uses Consumer.TimingSeq seqlock (odd = kernel DPC writing, even > 0 = stable)
     // to eliminate torn (P_new, T_old) snapshots that cause +1 URB extrapolation spikes.
-    // Preserves backward-compatible double-read fallback when TimingSeq == 0
-    // (unit tests or older driver builds).
+    // Outlined cold fallback handles legacy TimingSeq == 0 builds without bloating .text$01hot.
     uint64_t presented = 0ULL;
     uint64_t dpcQpc    = 0ULL;
 
@@ -1086,25 +1137,7 @@ TimingSnapshot MmcssAudioThread::ReadInterpolatedPosition(NUDDC_SHM_HEADER* shmH
             dpcQpc    = 0ULL;
         }
     } else {
-        bool consistent = false;
-        for (int attempt = 0; attempt < 6; ++attempt) {
-            const uint64_t p1 = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
-            const uint64_t t1 = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
-            const uint64_t p2 = ShmLoadAcquire64(&shmHeader->Consumer.PresentedFrames);
-            const uint64_t t2 = ShmLoadAcquire64(&shmHeader->Consumer.LastDpcQpcTicks);
-            if (p1 == p2 && t1 == t2) {
-                presented  = p1;
-                dpcQpc     = t1;
-                consistent = true;
-                break;
-            }
-            presented = p2;
-            dpcQpc    = t2;
-        }
-        if (!consistent) {
-            // Avoid extrapolating against a potentially torn QPC timestamp on legacy fallback.
-            dpcQpc = 0ULL;
-        }
+        ReadLegacyTimingSnapshotCold(shmHeader, presented, dpcQpc);
     }
 
     // Sample QPC AFTER reading the SHM snapshot so nowQpc >= dpcQpc holds for the latest DPC.
@@ -1270,6 +1303,21 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
         st.currentAppliedCpu = GetCurrentProcessorNumber();
     }
     ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, st.currentAppliedCpu);
+
+    // 2b. Publish live NO_MMCSS_ACTIVE state in ProducerFlags via single Release write
+    //     and seed st.baseProdFlags so hot RunLoop() Dekker handshakes need zero SHM reads
+    //     and remain consistent if FallbackEnrollMmcssCold() runs during SyncLiveTuningCold().
+    {
+        const uint32_t initProdFlags = ShmLoadAcquire32(&m_cfg.shmHeader->Producer.ProducerFlags);
+        const uint32_t baseClean =
+            initProdFlags & ~(NUDDC_PROD_FLAG_WAITING | NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE);
+        st.baseProdFlags = m_usingNoMmcss.load(std::memory_order_acquire)
+            ? (baseClean | NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE)
+            : baseClean;
+        if (st.baseProdFlags != initProdFlags) {
+            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, st.baseProdFlags);
+        }
+    }
 
     // 3. Select initial SIMD interleave kernel and ASIO batch refill multiplier
     //    from packed Consumer.RequestedSimdMode.
@@ -1559,7 +1607,17 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
         AvRevertMmThreadCharacteristics(self->m_hAvrt);
         self->m_hAvrt = nullptr;
     }
-    self->m_usingNoMmcss.store(false, std::memory_order_release);
+    if (self->m_usingNoMmcss.exchange(false, std::memory_order_acq_rel)) {
+        self->m_liveTuning.baseProdFlags &= ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE;
+        // Clear ONLY bit 3 without disturbing ProducerFlags == 0U already written by re-entrant stop().
+        if (self->m_cfg.shmHeader != nullptr) {
+            const uint32_t curFlags = ShmLoadAcquire32(&self->m_cfg.shmHeader->Producer.ProducerFlags);
+            if ((curFlags & NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE) != 0U) {
+                ShmStoreRelease32(&self->m_cfg.shmHeader->Producer.ProducerFlags,
+                                  curFlags & ~NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE);
+            }
+        }
+    }
     processQosGuard.ReleaseNow();
 
     const bool wasRunning = self->m_running.exchange(false, std::memory_order_acq_rel);
@@ -1594,7 +1652,8 @@ DWORD WINAPI MmcssAudioThread::ThreadEntryProc(LPVOID param) noexcept
 
 __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
 {
-    RunLoopLiveState& st = m_liveTuning;
+    RunLoopLiveState&       st  = m_liveTuning;
+    NUDDC_SHM_HEADER* const shm = m_cfg.shmHeader;
     int32_t doubleBufferIndex         = 0;
     bool    kernelAbortedUnexpectedly = false;
 
@@ -1605,7 +1664,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
         // firing kAsioResetRequest. Stop() sets m_running=false + SetEvent(hNotifyEvent) to
         // wake immediately; D0Entry transitions SUSPENDED -> READY/OPENED/CLOSED (or ERROR)
         // after DeviceInD0==1 and signals hNotifyEvent so reset fires against live hardware.
-        const uint32_t streamState = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.StreamState);
+        const uint32_t streamState = ShmLoadAcquire32(&shm->Consumer.StreamState);
         if (streamState == NUDDC_STATE_SUSPENDED) {
             const DWORD suspendWait = WaitForSingleObject(m_cfg.hNotifyEvent, 100U);
             if (suspendWait == WAIT_FAILED) {
@@ -1628,7 +1687,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             const uint32_t curCpu = GetCurrentProcessorNumber();
             if (curCpu != st.currentAppliedCpu) {
                 st.currentAppliedCpu = curCpu;
-                ShmStoreRelease32(&m_cfg.shmHeader->Producer.ActiveAsioCpuIndex, curCpu);
+                ShmStoreRelease32(&shm->Producer.ActiveAsioCpuIndex, curCpu);
             }
         }
 
@@ -1639,13 +1698,13 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
         //   - pendingFrames uses SubmittedFrameIndex (already submitted to xHCI) so high
         //     sample rates / deep URB queues never stall refill and underrun.
         while (m_running.load(std::memory_order_acquire)) {
-            const uint32_t tuningGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+            const uint32_t tuningGen = ShmLoadAcquire32(&shm->Consumer.ActiveTuningGen);
             if (tuningGen == 0U || tuningGen != st.lastTuningGen) {
                 SyncLiveTuningCold(tuningGen);
             }
 
-            const uint64_t readIdx       = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.ReadFrameIndex);
-            const uint64_t submittedIdx  = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.SubmittedFrameIndex);
+            const uint64_t readIdx       = ShmLoadAcquire64(&shm->Consumer.ReadFrameIndex);
+            const uint64_t submittedIdx  = ShmLoadAcquire64(&shm->Consumer.SubmittedFrameIndex);
             const uint64_t inUseFrames   = (m_writeFrameIndex >= readIdx)
                 ? (m_writeFrameIndex - readIdx)
                 : 0ULL;
@@ -1669,7 +1728,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             m_inBufferSwitch     = true;
 
             if (st.callTimeInfo) {
-                const TimingSnapshot timing = ReadInterpolatedPosition(m_cfg.shmHeader, m_cfg.sampleRateHz);
+                const TimingSnapshot timing = ReadInterpolatedPosition(shm, m_cfg.sampleRateHz);
                 m_asioTime.timeInfo.flags =
                     kSystemTimeValid | kSamplePositionValid | kSampleRateValid | kSpeedValid;
                 std::memcpy(&m_asioTime.timeInfo.speed, &st.speedBits, sizeof(st.speedBits));
@@ -1710,17 +1769,17 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
         }
 
         // SHM-lockless Dekker armed-wait handshake:
-        //   1) Publish NUDDC_PROD_FLAG_WAITING via single-writer Release store + stack-local
-        //      StoreLoad fence (zero LOCK instruction on SHM Page 0; zero SSE2 mfence).
+        //   1) Publish (st.baseProdFlags | NUDDC_PROD_FLAG_WAITING) via single-writer Release
+        //      store + stack-local StoreLoad fence (0 SHM reads, 0 LOCK on SHM Page 0, 0 mfence).
         //   2) Re-check StreamState, live tuning, ReadFrameIndex, and SubmittedFrameIndex.
-        //   3) Clear WAITING with a plain Release store of (prevFlags & ~WAITING).
-        const uint32_t prevFlags    = ShmDekkerSetFlagLockless32(&m_cfg.shmHeader->Producer.ProducerFlags,
-                                                                 NUDDC_PROD_FLAG_WAITING);
-        const uint32_t clearedFlags = prevFlags & ~NUDDC_PROD_FLAG_WAITING;
+        //   3) Clear WAITING with a plain Release store of live st.baseProdFlags (reflects any
+        //      NO_MMCSS_ACTIVE clear performed by FallbackEnrollMmcssCold during SyncLiveTuningCold).
+        ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags | NUDDC_PROD_FLAG_WAITING);
+        ShmStoreLoadFenceStackLocal();
 
-        const uint32_t postState = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.StreamState);
+        const uint32_t postState = ShmLoadAcquire32(&shm->Consumer.StreamState);
         if (postState == NUDDC_STATE_SUSPENDED) {
-            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+            ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
             const DWORD suspendWait = WaitForSingleObject(m_cfg.hNotifyEvent, 100U);
             if (suspendWait == WAIT_FAILED) {
                 break;
@@ -1728,7 +1787,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             continue;
         }
         if (postState != NUDDC_STATE_RUNNING) {
-            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+            ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
             if (m_running.load(std::memory_order_acquire)) {
                 kernelAbortedUnexpectedly = true;
             }
@@ -1737,13 +1796,13 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
 
         // Re-sync live tuning BEFORE evaluating needNow so a concurrent URB/Queue growth
         // cannot put the worker to sleep with a stale targetFill/NotifyThreshold.
-        const uint32_t postGen = ShmLoadAcquire32(&m_cfg.shmHeader->Consumer.ActiveTuningGen);
+        const uint32_t postGen = ShmLoadAcquire32(&shm->Consumer.ActiveTuningGen);
         if (postGen == 0U || postGen != st.lastTuningGen) {
             SyncLiveTuningCold(postGen);
         }
 
-        const uint64_t postRead      = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.ReadFrameIndex);
-        const uint64_t postSubmitted = ShmLoadAcquire64(&m_cfg.shmHeader->Consumer.SubmittedFrameIndex);
+        const uint64_t postRead      = ShmLoadAcquire64(&shm->Consumer.ReadFrameIndex);
+        const uint64_t postSubmitted = ShmLoadAcquire64(&shm->Consumer.SubmittedFrameIndex);
         const uint64_t postInUse     = (m_writeFrameIndex >= postRead)
             ? (m_writeFrameIndex - postRead)
             : 0ULL;
@@ -1759,17 +1818,17 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             (postPending + static_cast<uint64_t>(m_cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
             (postFree >= static_cast<uint64_t>(m_cfg.asioBufferFrames));
         if (needNow || st.latencyChangedPending || st.tuningGenCheckPrefBuf) {
-            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+            ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
             continue;
         }
 
         if (!m_running.load(std::memory_order_acquire)) {
-            ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+            ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
             break;
         }
 
         const DWORD waitRes = WaitForSingleObject(m_cfg.hNotifyEvent, st.waitTimeoutMs);
-        ShmStoreRelease32(&m_cfg.shmHeader->Producer.ProducerFlags, clearedFlags);
+        ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
 
         if (waitRes == WAIT_FAILED) {
             break;

@@ -10,6 +10,11 @@
 
 namespace nuddc::asio {
 
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
+
 NuddcClassFactory::NuddcClassFactory() noexcept
 {
     DllAddRef();

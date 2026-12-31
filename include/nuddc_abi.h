@@ -150,6 +150,7 @@ DEFINE_GUID(GUID_DEVINTERFACE_NUDDC,
 #define NUDDC_PROD_FLAG_PRIMED          (1U << 0)
 #define NUDDC_PROD_FLAG_MUTE_REQUEST    (1U << 1)
 #define NUDDC_PROD_FLAG_WAITING         (1U << 2) /* Dekker wakeup: producer sleeping on NotifyEvent */
+#define NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE (1U << 3) /* Opt-in dedicated-core NO-MMCSS mode actively running */
 
 /* NUDDC_TUNING_PARAMS.ClampedFlags */
 #define NUDDC_CLAMP_URB_MS              (1U << 0)
@@ -322,7 +323,7 @@ NUDDC_STATIC_ASSERT(sizeof(NUDDC_SHM_META) == 64, "NUDDC_SHM_META must be 64B");
 typedef struct NUDDC_ALIGN64 _NUDDC_SHM_PRODUCER {
     volatile uint64_t WriteFrameIndex;    /* Monotonic frame count (Release store) */
     volatile uint64_t ProducerBlocksDone; /* ASIO bufferSwitch completions */
-    volatile uint32_t ProducerFlags;      /* bit0: Primed, bit1: MuteRequest */
+    volatile uint32_t ProducerFlags;      /* bit0: Primed, bit1: MuteRequest, bit2: Waiting, bit3: NoMmcssActive */
     volatile uint32_t NotifyThreshold;    /* Low-water mark (frames): wake NotifyEvent when ringFill <= threshold */
     volatile uint32_t ActiveAsioCpuIndex; /* Currently active/pinned Logical CPU of ASIO thread (0xFFFFFFFF=pending/unmapped) */
     uint32_t Reserved0;
@@ -450,8 +451,8 @@ NUDDC_STATIC_ASSERT(sizeof(NUDDC_SET_FORMAT_IN) == 16, "NUDDC_SET_FORMAT_IN must
 
 /* Live tuning payload (input and output for IOCTL_NUDDC_SET_TUNING_LIVE) */
 typedef struct _NUDDC_TUNING_PARAMS {
-    uint32_t UrbMs;                 /* Requested: 1, 2, 4, 8, 16 (352.8/384kHz auto-clamped <= 4) */
-    uint32_t UrbQueueCount;         /* Requested: 2..6 (352.8/384kHz auto-clamped <= 4) */
+    uint32_t UrbMs;                 /* Requested: 1, 2, 4, 8, 16 (352.8/384kHz auto-clamped <= 8) */
+    uint32_t UrbQueueCount;         /* Requested: 2..6 (352.8/384kHz: <= 3 at 8ms, <= 4 at <=4ms) */
     uint32_t PacingMode;            /* NUDDC_PACING_MODE (0=DeltaSigma, 1=Simple, 2=InfraBlk16) */
     uint32_t FeedbackCaptureFrames; /* Capture phase valid FB count: 1..16 (default 4) */
     uint32_t FeedbackIirShiftK;     /* Steady IIR shift k: 0..7 (352.8/384k: UltraPure<=5, Legacy<=3) */
@@ -493,11 +494,12 @@ typedef struct _NUDDC_TELEMETRY_LEASE_IN {
 NUDDC_STATIC_ASSERT(sizeof(NUDDC_TELEMETRY_LEASE_IN) == 4, "NUDDC_TELEMETRY_LEASE_IN must be 4B");
 
 /* NUDDC_ASIO_INFO_OUT.Flags (additive PAGE-only IOCTL_NUDDC_GET_ASIO_INFO = 0x808) */
-#define NUDDC_ASIO_INFO_FLAG_SHM_MAPPED     (1U << 0) /* An ASIO host currently holds an open SHM stream */
-#define NUDDC_ASIO_INFO_FLAG_FORMAT_READY   (1U << 1) /* ASIO format has been configured */
-#define NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER   (1U << 2) /* ASIO currently owns the streaming engine */
-#define NUDDC_ASIO_INFO_FLAG_PRIMED         (1U << 3) /* SHM Producer.ProducerFlags & PRIMED */
-#define NUDDC_ASIO_INFO_FLAG_WAITING        (1U << 4) /* SHM Producer.ProducerFlags & WAITING */
+#define NUDDC_ASIO_INFO_FLAG_SHM_MAPPED      (1U << 0) /* An ASIO host currently holds an open SHM stream */
+#define NUDDC_ASIO_INFO_FLAG_FORMAT_READY    (1U << 1) /* ASIO format has been configured */
+#define NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER    (1U << 2) /* ASIO currently owns the streaming engine */
+#define NUDDC_ASIO_INFO_FLAG_PRIMED          (1U << 3) /* SHM Producer.ProducerFlags & PRIMED */
+#define NUDDC_ASIO_INFO_FLAG_WAITING         (1U << 4) /* SHM Producer.ProducerFlags & WAITING */
+#define NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE (1U << 5) /* SHM Producer.ProducerFlags & NO_MMCSS_ACTIVE */
 
 typedef struct _NUDDC_ASIO_INFO_OUT {
     uint32_t Flags;                 /*  0.. 3: NUDDC_ASIO_INFO_FLAG_* */

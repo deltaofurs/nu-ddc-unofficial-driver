@@ -404,8 +404,8 @@ NUDDC_FORCEINLINE uint32_t NuddcOutBoundsSpectreMask64(
 
 /*
  * Apply rate-adaptive safety clamping:
- *   - 44.1..192 kHz:   UrbMs <= 16 (default 8), Queue <= 6, FbUrbMs <= 16 (auto 16), K <= 7
- *   - 352.8 / 384 kHz: UrbMs <= 4, Queue <= 4, FbUrbMs <= 16 (auto 16),
+ *   - 44.1..192 kHz:   UrbMs <= 16 (default 16), Queue <= 6, FbUrbMs <= 16 (auto 16), K <= 7
+ *   - 352.8 / 384 kHz: UrbMs <= 8, Queue <= 3 (8 ms) / <= 4 (<= 4 ms), FbUrbMs <= 16 (auto 16),
  *                      UltraPure k2 <= 5 / Legacy k <= 3
  *   - >= 705.6 kHz:    UrbMs <= 1, Queue <= 4, FbUrbMs <= 4  (auto 4),
  *                      UltraPure k2 <= 4 / Legacy k <= 3
@@ -459,7 +459,7 @@ static __inline void NuddcTuningApplyClamp(NUDDC_TUNING_PARAMS* p, uint32_t samp
         autoFbMs   = 4U;
         maxK       = (p->FeedbackFilterMode == NUDDC_FB_FILTER_ULTRAPURE_2) ? 4U : 3U;
     } else if (sampleRateHz >= 352800U) {
-        maxUrbMs   = 4U;
+        maxUrbMs   = 8U;
         maxQueue   = 4U;
         maxFbUrbMs = 16U;
         autoFbMs   = 16U;
@@ -472,6 +472,10 @@ static __inline void NuddcTuningApplyClamp(NUDDC_TUNING_PARAMS* p, uint32_t samp
     }
     if (effUrb != p->UrbMs) {
         clamped |= NUDDC_CLAMP_URB_MS;
+    }
+
+    if (sampleRateHz >= 352800U && sampleRateHz < 705600U && effUrb >= 8U) {
+        maxQueue = 3U;
     }
 
     effQueue = p->UrbQueueCount;
@@ -906,7 +910,7 @@ static __inline void NuddcTuningInitDefaults(NUDDC_TUNING_PARAMS* out, uint32_t 
  * live --batch promotion headroom (liveBatch >= 8U) so starting playback at Batch=1x
  * never silently clamps subsequent live --batch 2/4/8 back to 1x:
  *   - 44.1/48k buf=1024 -> 32768 (256 KB = 64 pages < typical 96-entry L1 dTLB = 0% miss, fits live 8x)
- *   - 352.8/384k buf=1024 -> 32768 (4 ms x Q4 + 8x)
+ *   - 352.8k buf<=512 -> 32768 / buf>=1024 -> 65536; 384k buf<=256 -> 32768 / buf>=512 -> 65536 (8 ms headroom + live 8x)
  *   - All buf >= 2048 (2048/3072/3528/4096/6144/7056/8192) -> 65536 (full live-Batch headroom)
  */
 static __inline uint32_t NuddcCalcCompactAsioRingCap(
@@ -915,7 +919,7 @@ static __inline uint32_t NuddcCalcCompactAsioRingCap(
     uint32_t batchMult)
 {
     const uint32_t liveBatch = 8U;
-    uint32_t maxUrbMs       = (rateHz >= 705600U) ? 1U : (rateHz >= 352800U) ? 4U : 16U;
+    uint32_t maxUrbMs       = (rateHz >= 705600U) ? 1U : (rateHz >= 352800U) ? 8U : 16U;
     uint32_t maxQ           = (rateHz >= 352800U) ? 4U : 6U;
     uint32_t maxFramesPerMs = (rateHz + 999U) / 1000U;
     uint32_t maxInFlight    = (maxUrbMs * maxFramesPerMs * maxQ) + 64U;

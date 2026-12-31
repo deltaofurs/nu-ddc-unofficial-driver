@@ -84,7 +84,7 @@ std::string FormatAsioBatchSummaryCore(const NUDDC_TUNING_PARAMS& tuning,
         if (urbMs < NUDDC_MIN_URB_MS || urbMs > NUDDC_MAX_URB_MS) {
             urbMs = (tuning.UrbMs >= NUDDC_MIN_URB_MS && tuning.UrbMs <= NUDDC_MAX_URB_MS)
                 ? tuning.UrbMs
-                : ((sampleRateHz >= 352800U) ? 4U : 16U);
+                : ((sampleRateHz >= 705600U) ? 1U : ((sampleRateHz >= 352800U) ? 8U : 16U));
         }
         uint32_t queueCount = tuning.EffectiveQueueCount;
         if (queueCount < NUDDC_MIN_QUEUE_COUNT || queueCount > NUDDC_MAX_QUEUE_COUNT) {
@@ -784,7 +784,7 @@ uint32_t ResolvePreferredBufferFramesForRate(uint32_t prefFrames, uint32_t sampl
 uint32_t ComputeCompactAsioRingCapForCtl(uint32_t sampleRateHz, uint32_t asioBufFrames, uint32_t batchMult) {
     const uint32_t effBatch       = (batchMult >= 2U) ? batchMult : 1U;
     const uint32_t liveBatch      = (effBatch < 8U) ? 8U : effBatch;
-    const uint32_t maxUrbMs       = (sampleRateHz >= 705600U) ? 1U : (sampleRateHz >= 352800U) ? 4U : 16U;
+    const uint32_t maxUrbMs       = (sampleRateHz >= 705600U) ? 1U : (sampleRateHz >= 352800U) ? 8U : 16U;
     const uint32_t maxQ           = (sampleRateHz >= 352800U) ? 4U : 6U;
     const uint32_t maxFramesPerMs = (sampleRateHz + 999U) / 1000U;
     const uint32_t maxInFlight    = (maxUrbMs * maxFramesPerMs * maxQ) + 64U;
@@ -1777,6 +1777,151 @@ TelemetryModeDiagResult ClassifyTelemetryModeDiag(const NUDDC_TUNING_PARAMS& tun
     res.isWarn = true;
     res.message = "TelemetryMode=1 (Full) is permanently latched ON without a TelemetryLease! "
                   "Run 'nuddc-ctl tune --telem 0' to restore silent mode.";
+    return res;
+}
+
+TuningClampsDiagResult ClassifyTuningClampsDiag(uint32_t streamOwner,
+                                                uint32_t streamState,
+                                                uint32_t sampleRateHz,
+                                                const NUDDC_TUNING_PARAMS& tuning) {
+    TuningClampsDiagResult res{};
+    const uint32_t flags = tuning.ClampedFlags;
+    if (flags == 0U) {
+        res.status  = TuningClampsDiagStatus::None;
+        res.isOk    = true;
+        res.message = "No tuning parameters clamped.";
+        return res;
+    }
+
+    const std::string clampStr = ClampedFlagsToString(flags);
+    auto formatClampMsg = [&](const char* label) -> std::string {
+        char buf[384]{};
+        std::snprintf(buf, sizeof(buf),
+                      "%s (%s): UrbMs %u->%u, Queue %u->%u, FbUrb %u->%u, IirK %u->%u, Preroll=%ums.",
+                      label,
+                      clampStr.c_str(),
+                      tuning.UrbMs, tuning.EffectiveUrbMs,
+                      tuning.UrbQueueCount, tuning.EffectiveQueueCount,
+                      tuning.FbUrbMs, tuning.EffectiveFbUrbMs,
+                      tuning.FeedbackIirShiftK, tuning.EffectiveIirShiftK,
+                      static_cast<unsigned>(tuning.RateChangePrerollMs));
+        return buf;
+    };
+
+    const auto isValidHighRateIirClamp = [&]() -> bool {
+        if ((flags & NUDDC_CLAMP_IIR_SHIFT_K) == 0U) {
+            return true;
+        }
+        if (sampleRateHz < 352800U) {
+            return false;
+        }
+        const uint32_t expectedMaxK =
+            (tuning.FeedbackFilterMode == NUDDC_FB_FILTER_ULTRAPURE_2)
+                ? ((sampleRateHz >= 705600U) ? 4U : 5U)
+                : 3U;
+        return (tuning.FeedbackIirShiftK > expectedMaxK &&
+                tuning.EffectiveIirShiftK >= 3U &&
+                tuning.EffectiveIirShiftK <= expectedMaxK);
+    };
+
+    const uint32_t waveRtExpectedMask =
+        NUDDC_CLAMP_WAVERT_BUFFER | NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT |
+        NUDDC_CLAMP_PREROLL_MS | NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY |
+        NUDDC_CLAMP_FB_URB_MS |
+        ((sampleRateHz >= 352800U) ? NUDDC_CLAMP_IIR_SHIFT_K : 0U);
+    const bool isIdleWaveRtClamp =
+        (streamOwner == NUDDC_OWNER_NONE &&
+         streamState != NUDDC_STATE_RUNNING &&
+         (flags & NUDDC_CLAMP_WAVERT_BUFFER) != 0U &&
+         (flags & ~waveRtExpectedMask) == 0U &&
+         isValidHighRateIirClamp());
+    const bool isExpectedWaveRtClamp =
+        isIdleWaveRtClamp ||
+        (streamOwner == NUDDC_OWNER_WASAPI &&
+         ((flags & (NUDDC_CLAMP_WAVERT_BUFFER | NUDDC_CLAMP_PREROLL_MS | NUDDC_CLAMP_ZERO_COPY | NUDDC_CLAMP_PACING_MODE)) != 0U) &&
+         (flags & ~waveRtExpectedMask) == 0U &&
+         ((flags & NUDDC_CLAMP_WAVERT_BUFFER) != 0U ||
+          (flags & (NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT)) == 0U) &&
+         isValidHighRateIirClamp());
+    if (isExpectedWaveRtClamp) {
+        res.status  = TuningClampsDiagStatus::ExpectedWaveRtClamp;
+        res.isOk    = true;
+        res.message = formatClampMsg(isIdleWaveRtClamp
+                                         ? "WaveRT period auto-clamp (idle)"
+                                         : "WaveRT period auto-clamp active");
+        return res;
+    }
+
+    const bool sparseFbActive = (tuning.ExtFlags & NUDDC_EXT_STAT_FB_SPARSE_ACTIVE) != 0U;
+
+    /* High-rate hardware safety auto-clamps (>= 352.8 kHz): validate every clamped bit */
+    const uint32_t highRateAllowedMask =
+        NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT | NUDDC_CLAMP_IIR_SHIFT_K |
+        NUDDC_CLAMP_FB_URB_MS | NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY;
+    if (sampleRateHz >= 352800U && (flags & ~highRateAllowedMask) == 0U) {
+        bool allValid = true;
+        if ((flags & NUDDC_CLAMP_URB_MS) != 0U) {
+            if (sampleRateHz >= 705600U) {
+                allValid = allValid && (tuning.UrbMs > 1U && tuning.EffectiveUrbMs == 1U);
+            } else {
+                const bool ok8 = (tuning.EffectiveUrbMs == 8U && tuning.UrbMs > 8U);
+                const bool ok4 = (tuning.EffectiveUrbMs == 4U && tuning.UrbMs > 4U);
+                allValid = allValid && (ok8 || ok4);
+            }
+        }
+        if ((flags & NUDDC_CLAMP_QUEUE_COUNT) != 0U) {
+            const uint32_t expectedMaxQ =
+                (sampleRateHz < 705600U && tuning.EffectiveUrbMs == 8U) ? 3U : 4U;
+            allValid = allValid &&
+                       (tuning.UrbQueueCount > expectedMaxQ &&
+                        tuning.EffectiveQueueCount == expectedMaxQ);
+        }
+        if ((flags & NUDDC_CLAMP_IIR_SHIFT_K) != 0U) {
+            allValid = allValid && isValidHighRateIirClamp();
+        }
+        if ((flags & NUDDC_CLAMP_FB_URB_MS) != 0U) {
+            const bool ultraFbClamp =
+                (sampleRateHz >= 705600U && tuning.FbUrbMs > 4U && tuning.EffectiveFbUrbMs == 4U);
+            const bool sparseFbClamp = (sparseFbActive && tuning.EffectiveFbUrbMs == 16U);
+            allValid = allValid && (ultraFbClamp || sparseFbClamp);
+        }
+        if ((flags & NUDDC_CLAMP_PACING_MODE) != 0U) {
+            allValid = allValid &&
+                       (tuning.PacingMode == NUDDC_PACING_INFRA_BLK16 &&
+                        tuning.EffectiveUrbMs < 16U);
+        }
+        if (allValid) {
+            res.status  = TuningClampsDiagStatus::ExpectedHighRateClamp;
+            res.isInfo  = true;
+            res.message = formatClampMsg("High-rate safety auto-clamp active");
+            return res;
+        }
+    }
+
+    /* Runtime feature auto-clamps (< 352.8 kHz: Blk16 <16ms, non-32bit ZeroCopy, Sparse FB) */
+    const uint32_t featureAutoMask =
+        NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY | NUDDC_CLAMP_FB_URB_MS;
+    if ((flags & ~featureAutoMask) == 0U) {
+        bool allValid = true;
+        if ((flags & NUDDC_CLAMP_PACING_MODE) != 0U) {
+            allValid = allValid &&
+                       (tuning.PacingMode == NUDDC_PACING_INFRA_BLK16 &&
+                        tuning.EffectiveUrbMs < 16U);
+        }
+        if ((flags & NUDDC_CLAMP_FB_URB_MS) != 0U) {
+            allValid = allValid && (sparseFbActive && tuning.EffectiveFbUrbMs == 16U);
+        }
+        if (allValid) {
+            res.status  = TuningClampsDiagStatus::ExpectedFeatureClamp;
+            res.isOk    = true;
+            res.message = formatClampMsg("Runtime feature auto-clamp active");
+            return res;
+        }
+    }
+
+    res.status  = TuningClampsDiagStatus::UnexpectedWarn;
+    res.isWarn  = true;
+    res.message = formatClampMsg("Active tuning clamps");
     return res;
 }
 

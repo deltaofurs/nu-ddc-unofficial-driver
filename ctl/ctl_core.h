@@ -200,6 +200,27 @@ struct TelemetryModeDiagResult {
 bool IsCompatPresetTuning(const NUDDC_TUNING_PARAMS& tuning) noexcept;
 TelemetryModeDiagResult ClassifyTelemetryModeDiag(const NUDDC_TUNING_PARAMS& tuning);
 
+enum class TuningClampsDiagStatus {
+    None,
+    ExpectedWaveRtClamp,
+    ExpectedHighRateClamp,
+    ExpectedFeatureClamp,
+    UnexpectedWarn
+};
+
+struct TuningClampsDiagResult {
+    TuningClampsDiagStatus status = TuningClampsDiagStatus::None;
+    bool                   isOk   = false;
+    bool                   isInfo = false;
+    bool                   isWarn = false;
+    std::string            message;
+};
+
+TuningClampsDiagResult ClassifyTuningClampsDiag(uint32_t streamOwner,
+                                                uint32_t streamState,
+                                                uint32_t sampleRateHz,
+                                                const NUDDC_TUNING_PARAMS& tuning);
+
 /* [S-1 / RT6-1] QueryDosDeviceW zero-DLL discovery & CfgMgr32 Multi-SZ safety helpers. */
 inline constexpr ULONG    kCmMaxListChars   = 1048576UL; /* 1M UTF-16 code units = 2 MiB */
 inline constexpr uint32_t kCmListMaxRetries = 4U;

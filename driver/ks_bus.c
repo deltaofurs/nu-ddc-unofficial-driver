@@ -17,6 +17,7 @@
 #include "trace.h"
 #include "ks_bus.h"
 #include "stream_engine.h"
+#include "stream_logic.h"
 
 /* Forward declarations for 12-entry bus interface table (exact SAL IRQL match) */
 static VOID     NuddcKsBusInterfaceRef(_In_ PVOID Context);
@@ -953,6 +954,7 @@ NuddcKsStartWaveRtStream(
     PNUDDC_STREAM_ENGINE  eng;
     PNUDDC_KS_STATE       ks;
     NTSTATUS              status;
+    BOOLEAN               handleValid = FALSE;
     LONG                  curOwner;
     LONG                  curState;
     NUDDC_ALT_CAP         targetAlt;
@@ -976,6 +978,8 @@ NuddcKsStartWaveRtStream(
 
     NuddcAcquireControlLock(devCtx);
 
+    handleValid = NuddcKsValidateHandleLocked(ks, StreamHandle);
+
     if (ReadAcquire(&devCtx->HardwarePresent) == 0 ||
         ReadAcquire(&devCtx->DeviceInD0) == 0 ||
         ReadAcquire(&devCtx->Ks.KsChildConnected) == 0) {
@@ -983,7 +987,7 @@ NuddcKsStartWaveRtStream(
         goto Exit;
     }
 
-    if (!NuddcKsValidateHandleLocked(ks, StreamHandle)) {
+    if (!handleValid) {
         status = STATUS_INVALID_HANDLE;
         goto Exit;
     }
@@ -1105,6 +1109,9 @@ NuddcKsStartWaveRtStream(
     }
 
 Exit:
+    if (NuddcShouldSignalWaveRtOnStartFail(handleValid ? 1 : 0, NT_SUCCESS(status) ? 1 : 0) != 0) {
+        NuddcKsSignalAllNotifyEvents(devCtx);
+    }
     NuddcReleaseControlLock(devCtx);
     return status;
 }

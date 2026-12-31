@@ -235,7 +235,7 @@ CMiniportWaveRT::FillWaveFormatExtensible(
         (ContainerBitsPerSample == 16UL || ContainerBitsPerSample == 24UL)
         ? ContainerBitsPerSample
         : 32UL;
-    const ULONG validBits = (ValidBitsPerSample <= containerBits)
+    const ULONG validBits = (ValidBitsPerSample > 0UL && ValidBitsPerSample <= containerBits)
         ? ValidBitsPerSample
         : containerBits;
     const ULONG blockAlign = (containerBits / 8UL) * NUDDC_CHANNELS;
@@ -521,6 +521,9 @@ CMiniportWaveRT::ValidateDataFormat(
         }
 
         validBits = static_cast<ULONG>(wfext->Samples.wValidBitsPerSample);
+        if (validBits == 0UL) {
+            validBits = containerBits;
+        }
         if (validBits < 16UL || validBits > containerBits || (validBits & 7UL) != 0UL) {
             return STATUS_NO_MATCH;
         }

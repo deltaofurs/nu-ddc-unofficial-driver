@@ -238,9 +238,10 @@ typedef struct _NUDDC_STREAM_ENGINE {
     uint64_t            SafeReadFrameIndex;      /* 320..327: Monotonic DMA-safe reclaim frontier */
     uint64_t            LastNotifiedWriteIdx;    /* 328..335: Dekker deduplication: last notified WriteIdx */
     uint64_t            PresentedFrames;         /* 336..343: Kernel-private monotonic ASIO frames presented */
-    LONG                TimingSeq;               /* 344..347: Kernel-private seqlock counter (even at rest) */
+    uint32_t            TimingSeq;               /* 344..347: Kernel-private seqlock counter (even at rest) */
     uint8_t             LastOutEndedWithSilence; /* 348:      1 when last submitted OUT URB ended with silence */
-    uint8_t             ReservedHotCrossPad[3];  /* 349..351: Explicit 8B alignment padding */
+    uint8_t             ShmUrbMetaDirty;         /* 349:      1 when SHM Consumer ActiveUrbMs/Q/Gen need sync */
+    uint8_t             ReservedHotCrossPad[2];  /* 350..351: Explicit 8B alignment padding */
 
     /*
      * --- Hot per-session reset block (TotalFramesSent..PrerollFramesRemaining: 352..475 = 124B) ---
@@ -350,6 +351,8 @@ C_ASSERT((FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining) - FIELD_OFFS
 /* Cross-START persistent fields MUST stay strictly outside [TotalFramesSent..PrerollFramesRemaining) */
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, TimingSeq)                 < FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent));
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, LastOutEndedWithSilence)   < FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent));
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ShmUrbMetaDirty)           == 349U);
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ShmUrbMetaDirty)           < FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent));
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, FbSparseFallbackLatched)  >= FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, ChainedMdlFallbackLatched)>= FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, PpmCacheHit)              >= FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining));

@@ -996,4 +996,203 @@ NUDDC_TEST(RT6_QueryDosDevice2PassAndInsertSortedUniqueU64) {
     }
 }
 
+NUDDC_TEST(V127_HighRate8msRingCapAndClassifyTuningClampsDiag) {
+    /* 1. UltraQuiet always requests 16 ms / K=6 across all rates (zero sticky degradation) */
+    const uint32_t allRates[] = { 44100U, 48000U, 192000U, 352800U, 384000U, 705600U, 768000U };
+    for (uint32_t r : allRates) {
+        NUDDC_TUNING_PARAMS uq{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, r, uq);
+        NUDDC_EXPECT_EQ(uq.UrbMs, 16U);
+        NUDDC_EXPECT_EQ(uq.UrbQueueCount, 3U);
+        NUDDC_EXPECT_EQ(uq.FeedbackIirShiftK, 6U);
+    }
+
+    /* 2. ComputeCompactAsioRingCapForCtl matches kernel 8 ms headroom at 352.8/384 kHz */
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(352800U,  256U, 1U), 32768U);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(384000U,  256U, 1U), 32768U);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(352800U,  512U, 1U), 32768U);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(384000U,  512U, 1U), 65536U);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(352800U, 1024U, 1U), 65536U);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(384000U, 1024U, 1U), 65536U);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(384000U, 4096U, 1U), 65536U);
+    NUDDC_EXPECT_EQ(ComputeCompactAsioRingCapForCtl(48000U,  1024U, 1U), 32768U);
+
+    /* 3. ClassifyTuningClampsDiag matrix (incl. 8ms Q4->3 [INFO] vs 4ms Q4->3 [WARN]) */
+    {
+        NUDDC_TUNING_PARAMS t{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, 48000U, t);
+        t.EffectiveUrbMs      = 16U;
+        t.EffectiveQueueCount = 3U;
+        t.EffectiveIirShiftK  = 6U;
+        t.EffectiveFbUrbMs    = 16U;
+        t.ClampedFlags        = 0U;
+
+        const TuningClampsDiagResult noneRes =
+            ClassifyTuningClampsDiag(NUDDC_OWNER_ASIO, NUDDC_STATE_RUNNING, 48000U, t);
+        NUDDC_EXPECT_EQ(noneRes.status, TuningClampsDiagStatus::None);
+        NUDDC_EXPECT_TRUE(noneRes.isOk);
+        NUDDC_EXPECT_FALSE(noneRes.isInfo);
+        NUDDC_EXPECT_FALSE(noneRes.isWarn);
+
+        /* 384 kHz UltraQuiet 16->8, K 6->5 => ExpectedHighRateClamp ([INFO]) */
+        NUDDC_TUNING_PARAMS hrUq = t;
+        hrUq.EffectiveUrbMs     = 8U;
+        hrUq.EffectiveIirShiftK = 5U;
+        hrUq.ClampedFlags       = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_IIR_SHIFT_K;
+        const TuningClampsDiagResult hrUqRes =
+            ClassifyTuningClampsDiag(NUDDC_OWNER_ASIO, NUDDC_STATE_RUNNING, 384000U, hrUq);
+        NUDDC_EXPECT_EQ(hrUqRes.status, TuningClampsDiagStatus::ExpectedHighRateClamp);
+        NUDDC_EXPECT_TRUE(hrUqRes.isInfo);
+        NUDDC_EXPECT_FALSE(hrUqRes.isWarn);
+
+        /* 384 kHz 8 ms with Q4..6 -> 3 => ExpectedHighRateClamp ([INFO]) */
+        for (uint32_t reqQ : { 4U, 5U, 6U }) {
+            NUDDC_TUNING_PARAMS q8 = t;
+            q8.UrbMs               = 8U;
+            q8.UrbQueueCount       = reqQ;
+            q8.EffectiveUrbMs      = 8U;
+            q8.EffectiveQueueCount = 3U;
+            q8.FeedbackIirShiftK   = 5U;
+            q8.EffectiveIirShiftK  = 5U;
+            q8.ClampedFlags        = NUDDC_CLAMP_QUEUE_COUNT;
+            const TuningClampsDiagResult q8Res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_ASIO, NUDDC_STATE_RUNNING, 384000U, q8);
+            NUDDC_EXPECT_EQ(q8Res.status, TuningClampsDiagStatus::ExpectedHighRateClamp);
+            NUDDC_EXPECT_TRUE(q8Res.isInfo);
+            NUDDC_EXPECT_FALSE(q8Res.isWarn);
+        }
+
+        /* 384 kHz 4 ms with Q4 -> 3 => UnexpectedWarn ([WARN]!) */
+        {
+            NUDDC_TUNING_PARAMS badQ4 = t;
+            badQ4.UrbMs               = 4U;
+            badQ4.UrbQueueCount       = 4U;
+            badQ4.EffectiveUrbMs      = 4U;
+            badQ4.EffectiveQueueCount = 3U;
+            badQ4.FeedbackIirShiftK   = 5U;
+            badQ4.EffectiveIirShiftK  = 5U;
+            badQ4.ClampedFlags        = NUDDC_CLAMP_QUEUE_COUNT;
+            const TuningClampsDiagResult badQ4Res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_ASIO, NUDDC_STATE_RUNNING, 384000U, badQ4);
+            NUDDC_EXPECT_EQ(badQ4Res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(badQ4Res.isWarn);
+            NUDDC_EXPECT_FALSE(badQ4Res.isInfo);
+        }
+
+        /* 384 kHz 4 ms with Q5..6 -> 4 => ExpectedHighRateClamp ([INFO]) */
+        {
+            NUDDC_TUNING_PARAMS okQ5 = t;
+            okQ5.UrbMs               = 4U;
+            okQ5.UrbQueueCount       = 6U;
+            okQ5.EffectiveUrbMs      = 4U;
+            okQ5.EffectiveQueueCount = 4U;
+            okQ5.FeedbackIirShiftK   = 5U;
+            okQ5.EffectiveIirShiftK  = 5U;
+            okQ5.ClampedFlags        = NUDDC_CLAMP_QUEUE_COUNT;
+            const TuningClampsDiagResult okQ5Res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_ASIO, NUDDC_STATE_RUNNING, 384000U, okQ5);
+            NUDDC_EXPECT_EQ(okQ5Res.status, TuningClampsDiagStatus::ExpectedHighRateClamp);
+            NUDDC_EXPECT_TRUE(okQ5Res.isInfo);
+            NUDDC_EXPECT_FALSE(okQ5Res.isWarn);
+        }
+
+        /* 768 kHz 16->1, Q5->4, Fb 16->4, K 6->4 => ExpectedHighRateClamp ([INFO]) */
+        {
+            NUDDC_TUNING_PARAMS r768 = t;
+            r768.UrbMs               = 16U;
+            r768.UrbQueueCount       = 5U;
+            r768.FbUrbMs             = 16U;
+            r768.FeedbackIirShiftK   = 6U;
+            r768.EffectiveUrbMs      = 1U;
+            r768.EffectiveQueueCount = 4U;
+            r768.EffectiveFbUrbMs    = 4U;
+            r768.EffectiveIirShiftK  = 4U;
+            r768.ClampedFlags        = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT |
+                                       NUDDC_CLAMP_FB_URB_MS | NUDDC_CLAMP_IIR_SHIFT_K;
+            const TuningClampsDiagResult r768Res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_ASIO, NUDDC_STATE_RUNNING, 768000U, r768);
+            NUDDC_EXPECT_EQ(r768Res.status, TuningClampsDiagStatus::ExpectedHighRateClamp);
+            NUDDC_EXPECT_TRUE(r768Res.isInfo);
+            NUDDC_EXPECT_FALSE(r768Res.isWarn);
+        }
+
+        /* < 352.8 kHz UrbMs clamp (e.g. 48 kHz 16->8) MUST stay UnexpectedWarn ([WARN]) */
+        {
+            NUDDC_TUNING_PARAMS lowWarn = t;
+            lowWarn.EffectiveUrbMs = 8U;
+            lowWarn.ClampedFlags   = NUDDC_CLAMP_URB_MS;
+            const TuningClampsDiagResult lowWarnRes =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_ASIO, NUDDC_STATE_RUNNING, 48000U, lowWarn);
+            NUDDC_EXPECT_EQ(lowWarnRes.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(lowWarnRes.isWarn);
+        }
+
+        /* WASAPI WaveRT period clamp stays ExpectedWaveRtClamp ([OK]) */
+        {
+            NUDDC_TUNING_PARAMS wrt = t;
+            wrt.EffectiveUrbMs      = 2U;
+            wrt.RateChangePrerollMs = 0U;
+            wrt.ClampedFlags        = NUDDC_CLAMP_WAVERT_BUFFER | NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_PREROLL_MS;
+            const TuningClampsDiagResult wrtRes =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 48000U, wrt);
+            NUDDC_EXPECT_EQ(wrtRes.status, TuningClampsDiagStatus::ExpectedWaveRtClamp);
+            NUDDC_EXPECT_TRUE(wrtRes.isOk);
+            NUDDC_EXPECT_FALSE(wrtRes.isWarn);
+        }
+
+        /* 384 kHz WASAPI Shared/Excl with UltraQuiet (WAVERT_BUFFER|URB_MS|IIR_SHIFT_K|PREROLL_MS) => [OK] */
+        {
+            NUDDC_TUNING_PARAMS wrt384 = t;
+            wrt384.EffectiveUrbMs      = 2U;
+            wrt384.EffectiveIirShiftK  = 5U;
+            wrt384.RateChangePrerollMs = 0U;
+            wrt384.ClampedFlags        = NUDDC_CLAMP_WAVERT_BUFFER | NUDDC_CLAMP_URB_MS |
+                                         NUDDC_CLAMP_IIR_SHIFT_K | NUDDC_CLAMP_PREROLL_MS;
+            const TuningClampsDiagResult wrt384Res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 384000U, wrt384);
+            NUDDC_EXPECT_EQ(wrt384Res.status, TuningClampsDiagStatus::ExpectedWaveRtClamp);
+            NUDDC_EXPECT_TRUE(wrt384Res.isOk);
+            NUDDC_EXPECT_FALSE(wrt384Res.isWarn);
+
+            /* 352.8 kHz WASAPI Excl 16ms + Blk16 fallback => [OK] */
+            NUDDC_TUNING_PARAMS wrt352 = wrt384;
+            wrt352.PacingMode   = NUDDC_PACING_INFRA_BLK16;
+            wrt352.ClampedFlags |= NUDDC_CLAMP_PACING_MODE;
+            const TuningClampsDiagResult wrt352Res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 352800U, wrt352);
+            NUDDC_EXPECT_EQ(wrt352Res.status, TuningClampsDiagStatus::ExpectedWaveRtClamp);
+            NUDDC_EXPECT_TRUE(wrt352Res.isOk);
+            NUDDC_EXPECT_FALSE(wrt352Res.isWarn);
+
+            /* 384 kHz WASAPI with bogus IirK clamp (K 5->2) MUST stay [WARN] */
+            NUDDC_TUNING_PARAMS wrtBadK = wrt384;
+            wrtBadK.FeedbackIirShiftK  = 5U;
+            wrtBadK.EffectiveIirShiftK = 2U;
+            const TuningClampsDiagResult wrtBadKRes =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 384000U, wrtBadK);
+            NUDDC_EXPECT_EQ(wrtBadKRes.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(wrtBadKRes.isWarn);
+
+            /* <= 192 kHz WASAPI with unexpected IirK clamp MUST stay [WARN] */
+            const TuningClampsDiagResult wrtLowBadK =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 48000U, wrt384);
+            NUDDC_EXPECT_EQ(wrtLowBadK.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(wrtLowBadK.isWarn);
+        }
+
+        /* 384 kHz WASAPI Exclusive 65ms (period unclamped, only rate URB 16->8 + K 6->5) => [INFO] */
+        {
+            NUDDC_TUNING_PARAMS wrtExcl65 = t;
+            wrtExcl65.EffectiveUrbMs     = 8U;
+            wrtExcl65.EffectiveIirShiftK = 5U;
+            wrtExcl65.ClampedFlags       = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_IIR_SHIFT_K;
+            const TuningClampsDiagResult wrtExcl65Res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 384000U, wrtExcl65);
+            NUDDC_EXPECT_EQ(wrtExcl65Res.status, TuningClampsDiagStatus::ExpectedHighRateClamp);
+            NUDDC_EXPECT_TRUE(wrtExcl65Res.isInfo);
+            NUDDC_EXPECT_FALSE(wrtExcl65Res.isWarn);
+        }
+    }
+}
+
 NUDDC_TEST_MAIN("test_ctl_core")

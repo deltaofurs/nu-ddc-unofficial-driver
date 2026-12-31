@@ -5163,4 +5163,166 @@ NUDDC_TEST(A3_NoSimdAndNoSimdNtZeroTo17StereoMonoCanaryGuard) {
     _aligned_free(bufNoSimdNt);
 }
 
+NUDDC_TEST(V127_HighRate8msQ3AsioClampPrerollAndNoMmcssVisibility) {
+    /* 1. 352.8/384 kHz 8 ms x Q3 fallback clamps & Track A 4 ms x Q4 backward compat */
+    NUDDC_EXPECT_EQ(GetDefaultAsioUrbMsForRate(192000U), 16U);
+    NUDDC_EXPECT_EQ(GetDefaultAsioUrbMsForRate(352800U), 8U);
+    NUDDC_EXPECT_EQ(GetDefaultAsioUrbMsForRate(384000U), 8U);
+    NUDDC_EXPECT_EQ(GetDefaultAsioUrbMsForRate(705600U), 1U);
+
+    NUDDC_EXPECT_EQ(ClampAsioUrbMsForRate(16U, 352800U), 8U);
+    NUDDC_EXPECT_EQ(ClampAsioUrbMsForRate(16U, 384000U), 8U);
+    NUDDC_EXPECT_EQ(ClampAsioUrbMsForRate(8U,  384000U), 8U);
+    NUDDC_EXPECT_EQ(ClampAsioUrbMsForRate(4U,  384000U), 4U); /* Track A 4 ms backward compat */
+    NUDDC_EXPECT_EQ(ClampAsioUrbMsForRate(16U, 705600U), 1U);
+
+    NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(6U, 384000U, 8U), 3U);
+    NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(4U, 384000U, 8U), 3U);
+    NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(4U, 384000U, 4U), 4U);
+    NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(6U, 384000U, 4U), 4U);
+    NUDDC_EXPECT_EQ(ClampAsioQueueCountForRate(6U, 192000U, 16U), 6U);
+
+    /* 2. ResolveAsioUrbAndQueueFromShm & ResolveAsioUrbAndQueueFromStats trust kernel effective values */
+    {
+        uint32_t u = 0U, q = 0U;
+        NUDDC_EXPECT_TRUE(ResolveAsioUrbAndQueueFromShm(8U, 3U, u, q));
+        NUDDC_EXPECT_EQ(u, 8U);
+        NUDDC_EXPECT_EQ(q, 3U);
+        NUDDC_EXPECT_TRUE(ResolveAsioUrbAndQueueFromShm(4U, 4U, u, q)); /* legacy 4 ms x Q4 */
+        NUDDC_EXPECT_EQ(u, 4U);
+        NUDDC_EXPECT_EQ(q, 4U);
+        NUDDC_EXPECT_FALSE(ResolveAsioUrbAndQueueFromShm(0U, 3U, u, q));
+        NUDDC_EXPECT_FALSE(ResolveAsioUrbAndQueueFromShm(8U, 1U, u, q));
+
+        /* Same-rate non-WASAPI stats -> trusts kernel Effective 8ms x Q3 AND legacy 4ms x Q4 */
+        NUDDC_STATS_OUT st{};
+        st.StreamOwner = NUDDC_OWNER_ASIO;
+        st.SampleRateHz = 384000U;
+        st.CurrentTuning.UrbMs = 16U;
+        st.CurrentTuning.UrbQueueCount = 3U;
+        st.CurrentTuning.EffectiveUrbMs = 8U;
+        st.CurrentTuning.EffectiveQueueCount = 3U;
+        ResolveAsioUrbAndQueueFromStats(st, 384000U, u, q);
+        NUDDC_EXPECT_EQ(u, 8U);
+        NUDDC_EXPECT_EQ(q, 3U);
+
+        st.CurrentTuning.EffectiveUrbMs = 4U;
+        st.CurrentTuning.EffectiveQueueCount = 4U;
+        ResolveAsioUrbAndQueueFromStats(st, 384000U, u, q);
+        NUDDC_EXPECT_EQ(u, 4U);
+        NUDDC_EXPECT_EQ(q, 4U);
+
+        /* WASAPI active / WaveRT clamped stats must NOT bleed 2ms into ASIO cache */
+        st.StreamOwner = NUDDC_OWNER_WASAPI;
+        st.CurrentTuning.EffectiveUrbMs = 2U;
+        st.CurrentTuning.EffectiveQueueCount = 3U;
+        st.CurrentTuning.ClampedFlags = NUDDC_CLAMP_WAVERT_BUFFER;
+        ResolveAsioUrbAndQueueFromStats(st, 384000U, u, q);
+        NUDDC_EXPECT_EQ(u, 8U);
+        NUDDC_EXPECT_EQ(q, 3U);
+
+        /* Idle (SampleRateHz == 0) requesting 384k latency -> fallback 8ms x Q3 */
+        st.StreamOwner = NUDDC_OWNER_NONE;
+        st.SampleRateHz = 0U;
+        st.CurrentTuning.EffectiveUrbMs = 16U;
+        st.CurrentTuning.ClampedFlags = 0U;
+        ResolveAsioUrbAndQueueFromStats(st, 384000U, u, q);
+        NUDDC_EXPECT_EQ(u, 8U);
+        NUDDC_EXPECT_EQ(q, 3U);
+    }
+
+    /* 3. Exact 384 kHz 8 ms x Q3 stopped USB queue (9,216 fr = 24 ms) & preroll (18,456 fr) */
+    {
+        const uint32_t rateHz = 384000U;
+        const uint32_t urbMs  = 8U;
+        const uint32_t qCount = 3U;
+        const uint32_t bufFr  = 4096U;
+        const uint32_t capFr  = 65536U;
+
+        const uint32_t stoppedUsbQueueFrames =
+            static_cast<uint32_t>((static_cast<uint64_t>(urbMs) * qCount * rateHz) / 1000ULL);
+        NUDDC_EXPECT_EQ(stoppedUsbQueueFrames, 9216U); /* 24 ms */
+
+        const RingWatermarks wm = ComputeRingWatermarks(bufFr, urbMs, rateHz, capFr, qCount, 1U);
+        const uint32_t queueFrames =
+            static_cast<uint32_t>((static_cast<uint64_t>(urbMs) * qCount * rateHz + 999ULL) / 1000ULL) + 8U;
+        const uint32_t desiredPreroll =
+            ((std::max)(wm.targetFill, queueFrames + wm.lowWaterMark) + 7U) & ~7U;
+        NUDDC_EXPECT_EQ(desiredPreroll, 18456U);
+    }
+
+    /* 4. 352.8 kHz 8 ms x Q3 + Harmonic 7056 + Batch=2x (40 ms = 5 x 8 ms exact integer sync) */
+    {
+        const uint32_t rateHz = 352800U;
+        const uint32_t bufFr  = ResolvePreferredBufferFramesForRate(NUDDC_PREF_BUF_HARMONIC, rateHz);
+        NUDDC_EXPECT_EQ(bufFr, 7056U);
+        NUDDC_EXPECT_EQ((bufFr * 2U * 1000U) / rateHz, 40U); /* 2x 7056 = 14,112 fr = exact 40 ms = 5 x 8 ms */
+        const RingWatermarks wm = ComputeRingWatermarks(bufFr, 8U, rateHz, 65536U, 3U, 2U);
+        NUDDC_EXPECT_EQ(wm.effBatchMult, 2U);
+        NUDDC_EXPECT_LE(wm.targetFill, 32768U);
+        NUDDC_EXPECT_GE(wm.lowWaterMark, wm.usbFloor);
+        NUDDC_EXPECT_EQ(wm.targetFill - wm.lowWaterMark, 2U * bufFr);
+    }
+
+    /* 5. Live MmcssAudioThread NO_MMCSS_ACTIVE bit 3 default-OFF & clean exit contract */
+    {
+        TestShm shm;
+        NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+        shm.hdr->Meta.SampleRateHz       = 48000U;
+        shm.hdr->Meta.RingCapacityFrames = 65536U;
+        shm.hdr->Meta.RingMask           = 65535U;
+        shm.hdr->Meta.QpcFrequencyHz     = GetCachedQpcFrequencyHz();
+        shm.hdr->Consumer.StreamState      = NUDDC_STATE_RUNNING;
+        shm.hdr->Consumer.ActiveUrbMs      = 16U;
+        shm.hdr->Consumer.ActiveQueueCount = 3U;
+        shm.hdr->Consumer.ActiveTuningGen  = 1U;
+        shm.hdr->Consumer.RequestedAsioCpu = NUDDC_CPU_UNCHANGED;
+        shm.hdr->Consumer.RequestedSimdMode = NUDDC_SIMD_SSE2_NT;
+        /* Seed stale NO_MMCSS_ACTIVE bit before start: default-OFF worker MUST clear bit 3! */
+        ShmStoreRelease32(&shm.hdr->Producer.ProducerFlags,
+                          NUDDC_PROD_FLAG_PRIMED | NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE);
+
+        HANDLE hEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        NUDDC_ASSERT_TRUE(hEvt != nullptr);
+
+        std::vector<int32_t> ch0A(1024U, 0), ch0B(1024U, 0), ch1A(1024U, 0), ch1B(1024U, 0);
+        MmcssThreadConfig cfg{};
+        cfg.shmHeader                 = shm.hdr;
+        cfg.ringBase                  = NUDDC_SHM_RING_FRAMES_S32(shm.hdr);
+        cfg.ringCapacityFrames        = 65536U;
+        cfg.asioBufferFrames          = 1024U;
+        cfg.sampleRateHz              = 48000U;
+        cfg.initialUrbMs              = 16U;
+        cfg.initialQueueCount         = 3U;
+        cfg.hNotifyEvent              = hEvt;
+        cfg.channelBuffers[0][0]      = ch0A.data();
+        cfg.channelBuffers[0][1]      = ch0B.data();
+        cfg.channelBuffers[1][0]      = ch1A.data();
+        cfg.channelBuffers[1][1]      = ch1B.data();
+        cfg.interleaveFn              = &NuddcInterleavePcmS32Sse2Nt;
+        cfg.noMmcssDedicatedCoreOptIn = false;
+        cfg.callbacks.bufferSwitch    = [](ASIOInt32, ASIOBool) {};
+
+        MmcssAudioThread worker;
+        NUDDC_ASSERT_TRUE(worker.Start(cfg));
+
+        const uint64_t t0 = GetTickCount64();
+        while ((ShmLoadAcquire32(&shm.hdr->Producer.ProducerFlags) & NUDDC_PROD_FLAG_WAITING) == 0U &&
+               (GetTickCount64() - t0) < 2000ULL) {
+            Sleep(1U);
+        }
+        const uint32_t armedFlags = ShmLoadAcquire32(&shm.hdr->Producer.ProducerFlags);
+        NUDDC_EXPECT_NE((armedFlags & NUDDC_PROD_FLAG_PRIMED), 0U);
+        NUDDC_EXPECT_NE((armedFlags & NUDDC_PROD_FLAG_WAITING), 0U);
+        NUDDC_EXPECT_EQ((armedFlags & NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE), 0U);
+        NUDDC_EXPECT_FALSE(worker.IsUsingNoMmcss());
+
+        worker.Stop();
+        const uint32_t stoppedFlags = ShmLoadAcquire32(&shm.hdr->Producer.ProducerFlags);
+        NUDDC_EXPECT_EQ((stoppedFlags & NUDDC_PROD_FLAG_WAITING), 0U);
+        NUDDC_EXPECT_EQ((stoppedFlags & NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE), 0U);
+        CloseHandle(hEvt);
+    }
+}
+
 NUDDC_TEST_MAIN("test_asio_core")

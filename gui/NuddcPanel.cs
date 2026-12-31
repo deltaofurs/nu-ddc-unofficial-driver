@@ -40,8 +40,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyCompany("NU-DDC Unofficial Driver Project")]
 [assembly: AssemblyProduct("NU-DDC Unofficial Minimal Driver")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 NU-DDC Unofficial Driver Project (GPL-3.0-only)")]
-[assembly: AssemblyVersion("1.2.5.0")]
-[assembly: AssemblyFileVersion("1.2.5.0")]
+[assembly: AssemblyVersion("1.2.6.0")]
+[assembly: AssemblyFileVersion("1.2.6.0")]
 
 namespace NuddcPanel
 {
@@ -1558,14 +1558,16 @@ namespace NuddcPanel
                                 string.Equals(t.StartMode, "explicit", StringComparison.OrdinalIgnoreCase) &&
                                 string.Equals(CustomPresetData.NormalizeFbUrb(t.FbUrbReq), "auto", StringComparison.OrdinalIgnoreCase);
 
-            int uqUrb = (sampleRateHz >= 705600) ? 1 : ((sampleRateHz >= 352800) ? 4 : 16);
-            int uqK = (sampleRateHz >= 705600) ? 3 : ((sampleRateHz >= 352800) ? 4 : 6);
-            bool uqStoppedRateVariant = (sampleRateHz <= 0) &&
-                                        ((t.UrbMsReq == 4 && t.IirShiftKReq == 4) ||
-                                         (t.UrbMsReq == 1 && t.IirShiftKReq == 3));
+            bool isHigh352_384 = (sampleRateHz >= 352800 && sampleRateHz < 705600);
+            bool isUltra705_768 = (sampleRateHz >= 705600);
+            bool uqHigh352_384Variant =
+                (t.UrbMsReq == 8 && (t.IirShiftKReq == 4 || t.IirShiftKReq == 5 || t.IirShiftKReq == 6)) ||
+                (t.UrbMsReq == 4 && t.IirShiftKReq == 4);
+            bool uqUltra705_768Variant = (t.UrbMsReq == 1 && t.IirShiftKReq == 3);
             bool uqUrbKMatch = (t.UrbMsReq == 16 && t.IirShiftKReq == 6) ||
-                               (t.UrbMsReq == uqUrb && t.IirShiftKReq == uqK) ||
-                               uqStoppedRateVariant;
+                               (isHigh352_384 && uqHigh352_384Variant) ||
+                               (isUltra705_768 && uqUltra705_768Variant) ||
+                               (sampleRateHz <= 0 && (uqHigh352_384Variant || uqUltra705_768Variant));
 
             if (commonModern &&
                 uqUrbKMatch &&
@@ -1875,7 +1877,7 @@ namespace NuddcPanel
                 if (v != null) { return v.ToString(4); }
             }
             catch (Exception) { }
-            return "1.2.5.0";
+            return "1.2.6.0";
         }
 
         public static string GetEmbeddedShortVersion()
@@ -3412,7 +3414,7 @@ namespace NuddcPanel
             "おすすめ：自動・URB同期 / 自動・標準",
             "USBの送信リズムにピッタリ揃うバッファを、曲の周波数に合わせて自動で選びます。",
             "・自動・URB同期（推奨）：リズムのズレ（うなり）をゼロにし、応答と静けさを両立します。\n・自動・URB同期 長め：待機時間をさらに延ばした超静音版（曲送り反応はややゆったり）。\n※「ASIO Batch」と併用すると、うなりゼロとCPU休止の延長を両立できます。",
-            "変更後は音楽アプリで一度停止して再生し直すと反映されます（他の選択肢は従来方式）。\n176.4kHzのURB同期（通常・長め共通）のみ、手動で「ASIO Batch=2x」を併用すると完全同期になります。");
+            "変更後は音楽アプリで一度停止して再生し直すと反映されます（他の選択肢は従来方式）。\n176.4kHzのURB同期（通常・長め共通）および352.8kHzの8ms転送時は、手動で「ASIO Batch=2x」（40ms=5×8ms）を併用すると完全同期になります。");
         public static readonly Dictionary<string, GuideEntry> ByKey = BuildMap();
 
         private static List<GuideEntry> Build15Settings()
@@ -3470,13 +3472,13 @@ namespace NuddcPanel
                 "urb", "USB転送間隔", "URB Length", true, "おすすめ：16 ms",
                 "1回にまとめてUSBへ送る音の長さです。長くするほどパソコンが仕事をする回数が減ります。",
                 "16ms（毎秒62.5回・送受信1:1同期）や8ms（毎秒125回）は静粛性重視、1〜2msは動画や操作の遅れを抑えたいとき向けです。",
-                "352.8/384kHz再生時は最大4ms（FB 16ms）、WASAPI共有モードでは音切れ防止のため自動で安全な値（例: 2ms）に調整されます。"));
+                "352.8/384kHz再生時は最大8ms×同時3本（4ms以下指定時は最大4本・FB 16ms分離）、WASAPI共有モードでは音切れ防止のため自動で安全な値（例: 2ms）に調整されます。"));
 
             list.Add(new GuideEntry(
                 "queue", "同時転送本数", "URB Queue", true, "おすすめ：3",
                 "USBへあらかじめ並べておく「予約便」の本数です。",
                 "少なすぎるとパソコンが重いときに音切れしやすく、多すぎると反応が少し遅れます。通常は「3」が最適です。",
-                string.Empty));
+                "352.8/384kHz再生時は、8ms転送時に最大3本（4ms以下指定時は最大4本・FB 16ms分離）へ自動調整されます。"));
 
             list.Add(new GuideEntry(
                 "fb-urb", "速度確認間隔", "FB URB", true, "おすすめ：自動",
@@ -3500,7 +3502,7 @@ namespace NuddcPanel
                 "batch", "まとめ補充", "ASIO Batch", true, "おすすめ：1x（鑑賞は2x〜4xも可）",
                 "CPUを起こす回数を1/2〜1/8に減らします（音データは100%完全一致です）。\nノイズの居場所を「耳に聞こえる帯域」から「耳に聞こえない超低域」へ引っ越しさせるイメージです。",
                 "・1x（標準）：超低域のノイズまで最小に保つ基本設定。シーク反応も最速です。\n・2x〜4x（音楽鑑賞）：聞こえる帯域の静けさと超低域のバランスが良好です。\n・8x（上級・比較用）：CPUを最も長く休ませますが、操作の反応はゆったりになります。",
-                "2x〜8xは音楽再生アプリ専用です（高すぎる倍率は自動で安全調整されます）。\n176.4kHzのURB同期（通常・長め共通）のみ、手動で「2x」にするとリズムが完全一致します。"));
+                "2x〜8xは音楽再生アプリ専用です（高すぎる倍率は自動で安全調整されます）。\n176.4kHzのURB同期（通常・長め共通）および352.8kHzの8ms転送時は、手動で「2x」（40ms=5×8ms）にするとリズムが完全一致します。"));
 
             list.Add(new GuideEntry(
                 "preroll", "レート切替無音", "Rate Preroll", true, "おすすめ：40 ms",
@@ -3542,7 +3544,7 @@ namespace NuddcPanel
 
             map["preset-ultra-quiet"] = new GuideEntry(
                 "preset-ultra-quiet", "音質モード：極限静音", "ultra-quiet", "おすすめ・最静粛",
-                "USB転送間隔16ms（384kHz時は4ms）・メモリ直結・省通信フィードバック・高精度フィルタ・SSE2-NTなど最静粛の最適設定を一括適用します。",
+                "USB転送間隔16ms（352.8/384kHz時は8ms×3本）・メモリ直結・省通信フィードバック・高精度フィルタ・SSE2-NTなど最静粛の最適設定を一括適用します。",
                 "パソコンの割り込み回数（毎秒62.5回・送受信1:1同期）と電力変動を極限まで減らし、背景の静けさと見通しの良さを最優先にします。",
                 "変更した設定はドライバ内に自動保存され、PC再起動後も自動で復元されます。");
 
@@ -8738,12 +8740,12 @@ namespace NuddcPanel
                 // 2. Diagnostics Window (1140 x 590 @ 144 DPI = 1710 x 885 px)
                 DiagnosticsWindow dw = new DiagnosticsWindow(mw);
                 string diagSample =
-                    "=== NU-DDC Unofficial Minimal Diagnostic Report (nuddc-ctl v1.2.5.0) ===\r\n" +
+                    "=== NU-DDC Unofficial Minimal Diagnostic Report (nuddc-ctl v1.2.6.0) ===\r\n" +
                     "[OK]   Kernel IOCTLs: TelemetryLease (0x807) + Live ASIO Info (0x808) ACTIVE.\r\n" +
                     "[OK]   Windows TESTSIGNING boot option: ACTIVE.\r\n" +
                     "[OK]   ASIO COM InprocServer32: x64=OK | x86=OK.\r\n" +
                     "[OK]   Installed ASIO DLL directory clean (0 leftover *.old.* stale DLLs).\r\n" +
-                    "[OK]   Live PnP Driver: v1.2.5.0 (nuddc_hybrid.inf).\r\n" +
+                    "[OK]   Live PnP Driver: v1.2.6.0 (nuddc_hybrid.inf).\r\n" +
                     "[OK]   NU-DDC USB selective-suspend / D3-idle flags: DISABLED (0).\r\n" +
                     "[OK]   Edition: Hybrid (ASIO + WASAPI | KS Child: CONNECTED).\r\n" +
                     "[OK]   USB ID matches WATERFALL NU-DDC (VID_20B1&PID_3066).\r\n" +
@@ -9079,11 +9081,34 @@ namespace NuddcPanel
             {
                 failures.Add("ultra-quiet (16ms/k=6) failed to match at 0/352.8/384/768 kHz.");
             }
-            // rate-specific uqUrb/uqK (352.8/384 kHz -> 4ms/k=4) must also match
+            // 352.8/384 kHz 8ms x Q3 (K=4/5/6) AND legacy 4ms/k=4 must match ultra-quiet without flagging custom
+            int[] uqHighKs = new int[] { 4, 5, 6 };
+            for (int ki = 0; ki < uqHighKs.Length; ki++)
+            {
+                TuningSnapshot uq384_8 = t.Clone(); uq384_8.UrbMsReq = 8; uq384_8.IirShiftKReq = uqHighKs[ki];
+                if (DriverService.DetectMatchingPreset(uq384_8, 352800) != "ultra-quiet" ||
+                    DriverService.DetectMatchingPreset(uq384_8, 384000) != "ultra-quiet" ||
+                    DriverService.DetectMatchingPreset(uq384_8, 0) != "ultra-quiet")
+                {
+                    failures.Add("ultra-quiet (8ms/k=" + uqHighKs[ki] + ") failed to match at 352.8/384/0 kHz.");
+                }
+                if (DriverService.DetectMatchingPreset(uq384_8, 48000) != string.Empty ||
+                    DriverService.DetectMatchingPreset(uq384_8, 192000) != string.Empty)
+                {
+                    failures.Add("Manual 8ms/k=" + uqHighKs[ki] + " at <=192 kHz should remain custom.");
+                }
+            }
+            TuningSnapshot uq384BadK3 = t.Clone(); uq384BadK3.UrbMsReq = 8; uq384BadK3.IirShiftKReq = 3;
+            TuningSnapshot uq384BadK7 = t.Clone(); uq384BadK7.UrbMsReq = 8; uq384BadK7.IirShiftKReq = 7;
+            if (DriverService.DetectMatchingPreset(uq384BadK3, 384000) != string.Empty ||
+                DriverService.DetectMatchingPreset(uq384BadK7, 384000) != string.Empty)
+            {
+                failures.Add("Manual 8ms with K=3 or K=7 at 384 kHz must remain custom.");
+            }
             TuningSnapshot uq384 = t.Clone(); uq384.UrbMsReq = 4; uq384.IirShiftKReq = 4;
             if (DriverService.DetectMatchingPreset(uq384, 384000) != "ultra-quiet")
             {
-                failures.Add("ultra-quiet (4ms/k=4) failed to match at 384 kHz.");
+                failures.Add("ultra-quiet (legacy 4ms/k=4) failed to match at 384 kHz.");
             }
             // Stopped (0 Hz) after 384/768 kHz ultra-quiet must NOT falsely flag custom or trigger auto-save
             if (DriverService.DetectMatchingPreset(uq384, 0) != "ultra-quiet" ||
@@ -9734,12 +9759,18 @@ namespace NuddcPanel
 
                     DriverStatusSnapshot asio384Snap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
                     asio384Snap.SampleRateHz = 384000;
-                    asio384Snap.Tuning.UrbMsReq = 16; asio384Snap.Tuning.UrbMsEff = 4;
+                    asio384Snap.Tuning.UrbMsReq = 16; asio384Snap.Tuning.UrbMsEff = 8;
                     asio384Snap.Tuning.ClampedFlags = "UrbMs|IirShiftK";
+                    mwFresh.ApplyStatusToUi(asio384Snap);
+                    if (mwFresh.CurrentTuneStatusPillText != "384 kHz再生時は転送間隔が自動で8msに調整中")
+                    {
+                        failures.Add("384kHz ASIO 8ms clamp pill mismatch: " + mwFresh.CurrentTuneStatusPillText);
+                    }
+                    asio384Snap.Tuning.UrbMsEff = 4;
                     mwFresh.ApplyStatusToUi(asio384Snap);
                     if (mwFresh.CurrentTuneStatusPillText != "384 kHz再生時は転送間隔が自動で4msに調整中")
                     {
-                        failures.Add("384kHz ASIO clamp pill mismatch: " + mwFresh.CurrentTuneStatusPillText);
+                        failures.Add("384kHz ASIO legacy 4ms clamp pill mismatch: " + mwFresh.CurrentTuneStatusPillText);
                     }
 
                     DriverStatusSnapshot zcClampSnap = BuildSyntheticHybridSnapshot(ctlExe, "WASAPI", true);
@@ -10376,10 +10407,10 @@ namespace NuddcPanel
             snap.CustomDriverResponding = true;
             snap.Pnp.FoundPresent = true;
             snap.Pnp.Service = "nuddc_drv";
-            snap.Pnp.DriverVersion = "1.2.5.0";
+            snap.Pnp.DriverVersion = "1.2.6.0";
             snap.Pnp.DriverDate = "12-31-2026";
             snap.Pnp.InfPath = "oem23.inf";
-            snap.PackagedDriverVersion = "1.2.5.0";
+            snap.PackagedDriverVersion = "1.2.6.0";
             snap.Pnp.EnableWasapiChild = 1;
             snap.Pnp.KsChildPresent = ksAttached;
             snap.Pnp.KsChildProblemCode = 0U;
@@ -10743,7 +10774,7 @@ namespace NuddcPanel
             s.NoMmcssDedicatedCore = true;
             DriverStatusSnapshot carried = new DriverStatusSnapshot();
             DriverService.CarryForwardLiveTickContext(s, carried);
-            if (carried.PackagedDriverVersion != "1.2.5.0")
+            if (carried.PackagedDriverVersion != "1.2.6.0")
             {
                 failures.Add("CarryForwardLiveTickContext failed to preserve PackagedDriverVersion (got '" + carried.PackagedDriverVersion + "').");
             }
@@ -11006,31 +11037,31 @@ namespace NuddcPanel
                 {
                     failures.Add("8192 ASIO buffer normalization or combo selection failed (got '" + mw.SelectedAsioBufferComboValue + "').");
                 }
-                if (DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/31/2026,9.9.9.9\r\nDriverVer = 12/31/2026,1.2.5.0 ; comment\r\n") != "1.2.5.0" ||
+                if (DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/31/2026,9.9.9.9\r\nDriverVer = 12/31/2026,1.2.6.0 ; comment\r\n") != "1.2.6.0" ||
                     DriverService.ParseInfDriverVersion("[Version]\r\nDriverVersion = 12/31/2026,9.9.9.9\r\n") != string.Empty ||
-                    !DriverService.IsNewerDriverVersion("1.2.4.0", "1.2.5.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.5.0", "1.2.5.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.6.0", "1.2.5.0") ||
-                    DriverService.IsNewerDriverVersion("1.2.5", "1.2.5.0") ||
-                    DriverService.IsNewerDriverVersion("1.10.0.0", "1.2.5.0") ||
-                    !DriverService.IsNewerDriverVersion("1.2.5.0", "1.10.0.0") ||
-                    mw.CurrentHeaderVersionText != "v1.2.5.0")
+                    !DriverService.IsNewerDriverVersion("1.2.5.0", "1.2.6.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.6.0", "1.2.6.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.7.0", "1.2.6.0") ||
+                    DriverService.IsNewerDriverVersion("1.2.6", "1.2.6.0") ||
+                    DriverService.IsNewerDriverVersion("1.10.0.0", "1.2.6.0") ||
+                    !DriverService.IsNewerDriverVersion("1.2.6.0", "1.10.0.0") ||
+                    mw.CurrentHeaderVersionText != "v1.2.6.0")
                 {
                     failures.Add("Header version badge / ParseInfDriverVersion / IsNewerDriverVersion check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.4.0";
+                snap.Pnp.DriverVersion = "1.2.5.0";
                 mw.ApplyStatusToUi(snap);
-                if (mw.CurrentHeaderVersionText != "v1.2.4.0 (最新 v1.2.5.0)")
+                if (mw.CurrentHeaderVersionText != "v1.2.5.0 (最新 v1.2.6.0)")
                 {
                     failures.Add("Header version badge update-available check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.6.0";
+                snap.Pnp.DriverVersion = "1.2.7.0";
                 mw.ApplyStatusToUi(snap);
-                if (mw.CurrentHeaderVersionText != "v1.2.6.0")
+                if (mw.CurrentHeaderVersionText != "v1.2.7.0")
                 {
                     failures.Add("Header version badge newer-live-than-pkg check failed (got '" + mw.CurrentHeaderVersionText + "').");
                 }
-                snap.Pnp.DriverVersion = "1.2.5.0";
+                snap.Pnp.DriverVersion = "1.2.6.0";
                 mw.ApplyStatusToUi(snap);
 
                 // Verify quiet-mode DiagnosticsWindow snapshot strip (zero timers, shows SHM 64b-SG / Pool<4GB)
@@ -11053,14 +11084,14 @@ namespace NuddcPanel
                     string fakeHybridInf = System.IO.Path.Combine(tempCtlRoot, "drivers", "hybrid", "nuddc_hybrid.inf");
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(fakeHybridCtl));
                     File.WriteAllText(fakeHybridCtl, "dummy", Encoding.ASCII);
-                    File.WriteAllText(fakeHybridInf, "[Version]\r\nDriverVer = 12/31/2026,1.2.5.0\r\n", Encoding.ASCII);
+                    File.WriteAllText(fakeHybridInf, "[Version]\r\nDriverVer = 12/31/2026,1.2.6.0\r\n", Encoding.ASCII);
                     string resolvedCtl = PathResolver.FindCtlExe(tempCtlRoot);
                     if (!string.Equals(resolvedCtl, fakeHybridCtl, StringComparison.OrdinalIgnoreCase))
                     {
                         failures.Add("PathResolver.FindCtlExe did not prefer repo drivers\\hybrid over Program Files (got '" + resolvedCtl + "').");
                     }
                     string pkgVer = DriverService.ReadPackagedDriverVersion(tempCtlRoot);
-                    if (pkgVer != "1.2.5.0")
+                    if (pkgVer != "1.2.6.0")
                     {
                         failures.Add("DriverService.ReadPackagedDriverVersion failed on drivers\\hybrid\\nuddc_hybrid.inf (got '" + pkgVer + "').");
                     }

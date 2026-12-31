@@ -17,6 +17,14 @@
 
 namespace nuddc::asio {
 
+#if defined(_MSC_VER) && !defined(_DEBUG)
+// Optimize cold COM/init/createBuffers/controlPanel paths for size so VirtualLock'd DLL
+// .text spans minimum physical pages (<= 12 pg Locked PE on x86); hot getSamplePosition()
+// and outputReady() explicitly switch to optimize("t", on).
+#pragma optimize("t", off)
+#pragma optimize("s", on)
+#endif
+
 namespace {
 
 constexpr ASIOInt32 kDriverVersion       = 0x00010201;
@@ -135,21 +143,6 @@ uint32_t ReadPreferredBufferRegRaw() noexcept
 uint32_t GetPreferredBufferSizeForRate(uint32_t rateHz) noexcept
 {
     return ResolvePreferredBufferFramesForRate(ReadPreferredBufferRegRaw(), rateHz);
-}
-
-constexpr uint32_t GetDefaultUrbMsForRate(uint32_t rateHz) noexcept
-{
-    return (rateHz >= 705600U) ? 1U : ((rateHz >= 352800U) ? 4U : 16U);
-}
-
-constexpr uint32_t ClampAsioUrbMsForRate(uint32_t requestedUrbMs, uint32_t rateHz) noexcept
-{
-    uint32_t u = requestedUrbMs;
-    if (u != 1U && u != 2U && u != 4U && u != 8U && u != 16U) {
-        u = GetDefaultUrbMsForRate(rateHz);
-    }
-    const uint32_t maxUrb = (rateHz >= 705600U) ? 1U : ((rateHz >= 352800U) ? 4U : 16U);
-    return (u > maxUrb) ? maxUrb : u;
 }
 
 const wchar_t* FindLastBackslashW(const wchar_t* s) noexcept
@@ -441,16 +434,6 @@ bool ResolveControlPanelExePath(wchar_t* outPath, size_t outCap) noexcept
 
     outPath[0] = L'\0';
     return false;
-}
-
-constexpr uint32_t ClampAsioQueueCountForRate(uint32_t requestedQueue, uint32_t rateHz) noexcept
-{
-    uint32_t q = requestedQueue;
-    if (q < NUDDC_MIN_QUEUE_COUNT || q > NUDDC_MAX_QUEUE_COUNT) {
-        q = 3U;
-    }
-    const uint32_t maxQueue = (rateHz >= 352800U) ? 4U : 6U;
-    return (q > maxQueue) ? maxQueue : q;
 }
 
 constexpr bool IsPowerOfTwo(uint32_t x) noexcept
@@ -1701,8 +1684,9 @@ void NuddcAsioDriver::ApplyStatsTuningToCache(const NUDDC_STATS_OUT& stats,
                                               uint32_t* outUrbMs,
                                               uint32_t* outQueueCount) noexcept
 {
-    const uint32_t urbMs = ClampAsioUrbMsForRate(stats.CurrentTuning.UrbMs, sampleRateHz);
-    const uint32_t queue = ClampAsioQueueCountForRate(stats.CurrentTuning.UrbQueueCount, sampleRateHz);
+    uint32_t urbMs = 0U;
+    uint32_t queue = 0U;
+    ResolveAsioUrbAndQueueFromStats(stats, sampleRateHz, urbMs, queue);
     const uint32_t batch = NUDDC_ASIO_BATCH_CODE_TO_MULT(
         NUDDC_EXT_GET_BATCH_CODE(stats.CurrentTuning.ExtFlags));
     m_cachedUrbMs.store(urbMs, std::memory_order_relaxed);
@@ -1730,7 +1714,7 @@ bool NuddcAsioDriver::SyncCachedTuningFromStats(uint32_t sampleRateHz,
         const uint32_t urbMs = ClampAsioUrbMsForRate(
             m_cachedUrbMs.load(std::memory_order_relaxed), sampleRateHz);
         const uint32_t queue = ClampAsioQueueCountForRate(
-            m_cachedQueueCount.load(std::memory_order_relaxed), sampleRateHz);
+            m_cachedQueueCount.load(std::memory_order_relaxed), sampleRateHz, urbMs);
         m_cachedUrbMs.store(urbMs, std::memory_order_relaxed);
         m_cachedQueueCount.store(queue, std::memory_order_relaxed);
         if (outUrbMs != nullptr) {
@@ -1752,10 +1736,9 @@ void NuddcAsioDriver::SyncCachedTuningFromShmOrStats(uint32_t sampleRateHz,
         const uint32_t shmUrb    = ShmLoadAcquire32(&m_shmHeader->Consumer.ActiveUrbMs);
         const uint32_t shmQueue  = ShmLoadAcquire32(&m_shmHeader->Consumer.ActiveQueueCount);
         const uint32_t shmPacked = ShmLoadAcquire32(&m_shmHeader->Consumer.RequestedSimdMode);
-        if (shmUrb >= NUDDC_MIN_URB_MS && shmUrb <= NUDDC_MAX_URB_MS &&
-            shmQueue >= NUDDC_MIN_QUEUE_COUNT && shmQueue <= NUDDC_MAX_QUEUE_COUNT) {
-            const uint32_t urbMs = ClampAsioUrbMsForRate(shmUrb, sampleRateHz);
-            const uint32_t queue = ClampAsioQueueCountForRate(shmQueue, sampleRateHz);
+        uint32_t urbMs = 0U;
+        uint32_t queue = 0U;
+        if (ResolveAsioUrbAndQueueFromShm(shmUrb, shmQueue, urbMs, queue)) {
             m_cachedUrbMs.store(urbMs, std::memory_order_relaxed);
             m_cachedQueueCount.store(queue, std::memory_order_relaxed);
             m_cachedBatchMult.store(
@@ -1894,7 +1877,7 @@ void NuddcAsioDriver::ResolveEffectiveAsioUrbAndQueue(uint32_t sampleRateHz,
                                                       uint32_t* outRingCap) const noexcept
 {
     uint32_t urbMs      = ClampAsioUrbMsForRate(m_cachedUrbMs.load(std::memory_order_relaxed), sampleRateHz);
-    uint32_t queueCount = ClampAsioQueueCountForRate(m_cachedQueueCount.load(std::memory_order_relaxed), sampleRateHz);
+    uint32_t queueCount = ClampAsioQueueCountForRate(m_cachedQueueCount.load(std::memory_order_relaxed), sampleRateHz, urbMs);
     uint32_t batchMult  = NormalizeAsioBatchMultiplier(m_cachedBatchMult.load(std::memory_order_relaxed));
     uint32_t ringCap    = NUDDC_RING_CAPACITY_FRAMES;
     bool     gotFromShm = false;
@@ -1922,9 +1905,8 @@ void NuddcAsioDriver::ResolveEffectiveAsioUrbAndQueue(uint32_t sampleRateHz,
     if (!gotFromShm) {
         NUDDC_STATS_OUT stats{};
         if (QueryStatsBestEffortLocked(stats)) {
-            urbMs      = ClampAsioUrbMsForRate(stats.CurrentTuning.UrbMs, sampleRateHz);
-            queueCount = ClampAsioQueueCountForRate(stats.CurrentTuning.UrbQueueCount, sampleRateHz);
-            batchMult  = NUDDC_ASIO_BATCH_CODE_TO_MULT(
+            ResolveAsioUrbAndQueueFromStats(stats, sampleRateHz, urbMs, queueCount);
+            batchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(
                 NUDDC_EXT_GET_BATCH_CODE(stats.CurrentTuning.ExtFlags));
         }
     }
@@ -2021,7 +2003,7 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
 
     // Initialize default sample rate and ASIO-unclamped tuning cache from live device stats.
     uint32_t initialRateHz = 44100U;
-    m_cachedUrbMs.store(GetDefaultUrbMsForRate(44100U), std::memory_order_relaxed);
+    m_cachedUrbMs.store(GetDefaultAsioUrbMsForRate(44100U), std::memory_order_relaxed);
     m_cachedQueueCount.store(3U, std::memory_order_relaxed);
     m_cachedBatchMult.store(1U, std::memory_order_relaxed);
 
@@ -2129,7 +2111,7 @@ ASIOError NuddcAsioDriver::start()
     //    (0 extra GET_STATS syscall on fresh createBuffers() -> start()); fall back to GET_STATS
     //    only if SHM fields are uninitialized.
     uint32_t effectiveUrbMs      = ClampAsioUrbMsForRate(m_cachedUrbMs.load(std::memory_order_relaxed), rateHz);
-    uint32_t effectiveQueueCount = ClampAsioQueueCountForRate(m_cachedQueueCount.load(std::memory_order_relaxed), rateHz);
+    uint32_t effectiveQueueCount = ClampAsioQueueCountForRate(m_cachedQueueCount.load(std::memory_order_relaxed), rateHz, effectiveUrbMs);
     if (!statsFresh) {
         SyncCachedTuningFromShmOrStats(rateHz, false, &effectiveUrbMs, &effectiveQueueCount);
     }
@@ -2178,13 +2160,12 @@ ASIOError NuddcAsioDriver::start()
                                       reqSimd);
         }
         if (prefillFrames > 0U) {
-            WriteInterleavedToRing(initInterleaveFn,
-                                   m_ringBase,
-                                   m_ringCapacityFrames,
-                                   static_cast<uint64_t>(leadingSilence),
-                                   m_channelBuffers[0][1],
-                                   m_channelBuffers[1][1],
-                                   prefillFrames);
+            // leadingSilence + prefillFrames == prerollFrames <= m_ringCapacityFrames / 2
+            // (strictly non-wrapping; direct kernel call avoids duplicating WriteInterleavedToRing in .text$01hot).
+            initInterleaveFn(m_ringBase + static_cast<size_t>(leadingSilence) * 2U,
+                             m_channelBuffers[0][1],
+                             m_channelBuffers[1][1],
+                             prefillFrames);
         }
     } else {
         WriteSilenceToRingForMode(m_ringBase,

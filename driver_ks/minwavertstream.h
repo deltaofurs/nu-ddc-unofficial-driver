@@ -168,6 +168,7 @@ private:
     ULONG             m_ValidBitsPerSample;
     KSSTATE           m_State;
     BOOLEAN           m_SuspendedForPower;
+    BOOLEAN           m_RunFailedSinceStop;
     BOOLEAN           m_RegisteredWithAdapter;
 
     /* Local SpinLock-protected copy of registered WaveRT events for D0-resume failure wakeup */

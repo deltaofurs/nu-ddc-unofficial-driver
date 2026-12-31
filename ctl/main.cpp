@@ -14,9 +14,10 @@ namespace {
 
 using namespace nuddc;
 
-constexpr char    kCtlVersionStr[]   = "1.2.5.0";
+constexpr char    kCtlVersionStr[]   = "1.2.6.0";
 constexpr wchar_t kRegSubKey[]       = L"Software\\NuddcUnofficial";
 constexpr wchar_t kRegPrefBufValue[] = L"PreferredBufferFrames";
+constexpr wchar_t kRegNoMmcssValue[] = L"NoMmcssDedicatedCore";
 constexpr wchar_t kAsioClsidRegKey[] = L"SOFTWARE\\Classes\\CLSID\\" NUDDC_ASIO_CLSID_STR L"\\InprocServer32";
 
 inline bool Eq(const char* a, const char* b) noexcept {
@@ -39,9 +40,12 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
     return FALSE;
 }
 
-bool ReadPreferredBufferFrames(bool& outExists, uint32_t& outFrames, std::string& outError) {
+bool ReadHkcuDwordValue(const wchar_t* valueName,
+                        bool& outExists,
+                        uint32_t& outVal,
+                        std::string& outError) {
     outExists = false;
-    outFrames = 0U;
+    outVal    = 0U;
     outError.clear();
 
     HKEY hKey = nullptr;
@@ -61,11 +65,11 @@ bool ReadPreferredBufferFrames(bool& outExists, uint32_t& outFrames, std::string
     }
 
     DWORD valueType = 0;
-    DWORD data = 0;
-    DWORD dataSize = sizeof(data);
+    DWORD data      = 0;
+    DWORD dataSize  = sizeof(data);
     const LONG queryRes = RegQueryValueExW(
         hKey,
-        kRegPrefBufValue,
+        valueName,
         nullptr,
         &valueType,
         reinterpret_cast<LPBYTE>(&data),
@@ -76,18 +80,22 @@ bool ReadPreferredBufferFrames(bool& outExists, uint32_t& outFrames, std::string
         return true;
     }
     if (queryRes != ERROR_SUCCESS) {
-        outError = "RegQueryValueExW(PreferredBufferFrames) failed: " +
+        outError = "RegQueryValueExW(" + WideToUtf8(valueName) + ") failed: " +
                    NuddcClient::FormatWin32Error(static_cast<DWORD>(queryRes));
         return false;
     }
     if (valueType != REG_DWORD || dataSize != sizeof(DWORD)) {
-        outError = "Registry value PreferredBufferFrames is not a REG_DWORD.";
+        outError = "Registry value " + WideToUtf8(valueName) + " is not a REG_DWORD.";
         return false;
     }
 
     outExists = true;
-    outFrames = static_cast<uint32_t>(data);
+    outVal    = static_cast<uint32_t>(data);
     return true;
+}
+
+bool ReadPreferredBufferFrames(bool& outExists, uint32_t& outFrames, std::string& outError) {
+    return ReadHkcuDwordValue(kRegPrefBufValue, outExists, outFrames, outError);
 }
 
 bool WritePreferredBufferFrames(uint32_t frames, std::string& outError) {
@@ -148,7 +156,7 @@ void PrintUsage() {
         "      --watch acquires a crash-safe FileObject TelemetryLease (auto-releases on exit).\n"
         "  tune [options]\n"
         "      Live-update driver tuning without stopping playback:\n"
-        "        --urb 1|2|4|8|16              Isoch OUT URB length (ms; 16ms <=192kHz)\n"
+        "        --urb 1|2|4|8|16              Isoch OUT URB length (ms; 16ms <=192kHz, 8ms 352.8/384kHz)\n"
         "        --queue 2..6                  In-flight OUT URB queue count\n"
         "        --zerocopy 0|1                0=Copy DmaBuf, 1=True Zero-Copy Partial-MDL\n"
         "        --fb-urb 0|4|8|16             Feedback IN URB ms (0=auto: 16ms <=384kHz)\n"
@@ -498,16 +506,38 @@ void PrintStatsSnapshot(const NUDDC_STATS_OUT& s,
             } else {
                 std::snprintf(activeCpuStr, sizeof(activeCpuStr), "CPU #%u", liveAsio->ActiveAsioCpuIndex);
             }
+            const bool noMmcssActive = (liveAsio->Flags & NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE) != 0U;
             std::printf(
-                "  ASIO Runtime   : %s (target %s) | Buf=%u fr | RingCap=%u fr | LowWater=%u fr | Blocks=%llu\n",
+                "  ASIO Runtime   : %s (target %s, %s) | Buf=%u fr | RingCap=%u fr | LowWater=%u fr | Blocks=%llu\n",
                 activeCpuStr,
                 targetCpuStr,
+                noMmcssActive ? "NO-MMCSS" : "MMCSS",
                 liveAsio->AsioBufferFrames,
                 liveAsio->RingCapacityFrames,
                 liveAsio->NotifyThresholdFrames,
                 static_cast<unsigned long long>(liveAsio->ProducerBlocksDone));
         } else {
             std::printf("  ASIO Runtime   : idle (SHM unmapped; target %s)\n", targetCpuStr);
+        }
+        {
+            bool nmExists = false;
+            uint32_t nmVal = 0U;
+            std::string nmErr;
+            if (ReadHkcuDwordValue(kRegNoMmcssValue, nmExists, nmVal, nmErr)) {
+                const bool optInOn    = nmExists && (nmVal == 1U);
+                const bool optInBad   = nmExists && (nmVal > 1U);
+                const char* liveSched =
+                    ((liveAsio->Flags & NUDDC_ASIO_INFO_FLAG_SHM_MAPPED) != 0U)
+                        ? (((liveAsio->Flags & NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE) != 0U)
+                               ? "NO-MMCSS"
+                               : "MMCSS")
+                        : "idle";
+                std::printf("  ASIO Scheduler : live=%s | HKCU NoMmcssDedicatedCore=%u (%s)\n",
+                            liveSched,
+                            nmExists ? nmVal : 0U,
+                            optInOn ? "opt-in ON"
+                                    : (optInBad ? "OFF - invalid value; requires 1" : "OFF"));
+            }
         }
     }
 
@@ -940,28 +970,34 @@ bool ReadRegDwordFromKey(HKEY hKey, const wchar_t* valueName, DWORD& outVal) {
     return true;
 }
 
-bool ReadRegBinaryFromKey(HKEY hKey,
-                          const wchar_t* valueName,
-                          std::vector<uint8_t>& outBuf) {
-    outBuf.clear();
+bool QueryRegBinaryU64Open(HKEY hKey, const wchar_t* valueName, uint64_t& outVal) {
+    outVal = 0ULL;
     if (hKey == nullptr) {
         return false;
     }
+    uint8_t buf[64]{};
     DWORD type = 0;
-    DWORD cb = 0;
-    LONG rc = RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &cb);
-    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb == 0U || cb > 64U) {
+    DWORD cb = static_cast<DWORD>(sizeof(buf));
+    const LONG rc = RegQueryValueExW(hKey, valueName, nullptr, &type, buf, &cb);
+    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb == 0U || cb > sizeof(buf)) {
         return false;
     }
-    outBuf.assign(cb, 0U);
-    rc = RegQueryValueExW(hKey, valueName, nullptr, &type, outBuf.data(), &cb);
-    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb == 0U) {
-        outBuf.clear();
-        return false;
+    const size_t nBytes = (cb < 8U) ? static_cast<size_t>(cb) : 8U;
+    for (size_t b = 0U; b < nBytes; ++b) {
+        outVal |= (static_cast<uint64_t>(buf[b]) << (b * 8U));
     }
-    outBuf.resize(cb);
     return true;
 }
+
+struct DiagEmitter {
+    uint32_t warnCount = 0U;
+    uint32_t errCount  = 0U;
+
+    void Ok(const char* msg) const { std::printf("[OK]   %s\n", msg); }
+    void Info(const char* msg) const { std::printf("[INFO] %s\n", msg); }
+    void Warn(const char* msg) { ++warnCount; std::printf("[WARN] %s\n", msg); }
+    void Fail(const char* msg) { ++errCount; std::printf("[ERR]  %s\n", msg); }
+};
 
 std::wstring ResolveAsioInstallDir() {
     std::wstring regDir;
@@ -1047,20 +1083,11 @@ int PrintDiagReport(uint32_t deviceIndex,
                     const NUDDC_ASIO_INFO_OUT& asioInfo,
                     DWORD asioInfoWinErr,
                     const std::string& asioInfoErr) {
-    uint32_t warnCount = 0;
-    uint32_t errCount = 0;
-
-    auto ok = [&](const char* msg) {
-        std::printf("[OK]   %s\n", msg);
-    };
-    auto warn = [&](const char* msg) {
-        ++warnCount;
-        std::printf("[WARN] %s\n", msg);
-    };
-    auto fail = [&](const char* msg) {
-        ++errCount;
-        std::printf("[ERR]  %s\n", msg);
-    };
+    DiagEmitter emit{};
+    auto ok   = [&](const char* msg) { emit.Ok(msg); };
+    auto info = [&](const char* msg) { emit.Info(msg); };
+    auto warn = [&](const char* msg) { emit.Warn(msg); };
+    auto fail = [&](const char* msg) { emit.Fail(msg); };
 
     char lineBuf[512]{};
 
@@ -1246,21 +1273,14 @@ int PrintDiagReport(uint32_t deviceIndex,
                 affKey += L"\\Device Parameters\\Interrupt Management\\Affinity Policy";
                 DWORD devPolicy = 0U;
                 bool hasDevPolicy = false;
-                std::vector<uint8_t> affMaskBytes;
+                uint64_t affMask = 0ULL;
                 bool hasAffMask = false;
                 HKEY hAffKey = nullptr;
                 if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, affKey.c_str(), 0,
                                   KEY_QUERY_VALUE, &hAffKey) == ERROR_SUCCESS) {
                     hasDevPolicy = ReadRegDwordFromKey(hAffKey, L"DevicePolicy", devPolicy);
-                    hasAffMask   = ReadRegBinaryFromKey(hAffKey, L"AssignmentSetOverride", affMaskBytes);
+                    hasAffMask   = QueryRegBinaryU64Open(hAffKey, L"AssignmentSetOverride", affMask);
                     RegCloseKey(hAffKey);
-                }
-                uint64_t affMask = 0ULL;
-                if (hasAffMask) {
-                    const size_t nBytes = (affMaskBytes.size() < 8U) ? affMaskBytes.size() : 8U;
-                    for (size_t b = 0; b < nBytes; ++b) {
-                        affMask |= (static_cast<uint64_t>(affMaskBytes[b]) << (b * 8U));
-                    }
                 }
                 char affDesc[64]{};
                 if (hasDevPolicy && devPolicy == 4U && hasAffMask) {
@@ -1611,11 +1631,13 @@ int PrintDiagReport(uint32_t deviceIndex,
                     (targetAsioCpu != NUDDC_CPU_UNCHANGED) &&
                     (asioInfo.ActiveAsioCpuIndex != NUDDC_CPU_UNCHANGED) &&
                     (asioInfo.ActiveAsioCpuIndex != targetAsioCpu);
+                const bool noMmcssActive = (asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE) != 0U;
                 std::snprintf(lineBuf, sizeof(lineBuf),
-                              "ASIO Runtime (IOCTL 0x808): %s | Worker=%s (target %s) | Buf=%u fr | RingCap=%u fr | LowWater=%u fr.",
+                              "ASIO Runtime (IOCTL 0x808): %s | Worker=%s (target %s) | Sched=%s | Buf=%u fr | RingCap=%u fr | LowWater=%u fr.",
                               activeOwner ? "ACTIVE_OWNER" : "SHM_MAPPED",
                               workerCpuStr,
                               targetStr,
+                              noMmcssActive ? "NO-MMCSS" : "MMCSS",
                               asioInfo.AsioBufferFrames,
                               asioInfo.RingCapacityFrames,
                               asioInfo.NotifyThresholdFrames);
@@ -1636,7 +1658,7 @@ int PrintDiagReport(uint32_t deviceIndex,
     if (telemDiag.isWarn) {
         warn(telemDiag.message.c_str());
     } else if (telemDiag.isInfo) {
-        std::printf("[INFO] %s\n", telemDiag.message.c_str());
+        info(telemDiag.message.c_str());
     }
 
     if (!diagEffFull) {
@@ -1679,60 +1701,16 @@ int PrintDiagReport(uint32_t deviceIndex,
     }
 
     /* 6. Tuning clamps & debug EP0 check */
-    if (t.ClampedFlags != 0U) {
-        const std::string clampStr = ClampedFlagsToString(t.ClampedFlags);
-        const uint32_t waveRtExpectedMask =
-            NUDDC_CLAMP_WAVERT_BUFFER | NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT |
-            NUDDC_CLAMP_PREROLL_MS | NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY | NUDDC_CLAMP_FB_URB_MS;
-        const uint32_t featureAutoMask =
-            NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY | NUDDC_CLAMP_FB_URB_MS;
-        const uint32_t highRateExpectedMask =
-            waveRtExpectedMask | NUDDC_CLAMP_IIR_SHIFT_K;
-        const bool isIdleWaveRtClamp =
-            (stats.StreamOwner == NUDDC_OWNER_NONE &&
-             stats.StreamState != NUDDC_STATE_RUNNING &&
-             (t.ClampedFlags & NUDDC_CLAMP_WAVERT_BUFFER) != 0U &&
-             (t.ClampedFlags & ~waveRtExpectedMask) == 0U);
-        const bool isExpectedWaveRtClamp =
-            isIdleWaveRtClamp ||
-            (stats.StreamOwner == NUDDC_OWNER_WASAPI &&
-             ((t.ClampedFlags & (NUDDC_CLAMP_WAVERT_BUFFER | NUDDC_CLAMP_PREROLL_MS | NUDDC_CLAMP_ZERO_COPY | NUDDC_CLAMP_PACING_MODE)) != 0U) &&
-             (t.ClampedFlags & ~waveRtExpectedMask) == 0U &&
-             ((t.ClampedFlags & NUDDC_CLAMP_WAVERT_BUFFER) != 0U ||
-              (t.ClampedFlags & (NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT)) == 0U));
-        const bool isHighRateAutoClamp =
-            (stats.SampleRateHz >= 352800U) &&
-            ((t.ClampedFlags & ~highRateExpectedMask) == 0U);
-        const bool isFeatureOnlyAutoClamp =
-            ((t.ClampedFlags & ~featureAutoMask) == 0U);
-        const bool isExpectedAutoClamp =
-            isExpectedWaveRtClamp || isHighRateAutoClamp || isFeatureOnlyAutoClamp;
-        const char* clampLabel = "Active tuning clamps";
-        if (isIdleWaveRtClamp) {
-            clampLabel = "WaveRT period auto-clamp (idle)";
-        } else if (isExpectedWaveRtClamp) {
-            clampLabel = "WaveRT period auto-clamp active";
-        } else if (isHighRateAutoClamp) {
-            clampLabel = "High-rate safety auto-clamp active";
-        } else if (isFeatureOnlyAutoClamp) {
-            clampLabel = "Runtime feature auto-clamp active";
-        }
-        std::snprintf(lineBuf, sizeof(lineBuf),
-                      "%s (%s): UrbMs %u->%u, Queue %u->%u, FbUrb %u->%u, IirK %u->%u, Preroll=%ums.",
-                      clampLabel,
-                      clampStr.c_str(),
-                      t.UrbMs, t.EffectiveUrbMs,
-                      t.UrbQueueCount, t.EffectiveQueueCount,
-                      t.FbUrbMs, t.EffectiveFbUrbMs,
-                      t.FeedbackIirShiftK, t.EffectiveIirShiftK,
-                      static_cast<unsigned>(t.RateChangePrerollMs));
-        if (isExpectedAutoClamp) {
-            ok(lineBuf);
+    {
+        const TuningClampsDiagResult clampDiag = ClassifyTuningClampsDiag(
+            stats.StreamOwner, stats.StreamState, stats.SampleRateHz, t);
+        if (clampDiag.isWarn) {
+            warn(clampDiag.message.c_str());
+        } else if (clampDiag.isInfo) {
+            info(clampDiag.message.c_str());
         } else {
-            warn(lineBuf);
+            ok(clampDiag.message.c_str());
         }
-    } else {
-        ok("No tuning parameters clamped.");
     }
 
     if (t.DebugEp0PollMs > 0U || stats.Ep0DebugPollsSent > 0U) {
@@ -1745,7 +1723,7 @@ int PrintDiagReport(uint32_t deviceIndex,
         ok("Streaming EP0 silence verified (DebugEp0PollMs=0, polls=0).");
     }
 
-    /* 7. HKCU Preferred ASIO Buffer check (reuses cached read from Section 5) */
+    /* 7. HKCU Preferred ASIO Buffer & NO-MMCSS opt-in check */
     {
         if (!diagBufReadOk) {
             std::snprintf(lineBuf, sizeof(lineBuf),
@@ -1761,15 +1739,40 @@ int PrintDiagReport(uint32_t deviceIndex,
                 ok(lineBuf);
             }
         }
+
+        bool nmExists = false;
+        uint32_t nmVal = 0U;
+        std::string nmErr;
+        if (!ReadHkcuDwordValue(kRegNoMmcssValue, nmExists, nmVal, nmErr)) {
+            std::snprintf(lineBuf, sizeof(lineBuf),
+                          "HKCU NoMmcssDedicatedCore read failed: %s", nmErr.c_str());
+            warn(lineBuf);
+        } else {
+            const bool optInOn  = nmExists && (nmVal == 1U);
+            const bool optInBad = nmExists && (nmVal > 1U);
+            const char* liveSched =
+                (hasAsioInfo && (asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_SHM_MAPPED) != 0U)
+                    ? (((asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE) != 0U)
+                           ? "NO-MMCSS"
+                           : "MMCSS")
+                    : "idle";
+            std::snprintf(lineBuf, sizeof(lineBuf),
+                          "HKCU NoMmcssDedicatedCore=%u (%s) | Live ASIO Scheduler=%s.",
+                          nmExists ? nmVal : 0U,
+                          optInOn ? "opt-in ON"
+                                  : (optInBad ? "OFF - invalid DWORD; requires 1" : "OFF - default safe MMCSS"),
+                          liveSched);
+            if (optInBad) { warn(lineBuf); } else { ok(lineBuf); }
+        }
     }
 
     std::printf("\nOverall: ");
-    if (errCount > 0U) {
-        std::printf("ERRORS (%u error, %u warning)\n", errCount, warnCount);
+    if (emit.errCount > 0U) {
+        std::printf("ERRORS (%u error, %u warning)\n", emit.errCount, emit.warnCount);
         return 2;
     }
-    if (warnCount > 0U) {
-        std::printf("WARNINGS (%u warning)\n", warnCount);
+    if (emit.warnCount > 0U) {
+        std::printf("WARNINGS (%u warning)\n", emit.warnCount);
         return 0;
     }
     std::printf("HEALTHY (0 errors, 0 warnings)\n");

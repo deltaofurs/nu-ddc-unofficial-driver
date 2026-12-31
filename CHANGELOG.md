@@ -1,9 +1,50 @@
-# Changelog / パッチノート（`v1.0.0.0` → `v1.2.5`）
+# Changelog / パッチノート（`v1.0.0.0` → `v1.2.6`）
 
-WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.5`）までの全更新履歴です。  
+WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.6`）までの全更新履歴です。  
 USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0）であり、XMOS / Thesycon / JLsounds 製ドライバのコードやバイナリは一切含みません。
 
 > `v1.0.0.0` 〜 `v1.1.0.21` は個人開発フェーズの更新履歴、`v1.2.0` 以降が一般公開向け **Public Edition** です。
+
+---
+
+## `v1.2.6`（2026-12-31 — 安定版 / Latest 推奨版）
+
+PCM 専用・常時 100% ビットパーフェクトおよび ABI 構造体互換（`NUDDC_ABI_VERSION = 0x00010000`）を完全維持したまま、**`352.8 / 384 kHz` の `8 ms × Q3` 解禁・共有メモリ（SHM）の単一バースト集約・ASIO ホットコアの追加軽量化**による音質・静粛性改善と、**ASIO／カーネル／WaveRT／GUI／CLI の不具合修正**を実施した最新安定版です。
+
+### 音質・静粛性・同期精度への寄与
+- **`352.8 / 384 kHz` 再生時の USB 転送を `4 ms × Q4` → `8 ms × Q3` へ拡張（割り込み半減・余裕 1.5 倍）**：高レート PCM 再生時の USB 割り込み・DPC 頻度を **250 Hz → 125 Hz（-50%）** へ半減しつつ、インフライト余裕を `16 ms → 24 ms`（**+50%**）へ拡大。静的 DMA スラブも `24 / 28 KiB`（64 KiB 境界未満）に収めたまま、汎用 PC 環境での静粛性と音切れ耐性を同時に引き上げました（`<= 4 ms` 明示指定時は従来どおり `Q4` を維持、`352.8 kHz` の URB 同期時は手動 `ASIO Batch=2x`［`40 ms = 5×8 ms`］で完全整数同期に対応）。
+- **カーネル共有メモリ（SHM）の更新を単一バーストへ集約し、コア間キャッシュ競合を削減**：毎 OUT URB で共有メモリ CL 2 へ 3 回行っていたメタデータ読取をホット領域内の **1 バイト判定（`ShmUrbMetaDirty`）** へ置換し、位置・時刻公開（4-store `TimingSeq`）も `KeMemoryBarrier()` 直前の **単一 CL 2 バースト** へ統合。xHCI DPC コアと ASIO ワーカースレッド間の無駄なキャッシュライン往復（MESI 競合）を削減しました。
+- **ASIO 再生ホットコア（`.text$01hot`）をさらに小型・軽量化**：コールド経路の外出し・サイズ最適化とプリフィル重複排除により、x64 / x86 ともに ASIO 再生ループ中枢を **単一 1 ページ（4 KB）内へさらに圧縮**（`nuddc_asio64.dll` `.text$01hot -192 B`・`RunLoop -10 命令`・`ReadInterpolatedPosition -57 命令`、`nuddc_asio32.dll` `.text$01hot -304 B`・`ReadInterpolatedPosition -91 命令`、全 10 種 `0-SIMD*` カーネル XMM・`memcpy`・`memset` すべて **0** 維持）。
+
+### バグ修正 ＆ 安定性・診断の改善
+- **ASIO DLL が `352.8 / 384 kHz` の転送間隔を強制 `4 ms` へ上書きしていた不具合を修正**：全 7 箇所のキャッシュ・フォールバック処理がカーネル実効値（`8 ms × Q3` および旧 4 ms カーネル互換）をそのまま採用するよう修正し、プリロール・レイテンシ計算のズレを解消しました。
+- **高レート WASAPI 停止後の待機中に設定変更すると旧レートで誤クランプされる不具合を修正**：WASAPI 停止後のアイドル時に `SET_TUNING_LIVE` を行うと停止済み WASAPI のサンプルレートが残って誤制限される問題を解消し、ASIO 未構成時は 44.1 kHz 基準・ASIO 構成済み時は SpinLock 同期済み ASIO レート基準で正しく評価するよう修正しました。
+- **スリープ異常復帰・WASAPI 開始失敗時のハングおよび状態残留を修正**：
+  - 親ドライバ（`nuddc_drv.sys`）で S3 異常復帰（機器消失／UAC2 再初期化失敗）および有効ハンドルでの `StartWaveRtStream` 失敗時に WaveRT 待機スレッドを即座に起床させ、アプリや `audiodg` のハングを防止。
+  - 子ドライバ（`nuddc_ks.sys`）で失敗した `STOP→RUN` 後の `STOP` 遷移時に残存パケット状態・バッファを確実に清掃するよう修正（通常の冗長 `STOP→STOP` 時の事前書込音声保護は維持）。あわせて `m_ResumeFailed` の失敗再試行時保持と `wValidBitsPerSample == 0` の自動正規化を追加しました。
+- **GUI・CLI のプリセット誤判定・診断誤警告・`NO-MMCSS` 実稼働表示を改善**：
+  - GUI コントロールパネルで `352.8 / 384 kHz` の `極限静音`（`8 ms × Q3`・旧互換 `4 ms`）が「カスタム」へ誤転落しないよう修正し、設定ガイド文言を `8 ms × Q3` 仕様へ更新。
+  - `nuddc-ctl diag` で高レート時の正常な安全クランプ（`8 ms Q4→3` 等）を `[INFO]`、`352.8 / 384 kHz` WASAPI の正常クランプを `[OK]` と判定するよう改善し、偽 `[WARN]` を解消（異常クランプや `<= 192 kHz` でのクランプは引き続き `[WARN]`）。
+  - `nuddc-ctl stats` / `diag` に隔離コア限定 `NO-MMCSS` の実稼働状態（`NO-MMCSS` / `MMCSS`・ABI 互換維持）および `HKCU NoMmcssDedicatedCore`（ASIO／GUI と同一の厳密 `REG_DWORD == 1` 判定）の表示を追加しました。
+
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+- **親カーネルドライバ（`driver/` — `stream_logic.h` 新規追加）**：
+  - `driver/pacing_core.h`：`NuddcTuningApplyClamp`（`352.8/384 kHz` `maxUrbMs=8`、`effUrb>=8` で `maxQueue=3`、`<=4` で `maxQueue=4`、`>=705.6 kHz` は `1 ms × Q4` 維持、小数ペーシング／IIR／Crystal Lock 演算は 0 行変更）・`NuddcCalcCompactAsioRingCap`（`>= 352800` `maxUrbMs=8`）を更新（公開版の要求値不変既定 `16 ms / Q3 / K=6` は維持）。
+  - `driver/stream_logic.h` / `driver/stream_engine.c`：`NuddcCalcRatePoolLimits`（`352.8/384 kHz -> maxUrbMs=8, maxSlots=4, maxFbMs=16` でライブ `8ms×Q3 ⇔ 4ms×Q4` 切替保証）＆ `NuddcCalcOutPoolBytes`（`352.8k: 24 KiB`, `384k: 28 KiB <= 64 KiB`）、`NuddcPublishTimingSeq4Store` ＆ `NuddcSyncShmUrbMetaAndClearDirty`（`NUDDC_STREAM_ENGINE +0x15D` 1 B `ShmUrbMetaDirty`・全 7 遷移セット・`NuddcPrepareOutSlotLocked` `KeMemoryBarrier()` 直前収束＋retire/失敗/preroll コールド回収）、`NuddcShouldSignalWaveRtOnD0Resume`（`driver/driver.c`）、`NuddcShouldSignalWaveRtOnStartFail`（`driver/ks_bus.c`）、`NuddcResolveIdleTuningRateHz`（`driver/stream_engine.c`・`driver/shm_ring.c` SpinLock 同期 `FormatConfigured`/`ConfiguredRateHz`）、`NuddcComposeAsioInfoFlags`（IOCTL `0x808` bit 3 → bit 5 転送）を実装。
+  - 実測（`v1.2.5` 対比）：Hot-6 = `6,684 B`（`< 8,192 B`・OUT ホット `5,760 B = 1.41 pg`・FB Hot-3 `+0 B`・`NuddcOutUrbCompletion -32 B / -2 ins`・0 XMM / 0 `lfence` / 0 DIV / 0 `/GS` / 0 ObRef）、`.text = 7 pg`、`PAGE = 9 pg`（SpinLock/RaiseIrql `0`）、`.data = 1,000 B (+0 B)`、PDB `_NUDDC_HOT_RUNTIME = 2,432 B (+0 B)`・`_NUDDC_OUT_URB_SLOT = 192 B (CL0 64 B)`。
+- **WaveRT 子ドライバ（`driver_ks/`）**：
+  - `driver_ks/minwavertstream.{h,cpp}`：`m_RunFailedSinceStop` 追加による失敗 `STOP→RUN` 後 `STOP` 清掃保護（通常 `STOP→STOP` 冪等性維持）および `m_ResumeFailed` 失敗再試行保持。`driver_ks/minwavert.cpp`：`wValidBitsPerSample == 0` 正規化＋`ValidBitsPerSample > 0` ガード。
+  - 実測（`v1.2.5` 対比）：`.text = 3,302 B (+0 B・1 pg)`、Hot-5 全関数 `+0 命令`、`.data = 960 B (+0 B)`、`Volatile = 0`、ドライバ `.text` 0 XMM / 0 DIV / 0 `/GS` / 0 `memset`。
+- **ユーザー空間（`include/`・`asio/`・`ctl/`・`gui/`・`tests/`）**：
+  - `include/nuddc_abi.h`：`NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE (1U << 3)` ＆ `NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE (1U << 5)` 追加（全構造体レイアウト完全不変）。
+  - `asio/`：`ClampAsioUrbMsForRate` / `ClampAsioQueueCountForRate` / `ResolveAsioUrbAndQueueFromShm` / `ResolveAsioUrbAndQueueFromStats` 統一、コールド関数 `/Os` 化（全ホット関数・ステレオ変換カーネルは厳格 `/Ot`・0 行改変）、`ReadInterpolatedPosition` コールド 3 経路外出し、`start()` 非ラップ Buffer B プリフィル直接呼出、`RunLoop` `shm` ポインタ巻き上げ＋`st.baseProdFlags` 単一書込 Dekker 同期。実測：`nuddc_asio64.dll` `.text$01hot = 2,976 B (-192 B, <= 1 pg)`・`RunLoop 250 ins (-10 ins)`、`nuddc_asio32.dll` `.text$01hot = 3,552 B (-304 B, <= 1 pg)`・全 10 種 `0-SIMD*` 違反 0・`Volatile = 0`・x64 `CET = 1`。
+  - `ctl/`：`ClassifyTuningClampsDiag`（`8 ms Q4→3` `[INFO]`・`4 ms Q4→3` `[WARN]`・`352.8/384 kHz` WASAPI `[OK]`）・`ReadHkcuDwordValue`（厳密 `REG_DWORD == 1` 判定・不正値 `[WARN]`）・`QueryRegBinaryU64Open`・`DiagEmitter`・`NO-MMCSS` ライブ可視化を追加。
+  - `gui/NuddcPanel.cs`：`DetectMatchingPreset`・`GuideCatalog` 5 項目・`--self-test`・ドキュメントスクリーンショット（`v1.2.6.0`）を更新。
+- **検証ゲート全通過**：Release（x64/x86/GUI）＆ Debug（x64）0 エラー / 0 警告、WDK PREfast `nuddc_drv` 8 TU・`nuddc_ks` 4 TU とも 0 欠陥、MSVC `/analyze /WX` 0 警告、CTest x64 Release 10 周連続全 PASS（フレーク 0）・x64 Debug 6/6・x86 `test_asio_core` 5/5（42/42）、GUI `--self-test` 全 PASS（100/125/150% DPI 切れ 0・`Threads=11`・`0 WM_SETTEXT`）、`InfVerif 6/6 VALID`・`Inf2Cat 3/3 PASS`・`ApiValidator 2/2 Universal`・静的 CRT 3/3・パス漏洩 0・Pure 7-bit ASCII 0 失敗。
+
+</details>
 
 ---
 

@@ -30,6 +30,7 @@ CMiniportWaveRTStream::CMiniportWaveRTStream(
     , m_ValidBitsPerSample(32UL)
     , m_State(KSSTATE_STOP)
     , m_SuspendedForPower(FALSE)
+    , m_RunFailedSinceStop(FALSE)
     , m_RegisteredWithAdapter(FALSE)
     , m_NotifyEventCount(0UL)
     , m_KernelVa(NULL)
@@ -66,7 +67,8 @@ CMiniportWaveRTStream::~CMiniportWaveRTStream()
             m_Adapter->CloseWaveRtStream(m_StreamHandle);
             m_StreamHandle = NULL;
         }
-        m_SuspendedForPower = FALSE;
+        m_SuspendedForPower  = FALSE;
+        m_RunFailedSinceStop = FALSE;
         m_Adapter->ReleaseStreamLock();
     }
 
@@ -157,6 +159,8 @@ CMiniportWaveRTStream::Init(
     m_SampleRateHz           = SampleRateHz;
     m_FrameStrideBytes       = (ContainerBitsPerSample / 8UL) * NUDDC_CHANNELS;
     m_ValidBitsPerSample     = ValidBitsPerSample;
+    m_RunFailedSinceStop     = FALSE;
+    WriteRelease(&m_ResumeFailed, 0L);
 
     m_Adapter->RegisterActiveStream(this);
     m_RegisteredWithAdapter = TRUE;
@@ -198,12 +202,14 @@ CMiniportWaveRTStream::OnPowerResumeLocked()
                 );
             }
             if (NT_SUCCESS(status)) {
+                m_RunFailedSinceStop = FALSE;
                 WriteRelease(&m_ResumeFailed, 0L);
                 WriteRelease(&m_RunningForPoll, 1L);
             } else {
                 NUDDC_KS_LOG_WARN("D0 resume StartWaveRtStream failed: 0x%08X", status);
                 WriteRelease(&m_RunningForPoll, 0L);
                 WriteRelease(&m_ResumeFailed, 1L);
+                m_RunFailedSinceStop = TRUE;
                 m_State = (status == STATUS_DEVICE_REMOVED) ? KSSTATE_STOP : KSSTATE_PAUSE;
                 /* Wake waiting WaveRT clients immediately so audiodg/apps never hang */
                 ProcessLocalNotifyEvents(TRUE);
@@ -448,7 +454,8 @@ CMiniportWaveRTStream::FreeBufferInternal()
         if (m_State == KSSTATE_RUN) {
             m_State = KSSTATE_STOP;
         }
-        m_SuspendedForPower = FALSE;
+        m_SuspendedForPower  = FALSE;
+        m_RunFailedSinceStop = FALSE;
     }
 
     if (m_DmaMdl != NULL) {
@@ -707,10 +714,6 @@ CMiniportWaveRTStream::SetState(
     NTSTATUS status = STATUS_SUCCESS;
     m_Adapter->AcquireStreamLock();
 
-    if (State <= KSSTATE_RUN) {
-        WriteRelease(&m_ResumeFailed, 0L);
-    }
-
     switch (State) {
     case KSSTATE_RUN:
         if (m_State == KSSTATE_RUN && !m_SuspendedForPower) {
@@ -721,15 +724,18 @@ CMiniportWaveRTStream::SetState(
                     curPos.HardwarePresent != 0U &&
                     curPos.StreamError == 0U &&
                     curPos.IsRunning != 0U) {
+                    WriteRelease(&m_ResumeFailed, 0L);
+                    m_RunFailedSinceStop = FALSE;
                     break;
                 }
             }
         }
         WriteRelease(&m_RunningForPoll, 0L);
         if (m_Adapter->IsDeviceRemoved()) {
-            m_State             = KSSTATE_STOP;
-            m_SuspendedForPower = FALSE;
-            status              = STATUS_DEVICE_REMOVED;
+            m_State              = KSSTATE_STOP;
+            m_SuspendedForPower  = FALSE;
+            m_RunFailedSinceStop = TRUE;
+            status               = STATUS_DEVICE_REMOVED;
             break;
         }
         if (!m_BufferAttached) {
@@ -737,13 +743,16 @@ CMiniportWaveRTStream::SetState(
                 m_State             = KSSTATE_STOP;
                 m_SuspendedForPower = FALSE;
             }
-            status = STATUS_INVALID_DEVICE_STATE;
+            m_RunFailedSinceStop = TRUE;
+            status               = STATUS_INVALID_DEVICE_STATE;
             break;
         }
         if (!m_Adapter->IsInD0()) {
             /* Deferred start until D0 resume */
-            m_State             = KSSTATE_RUN;
-            m_SuspendedForPower = TRUE;
+            WriteRelease(&m_ResumeFailed, 0L);
+            m_RunFailedSinceStop = FALSE;
+            m_State              = KSSTATE_RUN;
+            m_SuspendedForPower  = TRUE;
             break;
         }
         status = m_Adapter->StartWaveRtStream(
@@ -752,19 +761,25 @@ CMiniportWaveRTStream::SetState(
             m_ValidBitsPerSample
         );
         if (NT_SUCCESS(status)) {
-            m_State             = KSSTATE_RUN;
-            m_SuspendedForPower = FALSE;
+            WriteRelease(&m_ResumeFailed, 0L);
+            m_RunFailedSinceStop = FALSE;
+            m_State              = KSSTATE_RUN;
+            m_SuspendedForPower  = FALSE;
             WriteRelease(&m_RunningForPoll, 1L);
-        } else if (m_State == KSSTATE_RUN) {
-            /* Keep KSSTATE_PAUSE (matching OnPowerResumeLocked) so wasNotStopped remains TRUE for a subsequent SetState(KSSTATE_STOP) position/buffer reset. */
-            m_State             = KSSTATE_PAUSE;
-            m_SuspendedForPower = FALSE;
+        } else {
+            m_RunFailedSinceStop = TRUE;
+            if (m_State == KSSTATE_RUN) {
+                /* Keep KSSTATE_PAUSE (matching OnPowerResumeLocked) so shouldReset remains TRUE for a subsequent SetState(KSSTATE_STOP) position/buffer reset. */
+                m_State             = KSSTATE_PAUSE;
+                m_SuspendedForPower = FALSE;
+            }
         }
         break;
 
     case KSSTATE_PAUSE:
     case KSSTATE_ACQUIRE:
         WriteRelease(&m_RunningForPoll, 0L);
+        WriteRelease(&m_ResumeFailed, 0L);
         if (m_State == KSSTATE_RUN) {
             if (!m_SuspendedForPower) {
                 /* Immediately stop URBs & release ActiveStreamOwner = NONE, preserving position */
@@ -778,18 +793,21 @@ CMiniportWaveRTStream::SetState(
     case KSSTATE_STOP: {
         /*
          * Always stop URBs and release ActiveStreamOwner = NONE. Reset positions/packets
-         * and zero stale PCM tail ONLY on a genuine active/paused->STOP transition (never
-         * on redundant STOP->STOP which would wipe pre-filled audio and pre-RUN
-         * SetWritePacket state written between Reset() and Start()).
+         * and zero stale PCM tail on any active/paused->STOP transition OR after a failed
+         * STOP->RUN attempt (m_RunFailedSinceStop), while preserving normal redundant
+         * STOP->STOP idempotency so pre-filled audio and pre-RUN SetWritePacket state
+         * written between Reset() and Start() are never wiped.
          */
-        const BOOLEAN wasNotStopped = (m_State != KSSTATE_STOP) ? TRUE : FALSE;
+        const BOOLEAN shouldReset = (m_State != KSSTATE_STOP || m_RunFailedSinceStop) ? TRUE : FALSE;
         WriteRelease(&m_RunningForPoll, 0L);
-        m_Adapter->StopWaveRtStream(m_StreamHandle, wasNotStopped);
-        if (wasNotStopped && m_KernelVa != NULL && m_AllocBytes > 0) {
+        WriteRelease(&m_ResumeFailed, 0L);
+        m_Adapter->StopWaveRtStream(m_StreamHandle, shouldReset);
+        if (shouldReset && m_KernelVa != NULL && m_AllocBytes > 0) {
             RtlZeroMemory(m_KernelVa, m_AllocBytes);
         }
-        m_SuspendedForPower = FALSE;
-        m_State             = KSSTATE_STOP;
+        m_RunFailedSinceStop = FALSE;
+        m_SuspendedForPower  = FALSE;
+        m_State              = KSSTATE_STOP;
         break;
     }
 

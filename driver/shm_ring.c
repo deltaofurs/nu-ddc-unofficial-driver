@@ -16,6 +16,7 @@
 #include "shm_ring.h"
 #include "uac2_ctrl.h"
 #include "stream_engine.h"
+#include "stream_logic.h"
 
 C_ASSERT((NUDDC_RING_DATA_BYTES % PAGE_SIZE) == 0U && (NUDDC_RING_DATA_BYTES / PAGE_SIZE) == 128U);
 
@@ -113,11 +114,14 @@ NuddcShmCommitLocked(
     KIRQL              oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    DevCtx->Shm.NotifyEvent     = NotifyEvent;
-    DevCtx->Shm.ShmKernelVa     = KernelVa;
-    DevCtx->Shm.ShmDmaMdl       = DmaMdl;
-    DevCtx->Shm.ShmIsContiguous = IsContiguous;
-    DevCtx->Shm.ShmIsBelow4GB   = IsBelow4GB;
+    DevCtx->Shm.NotifyEvent      = NotifyEvent;
+    DevCtx->Shm.ShmKernelVa      = KernelVa;
+    DevCtx->Shm.ShmDmaMdl        = DmaMdl;
+    DevCtx->Shm.ShmIsContiguous  = IsContiguous;
+    DevCtx->Shm.ShmIsBelow4GB    = IsBelow4GB;
+    DevCtx->Shm.FormatConfigured = FALSE;
+    DevCtx->Shm.ConfiguredRateHz = 0U;
+    hot->Engine.ShmUrbMetaDirty  = 1U;
     NuddcPublishTuningToShmLocked(DevCtx, TRUE);
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
@@ -140,8 +144,10 @@ NuddcShmDetachLocked(
     DevCtx->Shm.ShmKernelVa     = NULL;
     DevCtx->Shm.ShmDmaMdl       = NULL;
     DevCtx->Shm.NotifyEvent     = NULL;
-    DevCtx->Shm.ShmIsContiguous = FALSE;
-    DevCtx->Shm.ShmIsBelow4GB   = FALSE;
+    DevCtx->Shm.ShmIsContiguous  = FALSE;
+    DevCtx->Shm.ShmIsBelow4GB    = FALSE;
+    DevCtx->Shm.FormatConfigured = FALSE;
+    DevCtx->Shm.ConfiguredRateHz = 0U;
     if (ClearEngineFormat) {
         eng->SampleRateHz        = 0U;
         eng->FormatTag           = NUDDC_FMT_NONE;
@@ -554,7 +560,6 @@ NuddcShmResetRingIndices(
 {
     PNUDDC_STREAM_ENGINE eng = &DevCtx->Hot->Engine;
     NUDDC_SHM_HEADER*    hdr = (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa;
-    LONG                 seq;
 
     PAGED_CODE();
 
@@ -568,16 +573,8 @@ NuddcShmResetRingIndices(
 
     /* Kernel-private PresentedFrames & TimingSeq seqlock reset (write-only into Page 0) */
     eng->PresentedFrames = 0ULL;
-    seq = eng->TimingSeq;
-    if ((seq & 1L) != 0L) {
-        seq++;
-    }
-    WriteNoFence((volatile LONG*)&hdr->Consumer.TimingSeq, seq + 1L);
-    _ReadWriteBarrier();
-    WriteNoFence64((volatile LONG64*)&hdr->Consumer.PresentedFrames, 0LL);
-    WriteNoFence64((volatile LONG64*)&hdr->Consumer.LastDpcQpcTicks, 0LL);
-    eng->TimingSeq = seq + 2L;
-    WriteRelease((volatile LONG*)&hdr->Consumer.TimingSeq, eng->TimingSeq);
+    eng->ShmUrbMetaDirty = 1U;
+    NuddcPublishTimingSeq4Store(hdr, &eng->TimingSeq, 0ULL, 0ULL);
 
     WriteRelease((volatile LONG*)&hdr->Consumer.XrunCount, 0L);
 

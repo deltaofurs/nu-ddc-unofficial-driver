@@ -146,6 +146,7 @@
     <ClInclude Include="uac2_desc.h" />
     <ClInclude Include="uac2_ctrl.h" />
     <ClInclude Include="pacing_core.h" />
+    <ClInclude Include="stream_logic.h" />
     <ClInclude Include="shm_ring.h" />
     <ClInclude Include="ks_bus.h" />
     <ClInclude Include="stream_engine.h" />

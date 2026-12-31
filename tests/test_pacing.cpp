@@ -16,6 +16,7 @@
  */
 
 #include "pacing_core.h"
+#include "stream_logic.h"
 #include "test_framework.h"
 
 #include <algorithm>
@@ -668,8 +669,9 @@ NUDDC_TEST(RateAdaptiveAutoClampingAndNewDefaults) {
 
     /*
      * 352.8 kHz and 384 kHz FIFO safety clamps (invariant requested defaults 16/6,
-     * dynamically clamped to EffectiveUrbMs <= 4, Queue <= 4, UltraPure k2 <= 5 / Legacy k <= 3):
-     *   UrbMs <= 4 (12 KB / 32 pkts, 250 Hz IRQ), Queue <= 4,
+     * dynamically clamped to EffectiveUrbMs <= 8, Queue <= 3 at 8ms / <= 4 at <=4ms,
+     * UltraPure k2 <= 5 / Legacy k <= 3):
+     *   UrbMs <= 8 (24/28 KB / 64 pkts, 125 Hz IRQ), Queue <= 3 at 8ms (<= 4 at <= 4ms),
      *   FbUrbMs <= 16 (auto -> 16, 62.5 Hz Sparse FB),
      *   UltraPure k2 <= 5 / Legacy k <= 3.
      */
@@ -680,14 +682,14 @@ NUDDC_TEST(RateAdaptiveAutoClampingAndNewDefaults) {
         NUDDC_EXPECT_EQ(t.UrbQueueCount, 3U);
         NUDDC_EXPECT_EQ(t.FeedbackIirShiftK, 6U);
         NUDDC_EXPECT_EQ(t.FeedbackCaptureFrames, 4U);
-        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
         NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
         NUDDC_EXPECT_EQ(t.EffectiveIirShiftK, 5U);
         NUDDC_EXPECT_EQ(t.FbUrbMs, NUDDC_FB_URB_MS_AUTO);
         NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 16U);
         NUDDC_EXPECT_EQ(t.ClampedFlags, NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_IIR_SHIFT_K);
 
-        /* UltraPure mode clamp ceiling: UrbMs 16 -> 4, Queue <= 4, k2 <= 5, FbUrbMs 16 unclamped */
+        /* UltraPure mode clamp ceiling: UrbMs 16 -> 8, Queue 6 -> 3 at 8ms, k2 <= 5, FbUrbMs 16 unclamped */
         t.UrbMs = 16U;
         t.UrbQueueCount = 6U;
         t.FeedbackFilterMode = NUDDC_FB_FILTER_ULTRAPURE_2;
@@ -698,21 +700,41 @@ NUDDC_TEST(RateAdaptiveAutoClampingAndNewDefaults) {
         NUDDC_EXPECT_EQ(t.UrbQueueCount, 6U);
         NUDDC_EXPECT_EQ(t.FeedbackIirShiftK, 7U);
         NUDDC_EXPECT_EQ(t.FbUrbMs, 16U);
-        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
-        NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 4U);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
+        NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
         NUDDC_EXPECT_EQ(t.EffectiveIirShiftK, 5U);
         NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 16U);
         NUDDC_EXPECT_EQ(t.ClampedFlags,
                         NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT |
                         NUDDC_CLAMP_IIR_SHIFT_K);
 
-        /* UltraPure unclamped boundary: Urb=4, Queue=4, k2=5, FbUrb=16 */
+        /* UltraPure unclamped 8ms x Q3 boundary */
+        t.UrbMs = 8U;
+        t.UrbQueueCount = 3U;
+        t.FeedbackIirShiftK = 5U;
+        t.FbUrbMs = 16U;
+        NuddcTuningApplyClamp(&t, r);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
+        NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
+        NUDDC_EXPECT_EQ(t.EffectiveIirShiftK, 5U);
+        NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 16U);
+        NUDDC_EXPECT_EQ(t.ClampedFlags, 0U);
+
+        /* 8ms with Q4 clamps Queue 4 -> 3 */
+        t.UrbQueueCount = 4U;
+        NuddcTuningApplyClamp(&t, r);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
+        NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
+        NUDDC_EXPECT_EQ(t.ClampedFlags, NUDDC_CLAMP_QUEUE_COUNT);
+
+        /* UltraPure unclamped <= 4ms x Q4 boundary */
         t.UrbMs = 4U;
         t.UrbQueueCount = 4U;
         t.FeedbackIirShiftK = 5U;
         t.FbUrbMs = 16U;
         NuddcTuningApplyClamp(&t, r);
         NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
+        NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 4U);
         NUDDC_EXPECT_EQ(t.EffectiveIirShiftK, 5U);
         NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 16U);
         NUDDC_EXPECT_EQ(t.ClampedFlags, 0U);
@@ -943,20 +965,26 @@ NUDDC_TEST(WasapiWaveRtDynamicInFlightClamping) {
     NUDDC_EXPECT_EQ(t.ClampedFlags, 0U);
 
     /*
-     * 4. 384 kHz Exclusive 65 ms (24960 frames, notif=2 -> period=32 ms, maxSafe=24 ms):
+     * 4. 384 kHz Exclusive 65 ms (24960 frames, notif=2 -> period=32.5 ms):
      *    Invariant defaults (requested 16ms x 3, K=6, Preroll=40ms) clamp only on 384 kHz rate limits
-     *    (Effective 4ms x 3, K=5, Preroll=40ms); requesting 4ms x 3, K=5 runs completely unclamped.
+     *    (Effective 8ms x 3 = 32ms <= 32.5ms, K=5, Preroll=40ms); requesting 8ms/4ms x 3, K=5 runs unclamped.
      */
     NuddcTuningInitDefaults(&t, 384000U);
     NuddcTuningApplyClampForWasapi(&t, 384000U, 24960U, 2U);
-    NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
+    NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
     NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
     NUDDC_EXPECT_EQ(t.EffectiveIirShiftK, 5U);
     NUDDC_EXPECT_EQ(t.RateChangePrerollMs, static_cast<uint16_t>(40U));
     NUDDC_EXPECT_EQ(t.ClampedFlags, NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_IIR_SHIFT_K);
 
-    t.UrbMs = 4U;
+    t.UrbMs = 8U;
     t.FeedbackIirShiftK = 5U;
+    NuddcTuningApplyClampForWasapi(&t, 384000U, 24960U, 2U);
+    NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
+    NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
+    NUDDC_EXPECT_EQ(t.ClampedFlags, 0U);
+
+    t.UrbMs = 4U;
     NuddcTuningApplyClampForWasapi(&t, 384000U, 24960U, 2U);
     NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
     NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
@@ -965,7 +993,7 @@ NUDDC_TEST(WasapiWaveRtDynamicInFlightClamping) {
     t.UrbMs = 16U;
     t.UrbQueueCount = 3U;
     NuddcTuningApplyClampForWasapi(&t, 384000U, 24960U, 2U);
-    NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
+    NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
     NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
     NUDDC_EXPECT_EQ(t.ClampedFlags, NUDDC_CLAMP_URB_MS);
 
@@ -2882,11 +2910,15 @@ NUDDC_TEST(V18CompactAsioRingLiveBatchHeadroom) {
     const uint32_t rates[] = { 44100U, 48000U, 88200U, 96000U, 176400U, 192000U, 352800U, 384000U };
     const uint32_t largeBufs[] = { 2048U, 3072U, 3528U, 4096U, 6144U, 7056U, 8192U };
 
-    /* 1. 1024-frame Auto buffer @ 44.1/48/352.8/384 kHz gets 32768 (64 pages < 96 L1 dTLB entries) */
+    /* 1. 1024-frame Auto buffer @ 44.1/48 kHz gets 32768; 352.8k (<=512 -> 32768, >=1024 -> 65536) & 384k (<=256 -> 32768, >=512 -> 65536) */
     NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(44100U,  1024U, 1U), 32768U);
     NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(48000U,  1024U, 1U), 32768U);
-    NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(352800U, 1024U, 1U), 32768U);
-    NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(384000U, 1024U, 1U), 32768U);
+    NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(352800U,  256U, 1U), 32768U);
+    NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(384000U,  256U, 1U), 32768U);
+    NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(352800U,  512U, 1U), 32768U);
+    NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(384000U,  512U, 1U), 65536U);
+    NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(352800U, 1024U, 1U), 65536U);
+    NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(384000U, 1024U, 1U), 65536U);
     NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(44100U,  1024U, 1U),
                     NuddcCalcCompactAsioRingCap(44100U,  1024U, 8U));
     NUDDC_EXPECT_EQ(NuddcCalcCompactAsioRingCap(48000U,  1024U, 1U),
@@ -3199,7 +3231,7 @@ NUDDC_TEST(H8ClampBitsAndLiveEffectiveReporting) {
 
     t.UrbMs = 16U;
     NuddcTuningApplyClamp(&t, 384000U);
-    NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
+    NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
     NUDDC_EXPECT_NE((t.ClampedFlags & NUDDC_CLAMP_PACING_MODE), 0U);
     NUDDC_EXPECT_NE((t.ClampedFlags & NUDDC_CLAMP_URB_MS), 0U);
 
@@ -3468,7 +3500,7 @@ NUDDC_TEST(PersistedTuningV1OutOfRangeNormalizationAndWasapi3msFloor) {
         NUDDC_TUNING_PARAMS dst{};
         uint16_t dstPreroll = 0U;
         NUDDC_EXPECT_EQ(NuddcTuningUnpackPersistedV1(&crafted, sizeof(crafted), 384000U, &dst, &dstPreroll), 1);
-        NUDDC_EXPECT_EQ(dst.EffectiveUrbMs, 4U);
+        NUDDC_EXPECT_EQ(dst.EffectiveUrbMs, 8U);
         NUDDC_EXPECT_EQ(dst.EffectiveQueueCount, 2U);
         NUDDC_EXPECT_EQ(dst.PacingMode, static_cast<uint32_t>(NUDDC_PACING_DELTA_SIGMA_1ST));
         NUDDC_EXPECT_EQ(dst.FeedbackCaptureFrames, 1U);
@@ -3860,7 +3892,7 @@ NUDDC_TEST(V123_A2_ExactFrameDomainWasapiClampDualPoolAndContinuousPreroll) {
         const uint32_t bufFrames = (r * 100U) / 1000U;
         NuddcTuningInitDefaults(&t, r);
         NuddcTuningApplyClampForWasapiEx(&t, r, bufFrames, 2U, 0U);
-        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
         NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
         NUDDC_EXPECT_EQ((t.ClampedFlags & NUDDC_CLAMP_WAVERT_BUFFER), 0U);
     }
@@ -3968,9 +4000,9 @@ NUDDC_TEST(V123_A2_ExactFrameDomainWasapiClampDualPoolAndContinuousPreroll) {
     NUDDC_EXPECT_EQ(poolUrb, 1U);
     NUDDC_EXPECT_EQ(poolSlots, 2U);
 
-    /* 384 kHz 48 ms Excl: OutMaxUrbMs=4, OutSlots=4 */
-    queryPoolLimits(384000U, 18432U, 2U, 0U, 4U, 4U, &poolUrb, &poolSlots);
-    NUDDC_EXPECT_EQ(poolUrb, 4U);
+    /* 384 kHz 48 ms Excl: OutMaxUrbMs=8, OutSlots=4 */
+    queryPoolLimits(384000U, 18432U, 2U, 0U, 8U, 4U, &poolUrb, &poolSlots);
+    NUDDC_EXPECT_EQ(poolUrb, 8U);
     NUDDC_EXPECT_EQ(poolSlots, 4U);
 
     /*
@@ -4013,6 +4045,140 @@ NUDDC_TEST(V123_A2_ExactFrameDomainWasapiClampDualPoolAndContinuousPreroll) {
     NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(48000U, 0U, 2U, 0U, 2U, 3U), 0);
     NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(48000U, 480U, 2U, 0U, 0U, 3U), 0);
     NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(48000U, 480U, 2U, 0U, 2U, 0U), 0);
+}
+
+NUDDC_TEST(V127_TrackA8msQ3PoolGeometryReliabilityAndCl2Seqlock) {
+    /* 1. NuddcCalcRatePoolLimits & NuddcCalcOutPoolBytes (352.8/384k 8ms x Q3, <= 64 KiB slab) */
+    {
+        uint32_t maxU = 0U, maxS = 0U, maxFb = 0U;
+        NuddcCalcRatePoolLimits(192000U, &maxU, &maxS, &maxFb);
+        NUDDC_EXPECT_EQ(maxU, 16U);
+        NUDDC_EXPECT_EQ(maxS, 6U);
+        NUDDC_EXPECT_EQ(maxFb, 16U);
+
+        NuddcCalcRatePoolLimits(352800U, &maxU, &maxS, &maxFb);
+        NUDDC_EXPECT_EQ(maxU, 8U);
+        NUDDC_EXPECT_EQ(maxS, 4U); /* 4 slots guarantee live 8ms x Q3 <-> 4ms x Q4 */
+        NUDDC_EXPECT_EQ(maxFb, 16U);
+
+        NuddcCalcRatePoolLimits(384000U, &maxU, &maxS, &maxFb);
+        NUDDC_EXPECT_EQ(maxU, 8U);
+        NUDDC_EXPECT_EQ(maxS, 4U);
+        NUDDC_EXPECT_EQ(maxFb, 16U);
+
+        NuddcCalcRatePoolLimits(705600U, &maxU, &maxS, &maxFb);
+        NUDDC_EXPECT_EQ(maxU, 1U);
+        NUDDC_EXPECT_EQ(maxS, 4U);
+        NUDDC_EXPECT_EQ(maxFb, 4U);
+
+        const uint32_t bytes352 = NuddcCalcOutPoolBytes(352800U, 8U, 776U);
+        const uint32_t bytes384 = NuddcCalcOutPoolBytes(384000U, 8U, 776U);
+        const uint32_t bytes192 = NuddcCalcOutPoolBytes(192000U, 16U, 776U);
+        const uint32_t bytes768 = NuddcCalcOutPoolBytes(768000U, 1U, 776U);
+        NUDDC_EXPECT_EQ(bytes352, 24576U); /* 24 KiB <= 64 KiB */
+        NUDDC_EXPECT_EQ(bytes384, 28672U); /* 28 KiB <= 64 KiB */
+        NUDDC_EXPECT_EQ(bytes192, 28672U);
+        NUDDC_EXPECT_EQ(bytes768, 8192U);
+        NUDDC_EXPECT_LE(bytes352, 65536U);
+        NUDDC_EXPECT_LE(bytes384, 65536U);
+        NUDDC_EXPECT_EQ((bytes352 % 4096U), 0U);
+        NUDDC_EXPECT_EQ((bytes384 % 4096U), 0U);
+        /* Fallback defaults on 0 / bogus maxPkt */
+        NUDDC_EXPECT_EQ(NuddcCalcOutPoolBytes(0U, 16U, 0U), 28672U);
+        NUDDC_EXPECT_EQ(NuddcCalcOutPoolBytes(44100U, 0U, 9999U), 4096U);
+    }
+
+    /* 2. D0Entry S3 abnormal resume & StartWaveRtStream failure wakeup predicates */
+    {
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 0, 1), 1); /* HW gone on resume */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 1, 0), 1); /* UAC2 re-init failed */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 1, 1), 0); /* healthy resume */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(0, 1, 0, 0), 0); /* initial boot D0 */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 0, 0, 0), 0); /* no open WaveRT */
+
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(1, 0), 1); /* valid handle failed -> wake */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(1, 1), 0); /* succeeded -> no wake */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(0, 0), 0); /* invalid handle -> no spurious wake */
+    }
+
+    /* 3. Idle SET_TUNING_LIVE rate resolution avoids stale stopped high-rate WASAPI clamp */
+    {
+        /* Active owners use engine SampleRateHz */
+        NUDDC_EXPECT_EQ(NuddcResolveIdleTuningRateHz(NUDDC_OWNER_ASIO, 384000U, 1, 48000U), 384000U);
+        NUDDC_EXPECT_EQ(NuddcResolveIdleTuningRateHz(NUDDC_OWNER_WASAPI, 352800U, 1, 48000U), 352800U);
+        NUDDC_EXPECT_EQ(NuddcResolveIdleTuningRateHz(NUDDC_OWNER_WASAPI, 0U, 0, 0U), 44100U);
+
+        /* Idle after 384k WASAPI stopped with NO ASIO format configured -> 44100 (NOT 384000!) */
+        NUDDC_EXPECT_EQ(NuddcResolveIdleTuningRateHz(NUDDC_OWNER_NONE, 384000U, 0, 0U), 44100U);
+        /* Idle after 384k WASAPI stopped while ASIO configured @ 192k -> 192000 (NOT 384000!) */
+        NUDDC_EXPECT_EQ(NuddcResolveIdleTuningRateHz(NUDDC_OWNER_NONE, 384000U, 1, 192000U), 192000U);
+        /* Idle with FormatConfigured=1 but ConfiguredRateHz=0 -> safe fallback 44100 */
+        NUDDC_EXPECT_EQ(NuddcResolveIdleTuningRateHz(NUDDC_OWNER_NONE, 384000U, 1, 0U), 44100U);
+    }
+
+    /* 4. Cold IOCTL 0x808 NO_MMCSS_ACTIVE bit 3 -> bit 5 forwarding */
+    {
+        const uint32_t unmapped = NuddcComposeAsioInfoFlags(0, 48000U, 1024U, NUDDC_OWNER_ASIO, NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE);
+        NUDDC_EXPECT_EQ(unmapped, 0U);
+
+        const uint32_t withNoMmcss = NuddcComposeAsioInfoFlags(
+            1, 48000U, 1024U, NUDDC_OWNER_ASIO,
+            NUDDC_PROD_FLAG_PRIMED | NUDDC_PROD_FLAG_WAITING | NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE);
+        NUDDC_EXPECT_EQ(
+            withNoMmcss,
+            NUDDC_ASIO_INFO_FLAG_SHM_MAPPED |
+            NUDDC_ASIO_INFO_FLAG_FORMAT_READY |
+            NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER |
+            NUDDC_ASIO_INFO_FLAG_PRIMED |
+            NUDDC_ASIO_INFO_FLAG_WAITING |
+            NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE);
+
+        const uint32_t stdMmcss = NuddcComposeAsioInfoFlags(
+            1, 48000U, 1024U, NUDDC_OWNER_ASIO, NUDDC_PROD_FLAG_PRIMED);
+        NUDDC_EXPECT_EQ((stdMmcss & NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE), 0U);
+        NUDDC_EXPECT_NE((stdMmcss & NUDDC_ASIO_INFO_FLAG_PRIMED), 0U);
+    }
+
+    /* 5. NuddcPublishTimingSeq4Store 4-store seqlock & NuddcSyncShmUrbMetaAndClearDirty */
+    {
+        alignas(64) NUDDC_SHM_HEADER shm{};
+        uint32_t tSeq = 0U;
+
+        NuddcPublishTimingSeq4Store(&shm, &tSeq, 1000ULL, 12345678ULL);
+        NUDDC_EXPECT_EQ(tSeq, 2U);
+        NUDDC_EXPECT_EQ(shm.Consumer.TimingSeq, 2U);
+        NUDDC_EXPECT_EQ(shm.Consumer.PresentedFrames, 1000ULL);
+        NUDDC_EXPECT_EQ(shm.Consumer.LastDpcQpcTicks, 12345678ULL);
+
+        NuddcPublishTimingSeq4Store(&shm, &tSeq, 2000ULL, 22345678ULL);
+        NUDDC_EXPECT_EQ(tSeq, 4U);
+        NUDDC_EXPECT_EQ(shm.Consumer.TimingSeq, 4U);
+        NUDDC_EXPECT_EQ(shm.Consumer.PresentedFrames, 2000ULL);
+        NUDDC_EXPECT_EQ(shm.Consumer.LastDpcQpcTicks, 22345678ULL);
+
+        /* Odd tSeq self-heals to next even sequence number */
+        tSeq = 5U;
+        NuddcPublishTimingSeq4Store(&shm, &tSeq, 3000ULL, 32345678ULL);
+        NUDDC_EXPECT_EQ(tSeq, 8U);
+        NUDDC_EXPECT_EQ(shm.Consumer.TimingSeq, 8U);
+        NUDDC_EXPECT_EQ(shm.Consumer.PresentedFrames, 3000ULL);
+
+        /* ShmUrbMetaDirty refresh & clear */
+        uint8_t dirty = 1U;
+        NuddcSyncShmUrbMetaAndClearDirty(&shm, 8U, 3U, 42U, &dirty);
+        NUDDC_EXPECT_EQ(dirty, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(shm.Consumer.ActiveUrbMs, 8U);
+        NUDDC_EXPECT_EQ(shm.Consumer.ActiveQueueCount, 3U);
+        NUDDC_EXPECT_EQ(shm.Consumer.ActiveTuningGen, 42U);
+
+        /* Re-arming dirty bit propagates subsequent transition (e.g. 8msxQ3 -> 4msxQ4) */
+        dirty = 1U;
+        NuddcSyncShmUrbMetaAndClearDirty(&shm, 4U, 4U, 43U, &dirty);
+        NUDDC_EXPECT_EQ(dirty, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(shm.Consumer.ActiveUrbMs, 4U);
+        NUDDC_EXPECT_EQ(shm.Consumer.ActiveQueueCount, 4U);
+        NUDDC_EXPECT_EQ(shm.Consumer.ActiveTuningGen, 43U);
+    }
 }
 
 NUDDC_TEST_MAIN("test_pacing")

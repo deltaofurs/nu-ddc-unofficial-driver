@@ -333,6 +333,74 @@ constexpr bool ShouldRequestResetOnPrefBufRegChange(uint32_t prevRegValue,
     return outNewRecommended != currentBufFrames;
 }
 
+constexpr uint32_t GetDefaultAsioUrbMsForRate(uint32_t rateHz) noexcept
+{
+    return (rateHz >= 705600U) ? 1U : ((rateHz >= 352800U) ? 8U : 16U);
+}
+
+constexpr uint32_t ClampAsioUrbMsForRate(uint32_t requestedUrbMs, uint32_t rateHz) noexcept
+{
+    uint32_t u = requestedUrbMs;
+    if (u != 1U && u != 2U && u != 4U && u != 8U && u != 16U) {
+        u = GetDefaultAsioUrbMsForRate(rateHz);
+    }
+    const uint32_t maxUrb = (rateHz >= 705600U) ? 1U : ((rateHz >= 352800U) ? 8U : 16U);
+    return (u > maxUrb) ? maxUrb : u;
+}
+
+constexpr uint32_t ClampAsioQueueCountForRate(uint32_t requestedQueue,
+                                              uint32_t rateHz,
+                                              uint32_t effectiveUrbMs = 0U) noexcept
+{
+    uint32_t q = requestedQueue;
+    if (q < NUDDC_MIN_QUEUE_COUNT || q > NUDDC_MAX_QUEUE_COUNT) {
+        q = 3U;
+    }
+    const uint32_t maxQueue = (rateHz >= 705600U)
+        ? 4U
+        : ((rateHz >= 352800U) ? ((effectiveUrbMs >= 8U) ? 3U : 4U) : 6U);
+    return (q > maxQueue) ? maxQueue : q;
+}
+
+constexpr bool ResolveAsioUrbAndQueueFromShm(uint32_t shmUrb,
+                                             uint32_t shmQueue,
+                                             uint32_t& outUrbMs,
+                                             uint32_t& outQueueCount) noexcept
+{
+    if (shmUrb >= NUDDC_MIN_URB_MS && shmUrb <= NUDDC_MAX_URB_MS &&
+        shmQueue >= NUDDC_MIN_QUEUE_COUNT && shmQueue <= NUDDC_MAX_QUEUE_COUNT) {
+        outUrbMs      = shmUrb;
+        outQueueCount = shmQueue;
+        return true;
+    }
+    return false;
+}
+
+constexpr void ResolveAsioUrbAndQueueFromStats(const NUDDC_STATS_OUT& stats,
+                                               uint32_t sampleRateHz,
+                                               uint32_t& outUrbMs,
+                                               uint32_t& outQueueCount) noexcept
+{
+    const bool trustKernelEff =
+        (stats.StreamOwner != NUDDC_OWNER_WASAPI) &&
+        (stats.SampleRateHz == sampleRateHz) &&
+        ((stats.CurrentTuning.ClampedFlags & NUDDC_CLAMP_WAVERT_BUFFER) == 0U) &&
+        (stats.CurrentTuning.EffectiveUrbMs >= NUDDC_MIN_URB_MS &&
+         stats.CurrentTuning.EffectiveUrbMs <= NUDDC_MAX_URB_MS) &&
+        (stats.CurrentTuning.EffectiveQueueCount >= NUDDC_MIN_QUEUE_COUNT &&
+         stats.CurrentTuning.EffectiveQueueCount <= NUDDC_MAX_QUEUE_COUNT);
+
+    if (trustKernelEff) {
+        outUrbMs      = stats.CurrentTuning.EffectiveUrbMs;
+        outQueueCount = stats.CurrentTuning.EffectiveQueueCount;
+        return;
+    }
+
+    const uint32_t urbMs = ClampAsioUrbMsForRate(stats.CurrentTuning.UrbMs, sampleRateHz);
+    outUrbMs             = urbMs;
+    outQueueCount        = ClampAsioQueueCountForRate(stats.CurrentTuning.UrbQueueCount, sampleRateHz, urbMs);
+}
+
 constexpr uint32_t NormalizeAsioBatchMultiplier(uint32_t batchMultiplier) noexcept
 {
     if (batchMultiplier >= 8U) {
@@ -1027,6 +1095,7 @@ public:
         uint32_t effBatchMult            = 1U;
         uint32_t lastNotifyThreshold     = 0U;
         uint32_t blockMs                 = 20U;
+        uint32_t baseProdFlags           = NUDDC_PROD_FLAG_PRIMED;
         uint64_t lastPrefBufPollTick     = 0ULL;
     };
 
@@ -1044,6 +1113,11 @@ public:
 
 private:
     static DWORD WINAPI ThreadEntryProc(LPVOID param) noexcept;
+    __declspec(noinline) uint64_t ResolveQpcFreqCold(const NUDDC_SHM_HEADER* shmHeader) const noexcept;
+    __declspec(noinline) TimingSnapshot ReadNullShmPositionCold(uint64_t qpcFreq) const noexcept;
+    __declspec(noinline) static void ReadLegacyTimingSnapshotCold(NUDDC_SHM_HEADER* shmHeader,
+                                                                  uint64_t& outPresented,
+                                                                  uint64_t& outDpcQpc) noexcept;
     __declspec(noinline) void InitRunLoopCold(uint32_t initReqCpu,
                                               uint32_t initTargetCpu,
                                               bool postMmcssApplied,

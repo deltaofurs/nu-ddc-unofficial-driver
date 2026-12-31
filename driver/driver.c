@@ -13,6 +13,7 @@
 #include "shm_ring.h"
 #include "ks_bus.h"
 #include "stream_engine.h"
+#include "stream_logic.h"
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
@@ -214,6 +215,7 @@ NuddcEvtDeviceAdd(
     hot->Engine.EffectiveTelemFull      = (hot->Engine.ActiveTuning.TelemetryMode == NUDDC_TELEM_FULL) ? 1U : 0U;
     hot->Engine.ActiveRateSlot          = -1;
     hot->Engine.LastOutEndedWithSilence = 1U;
+    hot->Engine.ShmUrbMetaDirty         = 1U;
     hot->Engine.ActiveRingCapFrames     = NUDDC_RING_CAPACITY_FRAMES;
     hot->Engine.ActiveRingMask          = NUDDC_RING_MASK;
 
@@ -445,8 +447,10 @@ NuddcEvtDeviceD0Entry(
 
     {
         NTSTATUS initStatus = STATUS_SUCCESS;
+        BOOLEAN  isResume   = (devCtx->HasEnteredD0Once && PreviousState != WdfPowerDeviceD3Final)
+                            ? TRUE : FALSE;
 
-        if (devCtx->HasEnteredD0Once && PreviousState != WdfPowerDeviceD3Final) {
+        if (isResume) {
             NuddcInvalidatePpmCacheLocked(devCtx);
             if (ReadAcquire(&devCtx->HardwarePresent) != 0) {
                 NUDDC_LOG_INFO("D0Entry resume from state %d: re-normalizing UAC2 controls",
@@ -492,6 +496,15 @@ NuddcEvtDeviceD0Entry(
             if (devCtx->Shm.NotifyEvent != NULL) {
                 KeSetEvent(devCtx->Shm.NotifyEvent, IO_NO_INCREMENT, FALSE);
             }
+        }
+
+        /* Wake blocked WaveRT threads on abnormal S3 resume (missing HW or failed UAC2 re-init) */
+        if (NuddcShouldSignalWaveRtOnD0Resume(
+                isResume ? 1 : 0,
+                devCtx->Ks.StreamOpen ? 1 : 0,
+                (ReadAcquire(&devCtx->HardwarePresent) != 0) ? 1 : 0,
+                NT_SUCCESS(initStatus) ? 1 : 0) != 0) {
+            NuddcKsSignalAllNotifyEvents(devCtx);
         }
     }
 

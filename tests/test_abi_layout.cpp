@@ -136,6 +136,7 @@ NUDDC_TEST(ShmRingGeometryAndFlags) {
     NUDDC_EXPECT_EQ(NUDDC_PROD_FLAG_PRIMED, (1U << 0));
     NUDDC_EXPECT_EQ(NUDDC_PROD_FLAG_MUTE_REQUEST, (1U << 1));
     NUDDC_EXPECT_EQ(NUDDC_PROD_FLAG_WAITING, (1U << 2));
+    NUDDC_EXPECT_EQ(NUDDC_PROD_FLAG_NO_MMCSS_ACTIVE, (1U << 3));
     NUDDC_EXPECT_EQ(NUDDC_SET_FORMAT_FLAG_COMPACT_RING, (1U << 0));
 
     /* Feature, owner, clamp, DMA, ExtFlags, and mode enum constants */
@@ -331,6 +332,7 @@ NUDDC_TEST(IoctlPayloadOffsets) {
     NUDDC_EXPECT_EQ(NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER, (1U << 2));
     NUDDC_EXPECT_EQ(NUDDC_ASIO_INFO_FLAG_PRIMED, (1U << 3));
     NUDDC_EXPECT_EQ(NUDDC_ASIO_INFO_FLAG_WAITING, (1U << 4));
+    NUDDC_EXPECT_EQ(NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE, (1U << 5));
 
     /* NUDDC_STATS_OUT (232B, 8-byte aligned; StreamOwner promoted at offset 12) */
     NUDDC_EXPECT_EQ(offsetof(NUDDC_STATS_OUT, StreamState), static_cast<size_t>(0));
