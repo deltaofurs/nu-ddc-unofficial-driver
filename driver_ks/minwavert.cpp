@@ -175,10 +175,10 @@ CMiniportWaveRT::CMiniportWaveRT(
     , m_SupportedRatesMask(0UL)
 {
     PAGED_CODE();
-    RtlZeroMemory(m_HostDataRanges, sizeof(m_HostDataRanges));
-    RtlZeroMemory(m_HostDataRangePtrs, sizeof(m_HostDataRangePtrs));
-    RtlZeroMemory(m_PinDescriptors, sizeof(m_PinDescriptors));
-    RtlZeroMemory(&m_FilterDescriptor, sizeof(m_FilterDescriptor));
+    NuddcKsZeroMemScalar(m_HostDataRanges, sizeof(m_HostDataRanges));
+    NuddcKsZeroMemScalar(m_HostDataRangePtrs, sizeof(m_HostDataRangePtrs));
+    NuddcKsZeroMemScalar(m_PinDescriptors, sizeof(m_PinDescriptors));
+    NuddcKsZeroMemScalar(&m_FilterDescriptor, sizeof(m_FilterDescriptor));
 }
 
 CMiniportWaveRT::~CMiniportWaveRT()
@@ -229,7 +229,7 @@ CMiniportWaveRT::FillWaveFormatExtensible(
 )
 {
     PAGED_CODE();
-    RtlZeroMemory(OutFormat, sizeof(*OutFormat));
+    NuddcKsZeroMemScalar(OutFormat, sizeof(*OutFormat));
 
     const ULONG containerBits =
         (ContainerBitsPerSample == 16UL || ContainerBitsPerSample == 24UL)
@@ -274,7 +274,7 @@ CMiniportWaveRT::BuildDynamicDescriptors()
         }
 
         KSDATARANGE_AUDIO* dr = &m_HostDataRanges[hostDataRangeCount];
-        RtlZeroMemory(dr, sizeof(*dr));
+        NuddcKsZeroMemScalar(dr, sizeof(*dr));
         dr->DataRange.FormatSize   = sizeof(KSDATARANGE_AUDIO);
         dr->DataRange.Flags        = KSDATARANGE_ATTRIBUTES;
         dr->DataRange.MajorFormat  = KSDATAFORMAT_TYPE_AUDIO;
@@ -292,7 +292,7 @@ CMiniportWaveRT::BuildDynamicDescriptors()
         ++hostDataRangeCount;
     }
 
-    RtlZeroMemory(m_PinDescriptors, sizeof(m_PinDescriptors));
+    NuddcKsZeroMemScalar(m_PinDescriptors, sizeof(m_PinDescriptors));
 
     /* Pin 0: Host render sink pin (MaxGlobal=1, single active WASAPI WaveRT pin) */
     m_PinDescriptors[NUDDC_WAVE_PIN_HOST_SINK].MaxGlobalInstanceCount          = 1UL;
@@ -310,7 +310,7 @@ CMiniportWaveRT::BuildDynamicDescriptors()
     m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.Communication   = KSPIN_COMMUNICATION_NONE;
     m_PinDescriptors[NUDDC_WAVE_PIN_BRIDGE_OUT].KsPinDescriptor.Category        = &KSCATEGORY_AUDIO;
 
-    RtlZeroMemory(&m_FilterDescriptor, sizeof(m_FilterDescriptor));
+    NuddcKsZeroMemScalar(&m_FilterDescriptor, sizeof(m_FilterDescriptor));
     m_FilterDescriptor.AutomationTable = &g_WaveFilterAutomation;
     m_FilterDescriptor.PinSize         = sizeof(PCPIN_DESCRIPTOR);
     m_FilterDescriptor.PinCount        = ARRAYSIZE(m_PinDescriptors);
@@ -394,7 +394,7 @@ CMiniportWaveRT::GetDeviceDescription(
 
     /* SYSVAD-aligned virtual WaveRT DMA description so HAL IoGetDmaAdapter succeeds
      * cleanly on x64 Windows when static child PDO exposes no PCI bus interface. */
-    RtlZeroMemory(DeviceDescription, sizeof(*DeviceDescription));
+    NuddcKsZeroMemScalar(DeviceDescription, sizeof(*DeviceDescription));
     DeviceDescription->Version           = DEVICE_DESCRIPTION_VERSION;
     DeviceDescription->Master            = TRUE;
     DeviceDescription->ScatterGather     = TRUE;

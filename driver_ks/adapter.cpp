@@ -100,10 +100,51 @@ operator delete(
 }
 
 /* =========================================================================
- * Shared KS BasicSupport property helper
+ * Shared PAGE scalar zero-fill & KS BasicSupport property helpers
  * ========================================================================= */
 
 #pragma code_seg("PAGE")
+
+/*
+ * Pure scalar PAGE-resident zero-fill using volatile stores so MSVC loop-idiom
+ * recognition never emits `call memset` (which would otherwise link ~660 B /
+ * 22 XMM CRT memset + __cpu_features_init into non-paged .text).
+ */
+_Use_decl_annotations_
+__declspec(noinline)
+VOID
+NuddcKsZeroMemScalar(
+    PVOID  Dst,
+    SIZE_T Bytes
+)
+{
+    PAGED_CODE();
+
+    if (Dst == NULL || Bytes == 0) {
+        return;
+    }
+
+    UCHAR* p   = static_cast<UCHAR*>(Dst);
+    SIZE_T rem = Bytes;
+
+    while (rem > 0 && (reinterpret_cast<ULONG_PTR>(p) & (sizeof(ULONG_PTR) - 1)) != 0) {
+        *static_cast<volatile UCHAR*>(p) = 0U;
+        ++p;
+        --rem;
+    }
+
+    while (rem >= sizeof(ULONG_PTR)) {
+        *reinterpret_cast<volatile ULONG_PTR*>(p) = 0U;
+        p += sizeof(ULONG_PTR);
+        rem -= sizeof(ULONG_PTR);
+    }
+
+    while (rem > 0) {
+        *static_cast<volatile UCHAR*>(p) = 0U;
+        ++p;
+        --rem;
+    }
+}
 
 _Use_decl_annotations_
 NTSTATUS
@@ -230,7 +271,7 @@ QueryParentKsBusInterface(
 {
     PAGED_CODE();
 
-    RtlZeroMemory(OutInterface, sizeof(*OutInterface));
+    NuddcKsZeroMemScalar(OutInterface, sizeof(*OutInterface));
 
     if (PhysicalDeviceObject == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -276,12 +317,17 @@ QueryParentKsBusInterface(
 
     if (!NT_SUCCESS(status)) {
         NUDDC_KS_LOG_ERR("IRP_MN_QUERY_INTERFACE(GUID_NUDDC_KS_BUS_INTERFACE) failed: 0x%08X", status);
-        RtlZeroMemory(OutInterface, sizeof(*OutInterface));
+        NuddcKsZeroMemScalar(OutInterface, sizeof(*OutInterface));
         return status;
     }
 
-    /* Validate interface header and all 12 contiguous required parent callbacks */
+    /* Validate interface header and all 13 contiguous required parent callbacks */
+    C_ASSERT(NUDDC_KS_BUS_INTERFACE_VERSION == 2U);
+    C_ASSERT(NUDDC_KS_BUS_INTERFACE_CALLBACK_COUNT == 13U);
     C_ASSERT(sizeof(NUDDC_KS_BUS_INTERFACE) ==
+             FIELD_OFFSET(NUDDC_KS_BUS_INTERFACE, QueryCaps) +
+             (NUDDC_KS_BUS_INTERFACE_CALLBACK_COUNT * sizeof(PVOID)));
+    C_ASSERT(FIELD_OFFSET(NUDDC_KS_BUS_INTERFACE, SignalNotifyEvents) ==
              FIELD_OFFSET(NUDDC_KS_BUS_INTERFACE, QueryCaps) + (12U * sizeof(PVOID)));
     BOOLEAN callbacksValid = (
         OutInterface->InterfaceHeader.Size >= sizeof(NUDDC_KS_BUS_INTERFACE) &&
@@ -290,7 +336,7 @@ QueryParentKsBusInterface(
     ) ? TRUE : FALSE;
     if (callbacksValid) {
         const PVOID* cbs = reinterpret_cast<const PVOID*>(&OutInterface->QueryCaps);
-        for (ULONG i = 0UL; i < 12UL; ++i) {
+        for (ULONG i = 0UL; i < NUDDC_KS_BUS_INTERFACE_CALLBACK_COUNT; ++i) {
             if (cbs[i] == NULL) {
                 callbacksValid = FALSE;
                 break;
@@ -305,7 +351,7 @@ QueryParentKsBusInterface(
             OutInterface->InterfaceHeader.InterfaceDereference(
                 OutInterface->InterfaceHeader.Context);
         }
-        RtlZeroMemory(OutInterface, sizeof(*OutInterface));
+        NuddcKsZeroMemScalar(OutInterface, sizeof(*OutInterface));
         return STATUS_INVALID_DEVICE_STATE;
     }
 
@@ -327,7 +373,7 @@ RegisterWavePacketSizeConstraints(
     UNICODE_STRING refWave;
     UNICODE_STRING symLink;
     RtlInitUnicodeString(&refWave, L"Wave");
-    RtlZeroMemory(&symLink, sizeof(symLink));
+    NuddcKsZeroMemScalar(&symLink, sizeof(symLink));
 
     NTSTATUS status = IoRegisterDeviceInterface(
         PhysicalDeviceObject,
@@ -341,7 +387,7 @@ RegisterWavePacketSizeConstraints(
     }
 
     NUDDC_WAVERT_PACKETSIZE_CONSTRAINTS constraints;
-    RtlZeroMemory(&constraints, sizeof(constraints));
+    NuddcKsZeroMemScalar(&constraints, sizeof(constraints));
 
     /* 3 ms minimum period, 2-byte alignment (FILE_WORD_ALIGNMENT = 1 = gcd(4, 6, 8) covering
      * 16-bit, 24-bit packed, and 32-bit stereo frames including 44.1 kHz packets),
@@ -426,6 +472,7 @@ public:
     STDMETHODIMP_(NTSTATUS) StartWaveRtStream(_In_ PVOID StreamHandle, _In_ uint32_t SampleRateHz, _In_ uint32_t ValidBitsPerSample) override;
     STDMETHODIMP_(VOID) StopWaveRtStream(_In_ PVOID StreamHandle, _In_ BOOLEAN ResetPosition) override;
     STDMETHODIMP_(VOID) CloseWaveRtStream(_In_ PVOID StreamHandle) override;
+    STDMETHODIMP_(VOID) SignalNotifyEvents(_In_ PVOID StreamHandle) override;
 
     /* IAdapterPowerManagement methods */
     STDMETHODIMP_(void) PowerChangeState(_In_ POWER_STATE NewState) override;
@@ -458,8 +505,8 @@ CAdapterCommon::CAdapterCommon(
     , m_ActiveStream(NULL)
 {
     PAGED_CODE();
-    RtlZeroMemory(&m_Bus, sizeof(m_Bus));
-    RtlZeroMemory(&m_Caps, sizeof(m_Caps));
+    NuddcKsZeroMemScalar(&m_Bus, sizeof(m_Bus));
+    NuddcKsZeroMemScalar(&m_Caps, sizeof(m_Caps));
     KeInitializeMutex(&m_StreamLock, 0UL);
 }
 
@@ -473,7 +520,7 @@ CAdapterCommon::~CAdapterCommon()
         }
         m_Bus.InterfaceHeader.InterfaceDereference(m_Bus.InterfaceHeader.Context);
         m_HasBusInterface = FALSE;
-        RtlZeroMemory(&m_Bus, sizeof(m_Bus));
+        NuddcKsZeroMemScalar(&m_Bus, sizeof(m_Bus));
     }
 }
 
@@ -571,7 +618,7 @@ CAdapterCommon::GetFastBusHandles(
         return STATUS_INVALID_PARAMETER;
     }
 
-    RtlZeroMemory(OutHandles, sizeof(*OutHandles));
+    NuddcKsZeroMemScalar(OutHandles, sizeof(*OutHandles));
 
     if (!m_HasBusInterface ||
         ReadAcquire(&m_DeviceRemoved) != 0L ||
@@ -735,6 +782,18 @@ CAdapterCommon::CloseWaveRtStream(
     /* Always forward even after surprise removal so parent frees stream slot */
     if (m_HasBusInterface && StreamHandle != NULL) {
         m_Bus.CloseWaveRtStream(m_Bus.InterfaceHeader.Context, StreamHandle);
+    }
+}
+
+STDMETHODIMP_(VOID)
+CAdapterCommon::SignalNotifyEvents(
+    _In_ PVOID StreamHandle
+)
+{
+    PAGED_CODE();
+    /* Always forward even after surprise removal so waiting WaveRT clients wake cleanly */
+    if (m_HasBusInterface && StreamHandle != NULL && m_Bus.SignalNotifyEvents != NULL) {
+        m_Bus.SignalNotifyEvents(m_Bus.InterfaceHeader.Context, StreamHandle);
     }
 }
 
@@ -1006,7 +1065,7 @@ NuddcKsStartDevice(
     /* Defensive empty IResourceList fallback when virtual child PDO receives NULL ResourceList */
     if (effectiveResourceList == NULL) {
         CM_RESOURCE_LIST emptyCmList;
-        RtlZeroMemory(&emptyCmList, sizeof(emptyCmList));
+        NuddcKsZeroMemScalar(&emptyCmList, sizeof(emptyCmList));
         status = PcNewResourceList(
             &fallbackResourceList,
             NULL,

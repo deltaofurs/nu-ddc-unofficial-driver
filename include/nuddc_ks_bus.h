@@ -31,7 +31,8 @@ DEFINE_GUID(GUID_NUDDC_KS_BUS_INTERFACE,
 #define NUDDC_KS_BUS_INTERFACE_GUID_INIT \
     { 0x6e3d7a41UL, 0x9b12U, 0x4f8cU, { 0xa3U, 0x10U, 0x20U, 0xb1U, 0x30U, 0x66U, 0x00U, 0x20U } }
 
-#define NUDDC_KS_BUS_INTERFACE_VERSION 1U
+#define NUDDC_KS_BUS_INTERFACE_VERSION        2U
+#define NUDDC_KS_BUS_INTERFACE_CALLBACK_COUNT 13U
 
 /* Static child PDO identification strings (must match inf/nuddc_ks.inf) */
 #define NUDDC_KS_CHILD_DEVICE_ID       L"NUDDC_ENUM\\VID_20B1&PID_3066&KS"
@@ -84,7 +85,7 @@ NUDDC_STATIC_ASSERT(NUDDC_OFFSET_OF(NUDDC_KS_POSITION, StreamError) == 42, "Stre
 NUDDC_STATIC_ASSERT(NUDDC_OFFSET_OF(NUDDC_KS_POSITION, Reserved0) == 43, "Reserved0 offset must be 43");
 NUDDC_STATIC_ASSERT(NUDDC_OFFSET_OF(NUDDC_KS_POSITION, Reserved1) == 44, "Reserved1 offset must be 44");
 
-/* 12-entry direct kernel function table */
+/* 13-entry direct kernel function table */
 
 typedef
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -191,21 +192,42 @@ NTSTATUS
     _In_ ULONG EosPacketLength
 );
 
+typedef
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+(*PFN_NUDDC_KS_SIGNAL_NOTIFY_EVENTS)(
+    _In_ PVOID Context,
+    _In_ PVOID StreamHandle
+);
+
 typedef struct _NUDDC_KS_BUS_INTERFACE {
-    INTERFACE                     InterfaceHeader;
-    PFN_NUDDC_KS_QUERY_CAPS       QueryCaps;
-    PFN_NUDDC_KS_NOTIFY_DETACHING NotifyChildDetaching;
-    PFN_NUDDC_KS_OPEN_STREAM      OpenWaveRtStream;
-    PFN_NUDDC_KS_ATTACH_BUFFER    AttachWaveRtBuffer;
-    PFN_NUDDC_KS_DETACH_BUFFER    DetachWaveRtBuffer;
-    PFN_NUDDC_KS_REGISTER_EVENT   RegisterNotifyEvent;
-    PFN_NUDDC_KS_UNREGISTER_EVENT UnregisterNotifyEvent;
-    PFN_NUDDC_KS_START_STREAM     StartWaveRtStream;
-    PFN_NUDDC_KS_STOP_STREAM      StopWaveRtStream;
-    PFN_NUDDC_KS_CLOSE_STREAM     CloseWaveRtStream;
-    PFN_NUDDC_KS_GET_POSITION     GetPosition;
-    PFN_NUDDC_KS_SET_WRITE_PACKET SetWritePacket;
+    INTERFACE                         InterfaceHeader;
+    PFN_NUDDC_KS_QUERY_CAPS           QueryCaps;
+    PFN_NUDDC_KS_NOTIFY_DETACHING     NotifyChildDetaching;
+    PFN_NUDDC_KS_OPEN_STREAM          OpenWaveRtStream;
+    PFN_NUDDC_KS_ATTACH_BUFFER        AttachWaveRtBuffer;
+    PFN_NUDDC_KS_DETACH_BUFFER        DetachWaveRtBuffer;
+    PFN_NUDDC_KS_REGISTER_EVENT       RegisterNotifyEvent;
+    PFN_NUDDC_KS_UNREGISTER_EVENT     UnregisterNotifyEvent;
+    PFN_NUDDC_KS_START_STREAM         StartWaveRtStream;
+    PFN_NUDDC_KS_STOP_STREAM          StopWaveRtStream;
+    PFN_NUDDC_KS_CLOSE_STREAM         CloseWaveRtStream;
+    PFN_NUDDC_KS_GET_POSITION         GetPosition;
+    PFN_NUDDC_KS_SET_WRITE_PACKET     SetWritePacket;
+    PFN_NUDDC_KS_SIGNAL_NOTIFY_EVENTS SignalNotifyEvents;
 } NUDDC_KS_BUS_INTERFACE, *PNUDDC_KS_BUS_INTERFACE;
+
+NUDDC_STATIC_ASSERT(
+    sizeof(NUDDC_KS_BUS_INTERFACE) ==
+    NUDDC_OFFSET_OF(NUDDC_KS_BUS_INTERFACE, QueryCaps) +
+        (NUDDC_KS_BUS_INTERFACE_CALLBACK_COUNT * sizeof(PVOID)),
+    "NUDDC_KS_BUS_INTERFACE must contain 13 contiguous function pointers after InterfaceHeader"
+);
+NUDDC_STATIC_ASSERT(
+    NUDDC_OFFSET_OF(NUDDC_KS_BUS_INTERFACE, SignalNotifyEvents) ==
+    NUDDC_OFFSET_OF(NUDDC_KS_BUS_INTERFACE, QueryCaps) + (12U * sizeof(PVOID)),
+    "SignalNotifyEvents must reside at callback slot 12 (end of NUDDC_KS_BUS_INTERFACE)"
+);
 
 #ifdef __cplusplus
 }

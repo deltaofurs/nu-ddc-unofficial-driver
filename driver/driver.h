@@ -467,6 +467,8 @@ typedef struct _NUDDC_DEVICE_CONTEXT {
     KEVENT                     PersistLock;
     NUDDC_PERSISTED_TUNING_V1  LastPersistedBlob;
     BOOLEAN                    HasPersistedBlob;
+    /* Pre-allocated PASSIVE_LEVEL work item for async DPC ERROR power cleanup (Item 8) */
+    WDFWORKITEM                ErrorCleanupWorkItem;
 
     /*
      * Cold tail per-rate & 2-family (44.1x / 48x) crystal ppm seed cache
@@ -576,3 +578,4 @@ EVT_WDF_DEVICE_SURPRISE_REMOVAL       NuddcEvtDeviceSurpriseRemoval;
 EVT_WDF_FILE_CLEANUP                  NuddcEvtFileCleanup;
 EVT_WDF_IO_IN_CALLER_CONTEXT          NuddcEvtIoInCallerContext;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL    NuddcEvtIoDeviceControl;
+EVT_WDF_WORKITEM                      NuddcEvtErrorCleanupWorkItem;

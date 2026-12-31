@@ -2,7 +2,7 @@
 /*
  * ks_bus.c - Static child PDO enumeration (NUDDC_ENUM\VID_20B1&PID_3066&KS)
  * gated by Hardware Key EnableWasapiChild (0=Direct Mode, 1=Hybrid Mode) and
- * direct 12-function kernel bus interface (GUID_NUDDC_KS_BUS_INTERFACE).
+ * direct 13-function kernel bus interface (GUID_NUDDC_KS_BUS_INTERFACE).
  *
  * - All lifetime/hardware control methods serialize on DevCtx->ControlLock.
  * - Hot GetPosition reads 64B PosSnap lock-free via seqlock (16 retries, SpinLock fallback).
@@ -19,7 +19,7 @@
 #include "stream_engine.h"
 #include "stream_logic.h"
 
-/* Forward declarations for 12-entry bus interface table (exact SAL IRQL match) */
+/* Forward declarations for 13-entry bus interface table (exact SAL IRQL match) */
 static VOID     NuddcKsBusInterfaceRef(_In_ PVOID Context);
 static VOID     NuddcKsBusInterfaceDeref(_In_ PVOID Context);
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -46,6 +46,8 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 static NTSTATUS NuddcKsGetPosition(_In_ PVOID Context, _In_ PVOID StreamHandle, _Out_ PNUDDC_KS_POSITION OutPosition);
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static NTSTATUS NuddcKsSetWritePacket(_In_ PVOID Context, _In_ PVOID StreamHandle, _In_ ULONG PacketNumber, _In_ ULONG Flags, _In_ ULONG EosPacketLength);
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static VOID     NuddcKsSignalNotifyEventsCallback(_In_ PVOID Context, _In_ PVOID StreamHandle);
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, NuddcKsBusInitInDeviceAdd)
@@ -401,7 +403,8 @@ static const NUDDC_KS_BUS_INTERFACE kBusIfTemplate = {
     NuddcKsStopWaveRtStream,
     NuddcKsCloseWaveRtStream,
     NuddcKsGetPosition,
-    NuddcKsSetWritePacket
+    NuddcKsSetWritePacket,
+    NuddcKsSignalNotifyEventsCallback
 };
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -595,19 +598,28 @@ NuddcSignalWaveRtEventPack(
     }
 }
 
-_IRQL_requires_max_(DISPATCH_LEVEL)
-void
-NuddcKsSignalAllNotifyEvents(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+static __declspec(noinline) void
+NuddcKsSignalNotifyEventsInternal(
+    _In_     PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_opt_ PVOID RequiredStreamHandle
 )
 {
-    PNUDDC_HOT_RUNTIME      hot = DevCtx->Hot;
+    PNUDDC_HOT_RUNTIME      hot;
     NUDDC_WAVERT_EVENT_PACK pack;
     KIRQL                   oldIrql;
 
+    if (DevCtx == NULL || DevCtx->Hot == NULL) {
+        return;
+    }
+
+    hot        = DevCtx->Hot;
     pack.Count = 0U;
+
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    NuddcCaptureWaveRtEventsLocked(&DevCtx->Ks, &pack);
+    if (RequiredStreamHandle == NULL ||
+        NuddcKsValidateHandleLocked(&DevCtx->Ks, RequiredStreamHandle)) {
+        NuddcCaptureWaveRtEventsLocked(&DevCtx->Ks, &pack);
+    }
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 
     if (pack.Count > 0U) {
@@ -615,8 +627,17 @@ NuddcKsSignalAllNotifyEvents(
     }
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
+__declspec(noinline) void
+NuddcKsSignalAllNotifyEvents(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    NuddcKsSignalNotifyEventsInternal(DevCtx, NULL);
+}
+
 /* =========================================================================
- * 12-Function Direct Bus Interface Implementation
+ * 13-Function Direct Bus Interface Implementation
  * ========================================================================= */
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -954,7 +975,6 @@ NuddcKsStartWaveRtStream(
     PNUDDC_STREAM_ENGINE  eng;
     PNUDDC_KS_STATE       ks;
     NTSTATUS              status;
-    BOOLEAN               handleValid = FALSE;
     LONG                  curOwner;
     LONG                  curState;
     NUDDC_ALT_CAP         targetAlt;
@@ -978,8 +998,6 @@ NuddcKsStartWaveRtStream(
 
     NuddcAcquireControlLock(devCtx);
 
-    handleValid = NuddcKsValidateHandleLocked(ks, StreamHandle);
-
     if (ReadAcquire(&devCtx->HardwarePresent) == 0 ||
         ReadAcquire(&devCtx->DeviceInD0) == 0 ||
         ReadAcquire(&devCtx->Ks.KsChildConnected) == 0) {
@@ -987,7 +1005,7 @@ NuddcKsStartWaveRtStream(
         goto Exit;
     }
 
-    if (!handleValid) {
+    if (!NuddcKsValidateHandleLocked(ks, StreamHandle)) {
         status = STATUS_INVALID_HANDLE;
         goto Exit;
     }
@@ -1109,9 +1127,11 @@ NuddcKsStartWaveRtStream(
     }
 
 Exit:
-    if (NuddcShouldSignalWaveRtOnStartFail(handleValid ? 1 : 0, NT_SUCCESS(status) ? 1 : 0) != 0) {
-        NuddcKsSignalAllNotifyEvents(devCtx);
-    }
+    /*
+     * Item 7 (Path A): Do NOT signal WaveRT notification events on start failure.
+     * On S3 resume, child OnPowerResumeLocked() publishes WriteRelease(&m_ResumeFailed, 1L)
+     * first and then invokes SignalNotifyEvents explicitly.
+     */
     NuddcReleaseControlLock(devCtx);
     return status;
 }
@@ -1518,4 +1538,26 @@ NuddcKsSetWritePacket(
         Flags,
         EosPacketLength
     );
+}
+
+/*
+ * Cold child-driven WaveRT notification wakeup (Item 7 Path A):
+ * Invoked by nuddc_ks.sys OnPowerResumeLocked() strictly AFTER publishing
+ * WriteRelease(&m_ResumeFailed, 1L) so woken WASAPI clients never race with
+ * stale m_ResumeFailed==0 and re-enter permanent WaitForSingleObject.
+ */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static VOID
+NuddcKsSignalNotifyEventsCallback(
+    _In_ PVOID Context,
+    _In_ PVOID StreamHandle
+)
+{
+    PNUDDC_DEVICE_CONTEXT devCtx = (PNUDDC_DEVICE_CONTEXT)Context;
+
+    if (devCtx == NULL || StreamHandle == NULL) {
+        return;
+    }
+
+    NuddcKsSignalNotifyEventsInternal(devCtx, StreamHandle);
 }

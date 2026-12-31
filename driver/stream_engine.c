@@ -3203,6 +3203,9 @@ NuddcFailOutStreamLockedCold(
     if (Owner == NUDDC_OWNER_WASAPI && WaveRtPack != NULL && WaveRtPack->Count == 0U) {
         NuddcCaptureWaveRtEventsLocked(&DevCtx->Ks, WaveRtPack);
     }
+    if (DevCtx->ErrorCleanupWorkItem != NULL) {
+        WdfWorkItemEnqueue(DevCtx->ErrorCleanupWorkItem);
+    }
 }
 
 /*

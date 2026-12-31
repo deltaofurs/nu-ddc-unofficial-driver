@@ -5,9 +5,11 @@
  *   1. Rate-adaptive OUT/FB pool limits (352.8/384 kHz 8 ms x Q3 / <=4 ms x Q4)
  *   2. Exact 4 KB page-rounded OUT fallback DMA pool sizing (<= 64 KiB <= 384 kHz)
  *   3. SHM->Consumer CL 2 4-store TimingSeq seqlock publish & dirty-bit URB meta sync
- *   4. S3 D0Entry / StartWaveRtStream failure WaveRT wakeup predicates
- *   5. Idle SET_TUNING_LIVE rate resolution (prevents stale high-rate WASAPI clamp)
- *   6. Cold IOCTL_NUDDC_GET_ASIO_INFO (0x808) flag composition (incl. NO_MMCSS_ACTIVE)
+ *   4. S3 D0Entry / StartWaveRtStream failure WaveRT wakeup predicates (Item 7)
+ *   5. Async DPC NUDDC_STATE_ERROR PASSIVE_LEVEL power cleanup predicate (Item 8)
+ *   6. Overflow-safe 64-bit ceil ms -> frames helper (352.8 kHz boundary QA)
+ *   7. Idle SET_TUNING_LIVE rate resolution (prevents stale high-rate WASAPI clamp)
+ *   8. Cold IOCTL_NUDDC_GET_ASIO_INFO (0x808) flag composition (incl. NO_MMCSS_ACTIVE)
  */
 #pragma once
 
@@ -181,9 +183,12 @@ static __inline void NuddcSyncShmUrbMetaAndClearDirty(
 }
 
 /*
- * S3 D0Entry WaveRT abnormal resume wakeup predicate:
- * Wake waiting WaveRT notification events when resuming from sleep with an open
- * WaveRT stream and either hardware disappeared or UAC2 re-init failed.
+ * S3 D0Entry WaveRT abnormal resume wakeup predicate (Item 7 Path B):
+ * Wake waiting WaveRT notification events ONLY when resuming from sleep with an
+ * open WaveRT stream and HardwarePresent == 0 (missing hardware).
+ * When HardwarePresent != 0 and UAC2 re-init failed (initSucceeded == 0), defer
+ * wakeup strictly to child nuddc_ks.sys OnPowerResumeLocked() so m_ResumeFailed=1
+ * is published BEFORE signaling WaveRT notification events.
  */
 static __inline int NuddcShouldSignalWaveRtOnD0Resume(
     int isResume,
@@ -191,19 +196,53 @@ static __inline int NuddcShouldSignalWaveRtOnD0Resume(
     int hwPresent,
     int initSucceeded)
 {
-    return (isResume != 0 && ksStreamOpen != 0 && (hwPresent == 0 || initSucceeded == 0)) ? 1 : 0;
+    (void)initSucceeded;
+    return (isResume != 0 && ksStreamOpen != 0 && hwPresent == 0) ? 1 : 0;
 }
 
 /*
- * StartWaveRtStream failure WaveRT wakeup predicate:
- * Wake waiting WaveRT notification events when a start attempt fails for a valid
- * open WaveRT stream handle (never spuriously wakes on invalid/stale handles).
+ * StartWaveRtStream failure WaveRT wakeup predicate (Item 7 Path A):
+ * Parent StartWaveRtStream MUST NEVER signal WaveRT notification events on start
+ * failure; child OnPowerResumeLocked() publishes WriteRelease(&m_ResumeFailed, 1L)
+ * first and then invokes NUDDC_KS_BUS_INTERFACE.SignalNotifyEvents explicitly.
  */
 static __inline int NuddcShouldSignalWaveRtOnStartFail(
     int handleValid,
     int startSucceeded)
 {
-    return (handleValid != 0 && startSucceeded == 0) ? 1 : 0;
+    (void)handleValid;
+    (void)startSucceeded;
+    return 0;
+}
+
+/*
+ * Async DPC NUDDC_STATE_ERROR PASSIVE_LEVEL power-request cleanup predicate (Item 8):
+ * Release PowerRequestSystemRequired ONLY when StreamState is STILL NUDDC_STATE_ERROR
+ * (preventing races if a client already called STOP -> START before the work item ran),
+ * PowerRequest exists, and SystemPowerRequestActive is currently active.
+ */
+static __inline int NuddcShouldClearPowerRequestOnErrorCleanup(
+    int streamState,
+    int hasPowerRequest,
+    int systemPowerRequestActive)
+{
+    return (streamState == (int)NUDDC_STATE_ERROR &&
+            hasPowerRequest != 0 &&
+            systemPowerRequestActive != 0) ? 1 : 0;
+}
+
+/*
+ * Overflow-safe 64-bit ceiling ms -> frames conversion:
+ * Prevents truncation traps such as ((352800 / 1000) * 30) = 10560 (< 30.00 ms).
+ */
+static __inline uint32_t NuddcCalcFramesCeilFromMs(
+    uint32_t sampleRateHz,
+    uint32_t periodMs)
+{
+    if (sampleRateHz == 0U || periodMs == 0U) {
+        return 0U;
+    }
+    return (uint32_t)((((uint64_t)sampleRateHz * (uint64_t)periodMs) + 999ULL) / 1000ULL);
 }
 
 /*

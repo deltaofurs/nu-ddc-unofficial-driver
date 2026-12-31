@@ -326,7 +326,7 @@ CMiniportTopology::PropertyHandlerTopoFilter(
     item->Count = 1UL;
 
     PVOID payload = item + 1;
-    RtlZeroMemory(payload, payloadSize);
+    NuddcKsZeroMemScalar(payload, payloadSize);
 
     if (propId == KSPROPERTY_JACK_DESCRIPTION) {
         PKSJACK_DESCRIPTION jack = reinterpret_cast<PKSJACK_DESCRIPTION>(payload);

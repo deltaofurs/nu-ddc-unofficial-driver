@@ -117,11 +117,20 @@ DECLARE_INTERFACE_(INuddcKsAdapter, IUnknown)
     STDMETHOD_(NTSTATUS, StartWaveRtStream)(THIS_ _In_ PVOID StreamHandle, _In_ uint32_t SampleRateHz, _In_ uint32_t ValidBitsPerSample) PURE;
     STDMETHOD_(VOID, StopWaveRtStream)(THIS_ _In_ PVOID StreamHandle, _In_ BOOLEAN ResetPosition) PURE;
     STDMETHOD_(VOID, CloseWaveRtStream)(THIS_ _In_ PVOID StreamHandle) PURE;
+    STDMETHOD_(VOID, SignalNotifyEvents)(THIS_ _In_ PVOID StreamHandle) PURE;
 };
 
 typedef INuddcKsAdapter* PNUDDC_KS_ADAPTER;
 
-/* Shared PAGE COM & property helpers (implemented in adapter.cpp) */
+/* Shared PAGE COM, scalar zero-fill, & property helpers (implemented in adapter.cpp) */
+_IRQL_requires_(PASSIVE_LEVEL)
+__declspec(noinline)
+VOID
+NuddcKsZeroMemScalar(
+    _Out_writes_bytes_all_(Bytes) PVOID  Dst,
+    _In_                          SIZE_T Bytes
+);
+
 struct NUDDC_QI_ENTRY {
     const GUID* Iid;
     PVOID       InterfacePtr;

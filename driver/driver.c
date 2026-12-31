@@ -23,6 +23,7 @@
 #pragma alloc_text(PAGE, NuddcEvtDeviceD0Entry)
 #pragma alloc_text(PAGE, NuddcEvtDeviceD0Exit)
 #pragma alloc_text(PAGE, NuddcEvtDeviceSurpriseRemoval)
+#pragma alloc_text(PAGE, NuddcEvtErrorCleanupWorkItem)
 #endif
 
 /* Non-paged helper so PAGE-resident PnP callbacks never acquire SpinLock directly */
@@ -218,6 +219,27 @@ NuddcEvtDeviceAdd(
     hot->Engine.ShmUrbMetaDirty         = 1U;
     hot->Engine.ActiveRingCapFrames     = NUDDC_RING_CAPACITY_FRAMES;
     hot->Engine.ActiveRingMask          = NUDDC_RING_MASK;
+
+    /* Pre-allocate 1 PASSIVE_LEVEL work item for async DPC ERROR power cleanup (0 runtime allocs) */
+    {
+        WDF_WORKITEM_CONFIG   workItemConfig;
+        WDF_OBJECT_ATTRIBUTES workItemAttrs;
+
+        WDF_WORKITEM_CONFIG_INIT(&workItemConfig, NuddcEvtErrorCleanupWorkItem);
+        workItemConfig.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT(&workItemAttrs);
+        workItemAttrs.ParentObject = device;
+
+        status = WdfWorkItemCreate(
+            &workItemConfig,
+            &workItemAttrs,
+            &devCtx->ErrorCleanupWorkItem
+        );
+        if (!NT_SUCCESS(status)) {
+            NUDDC_LOG_ERR("WdfWorkItemCreate(ErrorCleanup) failed: 0x%08X", status);
+            return status;
+        }
+    }
 
     /* Parallel default queue at PASSIVE_LEVEL so GET_STATS / SET_TUNING_LIVE never stall */
     {
@@ -498,7 +520,11 @@ NuddcEvtDeviceD0Entry(
             }
         }
 
-        /* Wake blocked WaveRT threads on abnormal S3 resume (missing HW or failed UAC2 re-init) */
+        /*
+         * Wake blocked WaveRT threads on abnormal S3 resume ONLY when HardwarePresent == 0.
+         * When HardwarePresent != 0 and UAC2 re-init failed, leave wakeup to child
+         * OnPowerResumeLocked() so m_ResumeFailed = 1 is published before signaling events.
+         */
         if (NuddcShouldSignalWaveRtOnD0Resume(
                 isResume ? 1 : 0,
                 devCtx->Ks.StreamOpen ? 1 : 0,
@@ -540,7 +566,50 @@ NuddcEvtDeviceD0Exit(
     }
     NuddcReleaseControlLock(devCtx);
 
+    /* Flush async error-cleanup work item strictly OUTSIDE ControlLock (0 URBs in flight) */
+    if (devCtx->ErrorCleanupWorkItem != NULL) {
+        WdfWorkItemFlush(devCtx->ErrorCleanupWorkItem);
+    }
+
     return STATUS_SUCCESS;
+}
+
+/*
+ * PASSIVE_LEVEL async DPC error cleanup work item (Item 8):
+ * Releases PowerRequestSystemRequired if an async DPC faulted StreamState into
+ * NUDDC_STATE_ERROR and the client never called STOP, preventing indefinite host
+ * sleep inhibition while keeping StreamState == NUDDC_STATE_ERROR visible.
+ */
+_Use_decl_annotations_
+VOID
+NuddcEvtErrorCleanupWorkItem(
+    WDFWORKITEM WorkItem
+)
+{
+    WDFDEVICE             device;
+    PNUDDC_DEVICE_CONTEXT devCtx;
+
+    PAGED_CODE();
+
+    device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    if (device == NULL) {
+        return;
+    }
+    devCtx = NuddcGetDeviceContext(device);
+    if (devCtx == NULL) {
+        return;
+    }
+
+    NuddcAcquireControlLock(devCtx);
+    if (devCtx->PowerRequest != NULL &&
+        NuddcShouldClearPowerRequestOnErrorCleanup(
+            (int)ReadAcquire(&devCtx->StreamState),
+            1,
+            devCtx->SystemPowerRequestActive ? 1 : 0) != 0) {
+        (void)PoClearPowerRequest(devCtx->PowerRequest, PowerRequestSystemRequired);
+        devCtx->SystemPowerRequestActive = FALSE;
+    }
+    NuddcReleaseControlLock(devCtx);
 }
 
 _Use_decl_annotations_
@@ -568,6 +637,11 @@ NuddcEvtDeviceSurpriseRemoval(
     /* Invalidate per-rate and family crystal ppm seed caches on unplug */
     NuddcInvalidatePpmCacheLocked(devCtx);
     NuddcReleaseControlLock(devCtx);
+
+    /* Flush async error-cleanup work item strictly OUTSIDE ControlLock (0 URBs in flight) */
+    if (devCtx->ErrorCleanupWorkItem != NULL) {
+        WdfWorkItemFlush(devCtx->ErrorCleanupWorkItem);
+    }
 }
 
 _Use_decl_annotations_
@@ -587,9 +661,19 @@ NuddcEvtDeviceReleaseHardware(
     (void)KeSetEvent(&devCtx->HwAbortEvent, IO_NO_INCREMENT, FALSE);
 
     NuddcAcquireControlLock(devCtx);
-
     NuddcStreamStopAndDrain(devCtx, FALSE, TRUE, FALSE, FALSE);
     NuddcInvalidatePpmCacheLocked(devCtx);
+    NuddcReleaseControlLock(devCtx);
+
+    /*
+     * Flush ErrorCleanupWorkItem strictly OUTSIDE ControlLock after 100% of URBs
+     * are drained (zero new enqueues possible) and strictly BEFORE PoDeletePowerRequest.
+     */
+    if (devCtx->ErrorCleanupWorkItem != NULL) {
+        WdfWorkItemFlush(devCtx->ErrorCleanupWorkItem);
+    }
+
+    NuddcAcquireControlLock(devCtx);
 
     if (devCtx->PowerRequest != NULL) {
         if (devCtx->SystemPowerRequestActive) {

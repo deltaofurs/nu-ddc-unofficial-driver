@@ -32,7 +32,6 @@ CMiniportWaveRTStream::CMiniportWaveRTStream(
     , m_SuspendedForPower(FALSE)
     , m_RunFailedSinceStop(FALSE)
     , m_RegisteredWithAdapter(FALSE)
-    , m_NotifyEventCount(0UL)
     , m_KernelVa(NULL)
     , m_AllocBytes(0)
     , m_PortMdl(NULL)
@@ -41,8 +40,6 @@ CMiniportWaveRTStream::CMiniportWaveRTStream(
     , m_BufferAttached(FALSE)
 {
     PAGED_CODE();
-    KeInitializeSpinLock(&m_EventLock);
-    RtlZeroMemory(m_NotifyEvents, sizeof(m_NotifyEvents));
 }
 
 CMiniportWaveRTStream::~CMiniportWaveRTStream()
@@ -71,8 +68,6 @@ CMiniportWaveRTStream::~CMiniportWaveRTStream()
         m_RunFailedSinceStop = FALSE;
         m_Adapter->ReleaseStreamLock();
     }
-
-    ProcessLocalNotifyEvents(FALSE);
 
     m_BusContext        = NULL;
     m_BusGetPosition    = NULL;
@@ -194,7 +189,10 @@ CMiniportWaveRTStream::OnPowerResumeLocked()
         m_SuspendedForPower = FALSE;
         if (m_State == KSSTATE_RUN) {
             NTSTATUS status = STATUS_DEVICE_REMOVED;
-            if (m_BufferAttached && m_StreamHandle != NULL && !m_Adapter->IsDeviceRemoved()) {
+            if (m_BufferAttached &&
+                m_Adapter != NULL &&
+                m_StreamHandle != NULL &&
+                !m_Adapter->IsDeviceRemoved()) {
                 status = m_Adapter->StartWaveRtStream(
                     m_StreamHandle,
                     m_SampleRateHz,
@@ -211,8 +209,14 @@ CMiniportWaveRTStream::OnPowerResumeLocked()
                 WriteRelease(&m_ResumeFailed, 1L);
                 m_RunFailedSinceStop = TRUE;
                 m_State = (status == STATUS_DEVICE_REMOVED) ? KSSTATE_STOP : KSSTATE_PAUSE;
-                /* Wake waiting WaveRT clients immediately so audiodg/apps never hang */
-                ProcessLocalNotifyEvents(TRUE);
+                /*
+                 * Wake waiting WaveRT clients strictly AFTER WriteRelease(&m_ResumeFailed, 1L)
+                 * via parent bus SignalNotifyEvents so GetPosition/GetPacketCount/SetWritePacket
+                 * observe m_ResumeFailed == 1 on the very first wakeup poll.
+                 */
+                if (m_Adapter != NULL && m_StreamHandle != NULL) {
+                    m_Adapter->SignalNotifyEvents(m_StreamHandle);
+                }
             }
         }
     }
@@ -359,7 +363,7 @@ CMiniportWaveRTStream::AllocateBufferInternal(
     }
 
     if (kernelVa != NULL) {
-        RtlZeroMemory(kernelVa, allocBytes);
+        NuddcKsZeroMemScalar(kernelVa, allocBytes);
     } else {
         kernelVa = ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
@@ -399,7 +403,7 @@ CMiniportWaveRTStream::AllocateBufferInternal(
     }
 
     NUDDC_KS_BUFFER_DESC bufDesc;
-    RtlZeroMemory(&bufDesc, sizeof(bufDesc));
+    NuddcKsZeroMemScalar(&bufDesc, sizeof(bufDesc));
     bufDesc.DmaMdl             = m_DmaMdl;
     bufDesc.KernelVa           = kernelVa;
     bufDesc.ActualBytes        = actualBytes;
@@ -803,7 +807,7 @@ CMiniportWaveRTStream::SetState(
         WriteRelease(&m_ResumeFailed, 0L);
         m_Adapter->StopWaveRtStream(m_StreamHandle, shouldReset);
         if (shouldReset && m_KernelVa != NULL && m_AllocBytes > 0) {
-            RtlZeroMemory(m_KernelVa, m_AllocBytes);
+            NuddcKsZeroMemScalar(m_KernelVa, m_AllocBytes);
         }
         m_RunFailedSinceStop = FALSE;
         m_SuspendedForPower  = FALSE;
@@ -822,89 +826,6 @@ CMiniportWaveRTStream::SetState(
 
 #pragma code_seg()
 
-_Use_decl_annotations_
-VOID
-CMiniportWaveRTStream::TrackLocalNotifyEvent(
-    PKEVENT NotificationEvent
-)
-{
-    KIRQL oldIrql;
-    KeAcquireSpinLock(&m_EventLock, &oldIrql);
-    for (ULONG i = 0UL; i < m_NotifyEventCount && i < NUDDC_KS_MAX_NOTIFY_EVENTS; ++i) {
-        if (m_NotifyEvents[i] == NotificationEvent) {
-            KeReleaseSpinLock(&m_EventLock, oldIrql);
-            return;
-        }
-    }
-    if (m_NotifyEventCount < NUDDC_KS_MAX_NOTIFY_EVENTS) {
-        ObReferenceObject(NotificationEvent);
-        m_NotifyEvents[m_NotifyEventCount++] = NotificationEvent;
-    }
-    KeReleaseSpinLock(&m_EventLock, oldIrql);
-}
-
-_Use_decl_annotations_
-VOID
-CMiniportWaveRTStream::UntrackLocalNotifyEvent(
-    PKEVENT NotificationEvent
-)
-{
-    PKEVENT removed = NULL;
-    KIRQL   oldIrql;
-
-    KeAcquireSpinLock(&m_EventLock, &oldIrql);
-    for (ULONG i = 0UL; i < m_NotifyEventCount && i < NUDDC_KS_MAX_NOTIFY_EVENTS; ++i) {
-        if (m_NotifyEvents[i] == NotificationEvent) {
-            removed = m_NotifyEvents[i];
-            m_NotifyEventCount--;
-            m_NotifyEvents[i] = m_NotifyEvents[m_NotifyEventCount];
-            m_NotifyEvents[m_NotifyEventCount] = NULL;
-            break;
-        }
-    }
-    KeReleaseSpinLock(&m_EventLock, oldIrql);
-
-    if (removed != NULL) {
-        ObDereferenceObjectDeferDelete(removed);
-    }
-}
-
-_Use_decl_annotations_
-__declspec(safebuffers)
-VOID
-CMiniportWaveRTStream::ProcessLocalNotifyEvents(
-    BOOLEAN SignalAndKeep
-)
-{
-    PKEVENT events[NUDDC_KS_MAX_NOTIFY_EVENTS];
-    ULONG   count = 0UL;
-    KIRQL   oldIrql;
-
-    KeAcquireSpinLock(&m_EventLock, &oldIrql);
-    for (ULONG i = 0UL; i < m_NotifyEventCount && i < NUDDC_KS_MAX_NOTIFY_EVENTS; ++i) {
-        PKEVENT ev = m_NotifyEvents[i];
-        if (ev != NULL) {
-            if (SignalAndKeep) {
-                ObReferenceObject(ev);
-            } else {
-                m_NotifyEvents[i] = NULL;
-            }
-            events[count++] = ev;
-        }
-    }
-    if (!SignalAndKeep) {
-        m_NotifyEventCount = 0UL;
-    }
-    KeReleaseSpinLock(&m_EventLock, oldIrql);
-
-    for (ULONG i = 0UL; i < count; ++i) {
-        if (SignalAndKeep) {
-            KeSetEvent(events[i], IO_NO_INCREMENT, FALSE);
-        }
-        ObDereferenceObjectDeferDelete(events[i]);
-    }
-}
-
 STDMETHODIMP_(NTSTATUS)
 CMiniportWaveRTStream::RegisterNotificationEvent(
     _In_ PKEVENT NotificationEvent
@@ -916,11 +837,7 @@ CMiniportWaveRTStream::RegisterNotificationEvent(
     if (m_Adapter == NULL || m_StreamHandle == NULL) {
         return STATUS_DEVICE_REMOVED;
     }
-    NTSTATUS status = m_Adapter->RegisterNotifyEvent(m_StreamHandle, NotificationEvent);
-    if (NT_SUCCESS(status)) {
-        TrackLocalNotifyEvent(NotificationEvent);
-    }
-    return status;
+    return m_Adapter->RegisterNotifyEvent(m_StreamHandle, NotificationEvent);
 }
 
 STDMETHODIMP_(NTSTATUS)
@@ -931,7 +848,6 @@ CMiniportWaveRTStream::UnregisterNotificationEvent(
     if (NotificationEvent == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    UntrackLocalNotifyEvent(NotificationEvent);
     if (m_Adapter == NULL || m_StreamHandle == NULL) {
         return STATUS_SUCCESS;
     }

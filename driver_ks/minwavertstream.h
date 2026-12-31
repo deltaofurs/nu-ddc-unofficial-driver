@@ -140,16 +140,6 @@ private:
     __declspec(noinline)
     NTSTATUS QueryBusPositionFast(_Out_ PNUDDC_KS_POSITION OutPos) const;
 
-    /* Non-paged local notification event helpers (D0 resume failure wakeup & teardown) */
-    _IRQL_requires_max_(DISPATCH_LEVEL)
-    VOID TrackLocalNotifyEvent(_In_ PKEVENT NotificationEvent);
-
-    _IRQL_requires_max_(DISPATCH_LEVEL)
-    VOID UntrackLocalNotifyEvent(_In_ PKEVENT NotificationEvent);
-
-    _IRQL_requires_max_(DISPATCH_LEVEL)
-    VOID ProcessLocalNotifyEvents(_In_ BOOLEAN SignalAndKeep);
-
     /* Hot-4 fields packed contiguously for single-CL access (48B, pinned by m_Adapter COM ref) */
     PVOID                         m_StreamHandle;
     PVOID                         m_BusContext;
@@ -170,11 +160,6 @@ private:
     BOOLEAN           m_SuspendedForPower;
     BOOLEAN           m_RunFailedSinceStop;
     BOOLEAN           m_RegisteredWithAdapter;
-
-    /* Local SpinLock-protected copy of registered WaveRT events for D0-resume failure wakeup */
-    KSPIN_LOCK        m_EventLock;
-    PKEVENT           m_NotifyEvents[NUDDC_KS_MAX_NOTIFY_EVENTS];
-    ULONG             m_NotifyEventCount;
 
     /* Dual-MDL WaveRT cyclic buffer state */
     PVOID             m_KernelVa;

@@ -7,6 +7,45 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
 
 ---
 
+## `[Unreleased]`（次期アップデート予定）
+
+常時 100% ビットパーフェクト再生および ABI 構造体互換（`NUDDC_ABI_VERSION = 0x00010000`）を維持したまま、**Hybrid 版 WaveRT 子ドライバ（`nuddc_ks.sys`）の大幅軽量化・完全 0-XMM 化** と、**スリープ復帰競合および USB エラー後のスリープ阻害（電源要求リーク）を解消する安定性修正** を取り込んでいます。
+
+### 音質・静粛性への寄与
+- **WaveRT 子ドライバ（`nuddc_ks.sys`）を約 40% 軽量化 ＆ 常駐コードを完全 0-XMM 化**：初期化コード経由で非ページ常駐領域へ引き込まれていた CRT ランタイムの XMM `memset` 一式を完全追放し、常駐 `.text` を **`3,302 B → 1,982 B`（-40.0%）** へ縮小しました（再生ホットパスは `+0 B` 維持）。
+
+### バグ修正 ＆ 安定性改善
+- **スリープ（S3）復帰失敗時の WASAPI 永久待機競合を根絶**：スリープ復帰時のストリーム再開失敗や親ドライバ `D0Entry` 異常復帰時に、子ドライバ側で失敗フラグを公開した**後**に明示的に通知イベントを起床させる順序へ厳密化し、別 CPU の WASAPI スレッドが再待機へ陥るレースを解消しました。
+- **USB エラー放置時に PC が自動スリープしなくなる不具合を修正**：再生中に非同期 DPC 側で致命的な USB／フィードバックエラーが発生したあと、アプリが `STOP` を呼ばず放置した場合でも、スリープ抑止（`PowerRequestSystemRequired`）を安全に自動解放するようにしました（エラー状態表示は維持、再生ホットパス `+0 B`）。
+
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+Track C `v0.7.1.0` の汎用安全項目（Item 4A / Item 7 / Item 8 / Item 6 検証 / §5 テスト拡充）のみを WDF/USBDI 公開版へ移植しています（Bare-Metal xHCI 専用コードは一切混入なし）。
+
+- **WaveRT 子ドライバ非ページ `.text` 完全 0-XMM 化（Item 4A — `driver_ks/`）**：
+  - `driver_ks/precomp.h`・`adapter.cpp`：`PAGE` セクション常駐のスカラーゼロ埋め関数 `NuddcKsZeroMemScalar`（`84 B`・`volatile` ストアによる `call memset` 変換抑止・`Dst==NULL` / `Bytes==0` / 非整列対応）を導入。
+  - `adapter.cpp`・`mintopo.cpp`・`minwavert.cpp`・`minwavertstream.cpp` の全 `PAGE` `RtlZeroMemory`（23 箇所＋冗長ローカルイベント配列 1 箇所削除）を置換。
+  - 実測（`v1.2.6` 対比）：`nuddc_ks.sys` `.text = 1,982 B`（`3,302 B` から **`-1,320 B` / `-40.0%`**, 0.48 pg ≤ 1 pg）、`.rdata = 3,892 B`（`4,080 B` から `-188 B`, 1 pg）、`.data = 880 B`（`960 B` から `-80 B`）、`PAGE = 12,498 B`（4 pg・SpinLock/RaiseIrql `0`）。非ページ `.text` 全域で `memset` / `__memset_*` / `__cpu_features_init` = **0**、XMM/YMM/ZMM = **0**（`22 → 0`）、`cpuid`/`xgetbv` = **0**（`4 → 0`）、`lfence` = **4**（`5 → 4`）、`.text → PAGE` 呼出 = **0**。Hot-4＋`QueryBusPositionFast` の `/PDATA` コードサイズは全関数 **`+0 B`**（`160 / 82 / 92 / 99 / 72 B`）。
+- **S3 スリープ復帰時の WASAPI 通知ウェイクアップ順序競合修正（Item 7 — `include/`・`driver/`・`driver_ks/`）**：
+  - `include/nuddc_ks_bus.h`：`NUDDC_KS_BUS_INTERFACE_VERSION` を `1U → 2U` へ更新（13 コールバック、`C_ASSERT` 両側同期）、末尾に `PFN_NUDDC_KS_SIGNAL_NOTIFY_EVENTS SignalNotifyEvents` を追加。
+  - `driver/ks_bus.{h,c}`：コールド非ページ `NuddcKsSignalNotifyEventsCallback`（`SpinLock` 下でハンドル検証＋イベント捕捉しロック外で通知）を追加、`NuddcKsSignalAllNotifyEvents` を `__declspec(noinline)` 化して Hot-6 LTCG 肥大化を防止し、`NuddcKsStartWaveRtStream` 失敗時の先行通知を削除（Path A）。
+  - `driver/driver.c`・`driver/stream_logic.h`：`NuddcShouldSignalWaveRtOnD0Resume` の早期 WaveRT 通知を `HardwarePresent == 0` のみへ限定（Path B：`HardwarePresent == 1` かつ UAC2 再初期化失敗時は子 `OnPowerResumeLocked()` へ委譲）。
+  - `driver_ks/precomp.h`・`adapter.cpp`・`minwavertstream.{h,cpp}`：`PAGE` 常駐 `CAdapterCommon::SignalNotifyEvents` を実装し、`OnPowerResumeLocked()` の両失敗分岐で必ず `WriteRelease(&m_ResumeFailed, 1L)` の**後**に `m_Adapter->SignalNotifyEvents(m_StreamHandle)` を呼ぶよう統一（親側通知へ一本化したため重複していた子側 `m_NotifyEvents` / `m_EventLock` ローカル追跡を撤去）。
+- **非同期 DPC `NUDDC_STATE_ERROR` 後の `PowerRequestSystemRequired` リーク防止（Item 8 — `driver/`）**：
+  - `driver/driver.{h,c}`：`NuddcEvtDeviceAdd` で `WDFWORKITEM ErrorCleanupWorkItem`（`AutomaticSerialization = FALSE`・`ParentObject = device`・`NUDDC_DEVICE_CONTEXT` コールド末尾配置で 4 ホット原子変数の単一 64 B キャッシュライン `+0xEC..+0xFB` 配置を維持）を事前確保し、`PAGE` 常駐 `NuddcEvtErrorCleanupWorkItem` が `ControlLock` 下で `PowerRequest != NULL && StreamState == NUDDC_STATE_ERROR && SystemPowerRequestActive` を再確認したときのみ `PoClearPowerRequest` を実行（`STOP → START` 再開セッション保護・`ERROR` 状態維持）。
+  - `driver/stream_engine.c`：全非同期 DPC エラー遷移の単一合流点であるコールド `NuddcFailOutStreamLockedCold` 内でのみ `WdfWorkItemEnqueue` を呼出。
+  - `driver/driver.c`：`D0Exit`・`SurpriseRemoval`・`ReleaseHardware` で全 URB ドレイン後に `ControlLock` 外で `WdfWorkItemFlush` を実行（`ReleaseHardware` は `PoDeletePowerRequest` より前にフラッシュ完了を保証）。
+  - 実測（`v1.2.6` 対比）：`nuddc_drv.sys` Hot-6 = **`6,684 B (+0 B)`**（exact `/PDATA` `6,653 B (+0 B)`・先頭 14 ホット項目 `0x1000..0x3336` バイト完全一致・0 XMM / 0 `lfence` / 0 DIV / 0 `/GS` / 0 ObRef）、`PAGE = 36,366 B`（9 pg ≤ 36,864 B・SpinLock/RaiseIrql `0`）、`.data = 1,000 B (+0 B)`、`.rdata = 6,800 B (-8 B)`、`.text = 28,793 B`（8 pg・+128 B、`.text → PAGE` 呼出 `0`・XMM/lfence 増分 `0`）。
+- **Item 6 整合監査 ＆ §5 テスト拡充（`driver/stream_logic.h`・`tests/test_pacing.cpp`）**：
+  - 公開 WDF/USBDI 版 `nuddc_drv.sys` の WaveRT Zero-Copy（`PartialMdl`＋Chained-MDL）は `NuddcCalcWasapiSafeUrbQueue` / `NuddcIsWasapiUrbQueueSafe` でクランプとプール幾何が一元整合しており、Track C 固有の `+2 ms` 無言コピー落ち崖が存在しないことを確認。
+  - `NuddcShouldClearPowerRequestOnErrorCleanup`・`NuddcCalcFramesCeilFromMs`（`352.8 kHz` 64-bit 切上げ、`352×30=10560` 切捨て罠検出）を追加し、`tests/test_pacing.cpp` に Item 7/8 真理値表・競合モデル・全 8 レート×`P=3..100 ms`×3 モード WaveRT 整合スイープテストを追加（`test_pacing` 40/40 PASS）。
+- **検証ゲート全通過**：Kernel Release/Debug x64（4/4）＆ CMake Release/Debug x64（`nuddc-ctl`＋5 スイート）0 エラー / 0 警告、WDK PREfast `nuddc_drv` 8 TU・`nuddc_ks` 4 TU とも 0 欠陥、CTest Debug 5/5（69/69）・Release 10 周連続全 PASS（フレーク 0）、`InfVerif 6/6 VALID`、`ApiValidator 2/2 Universal`、`Inf2Cat 3/3 PASS`、静的 CRT・パス漏洩 0・Pure 7-bit ASCII 14/14 合格。
+
+</details>
+
+---
+
 ## `v1.2.6`（2026-12-31 — 先行版 / Preview）
 
 v1.2.4とv1.2.5から止まっていた音質に関わる改善、v1.2.5のバグ修正を含む先行版アップデートです。常時 100% ビットパーフェクト再生と従来の設定互換を維持したまま、**ハイレゾ（352.8 / 384 kHz）再生の静粛化・再生中のムダな裏処理の削減** による音質面の改善と、**ASIO／WASAPI／コントロールパネルの不具合修正** を行っています。

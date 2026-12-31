@@ -4088,17 +4088,20 @@ NUDDC_TEST(V127_TrackA8msQ3PoolGeometryReliabilityAndCl2Seqlock) {
         NUDDC_EXPECT_EQ(NuddcCalcOutPoolBytes(44100U, 0U, 9999U), 4096U);
     }
 
-    /* 2. D0Entry S3 abnormal resume & StartWaveRtStream failure wakeup predicates */
+    /* 2. D0Entry S3 abnormal resume & StartWaveRtStream failure wakeup predicates (Item 7) */
     {
-        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 0, 1), 1); /* HW gone on resume */
-        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 1, 0), 1); /* UAC2 re-init failed */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 0, 1), 1); /* HW gone on resume -> wake */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 0, 0), 1); /* HW gone + init fail -> wake */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 1, 0), 0); /* HW present + init fail -> defer to child */
         NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 1, 1, 1), 0); /* healthy resume */
         NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(0, 1, 0, 0), 0); /* initial boot D0 */
         NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1, 0, 0, 0), 0); /* no open WaveRT */
 
-        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(1, 0), 1); /* valid handle failed -> wake */
-        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(1, 1), 0); /* succeeded -> no wake */
-        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(0, 0), 0); /* invalid handle -> no spurious wake */
+        /* Item 7 Path A: parent StartWaveRtStream NEVER signals early on failure */
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(1, 0), 0);
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(1, 1), 0);
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(0, 0), 0);
+        NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(0, 1), 0);
     }
 
     /* 3. Idle SET_TUNING_LIVE rate resolution avoids stale stopped high-rate WASAPI clamp */
@@ -4178,6 +4181,197 @@ NUDDC_TEST(V127_TrackA8msQ3PoolGeometryReliabilityAndCl2Seqlock) {
         NUDDC_EXPECT_EQ(shm.Consumer.ActiveUrbMs, 4U);
         NUDDC_EXPECT_EQ(shm.Consumer.ActiveQueueCount, 4U);
         NUDDC_EXPECT_EQ(shm.Consumer.ActiveTuningGen, 43U);
+    }
+}
+
+NUDDC_TEST(V127_TrackCv0710_Item7Item8Item6And3528CeilBoundaries) {
+    /*
+     * 1. Item 7 (S3 Resume Wakeup Race Fix):
+     *    Exhaustive 16-state truth table for NuddcShouldSignalWaveRtOnD0Resume:
+     *    returns 1 ONLY when (isResume && ksStreamOpen && hwPresent == 0).
+     *    When hwPresent == 1 && initSucceeded == 0, parent MUST return 0 so child
+     *    OnPowerResumeLocked() publishes m_ResumeFailed = 1 before SignalNotifyEvents.
+     */
+    for (int isResume = 0; isResume <= 1; ++isResume) {
+        for (int ksOpen = 0; ksOpen <= 1; ++ksOpen) {
+            for (int hwPresent = 0; hwPresent <= 1; ++hwPresent) {
+                for (int initOk = 0; initOk <= 1; ++initOk) {
+                    const int expected = (isResume != 0 && ksOpen != 0 && hwPresent == 0) ? 1 : 0;
+                    NUDDC_EXPECT_EQ(
+                        NuddcShouldSignalWaveRtOnD0Resume(isResume, ksOpen, hwPresent, initOk),
+                        expected);
+                }
+            }
+        }
+    }
+    for (int hv = 0; hv <= 1; ++hv) {
+        for (int ok = 0; ok <= 1; ++ok) {
+            NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStartFail(hv, ok), 0);
+        }
+    }
+
+    /*
+     * 2. Item 8 (Async DPC NUDDC_STATE_ERROR PowerRequestSystemRequired Cleanup):
+     *    Exhaustive truth table across all NUDDC_STREAM_STATE values + race simulations.
+     */
+    const int allStates[] = {
+        static_cast<int>(NUDDC_STATE_CLOSED),
+        static_cast<int>(NUDDC_STATE_OPENED),
+        static_cast<int>(NUDDC_STATE_READY),
+        static_cast<int>(NUDDC_STATE_RUNNING),
+        static_cast<int>(NUDDC_STATE_STOPPING),
+        static_cast<int>(NUDDC_STATE_ERROR),
+        static_cast<int>(NUDDC_STATE_SUSPENDED)
+    };
+    for (int st : allStates) {
+        for (int hasPr = 0; hasPr <= 1; ++hasPr) {
+            for (int active = 0; active <= 1; ++active) {
+                const int expected =
+                    (st == static_cast<int>(NUDDC_STATE_ERROR) && hasPr != 0 && active != 0) ? 1 : 0;
+                NUDDC_EXPECT_EQ(
+                    NuddcShouldClearPowerRequestOnErrorCleanup(st, hasPr, active),
+                    expected);
+            }
+        }
+    }
+
+    /* Race model A: abandoned DPC ERROR clears PowerRequest once while keeping ERROR visible */
+    {
+        int streamState = static_cast<int>(NUDDC_STATE_ERROR);
+        int hasPr       = 1;
+        int prActive    = 1;
+        NUDDC_EXPECT_EQ(NuddcShouldClearPowerRequestOnErrorCleanup(streamState, hasPr, prActive), 1);
+        prActive = 0; /* Work item cleared PowerRequestSystemRequired */
+        NUDDC_EXPECT_EQ(streamState, static_cast<int>(NUDDC_STATE_ERROR));
+        /* Subsequent duplicate work item or STOP observes prActive == 0 (no double clear) */
+        NUDDC_EXPECT_EQ(NuddcShouldClearPowerRequestOnErrorCleanup(streamState, hasPr, prActive), 0);
+    }
+
+    /* Race model B: client calls STOP -> START before queued work item executes */
+    {
+        int streamState = static_cast<int>(NUDDC_STATE_RUNNING);
+        int hasPr       = 1;
+        int prActive    = 1; /* Held by the NEW session */
+        NUDDC_EXPECT_EQ(NuddcShouldClearPowerRequestOnErrorCleanup(streamState, hasPr, prActive), 0);
+        NUDDC_EXPECT_EQ(prActive, 1); /* New session's sleep inhibition preserved */
+    }
+
+    /*
+     * 3. Section 5 QA 352.8 kHz 64-bit ceil ms -> frames boundary tests:
+     *    Catch the ((352800 / 1000) * 30) = 10560 (< 30.00 ms) integer truncation trap.
+     */
+    {
+        const uint32_t trunc352_30 = (352800U / 1000U) * 30U; /* Broken truncation: 10560 = 29.93 ms */
+        const uint32_t ceil352_30  = NuddcCalcFramesCeilFromMs(352800U, 30U);
+        NUDDC_EXPECT_EQ(trunc352_30, 10560U);
+        NUDDC_EXPECT_EQ(ceil352_30, 10584U);
+        NUDDC_EXPECT_LT(trunc352_30, ceil352_30);
+
+        /* 352.8 kHz exact ceil unlocks 8ms x Q2 at P=24ms (8468f) and 8ms x Q3 at P=32ms (11290f),
+         * whereas truncated (352*24=8448, 352*32=11264) would falsely reject both! */
+        const uint32_t trunc352_24 = (352800U / 1000U) * 24U; /* 8448 */
+        const uint32_t ceil352_24  = NuddcCalcFramesCeilFromMs(352800U, 24U); /* 8468 */
+        NUDDC_EXPECT_EQ(ceil352_24, 8468U);
+        NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(352800U, trunc352_24, 2U, 0U, 8U, 2U), 0);
+        NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(352800U, ceil352_24,  2U, 0U, 8U, 2U), 1);
+
+        const uint32_t trunc352_32 = (352800U / 1000U) * 32U; /* 11264 */
+        const uint32_t ceil352_32  = NuddcCalcFramesCeilFromMs(352800U, 32U); /* 11290 */
+        NUDDC_EXPECT_EQ(ceil352_32, 11290U);
+        NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(352800U, trunc352_32, 2U, 0U, 8U, 3U), 0);
+        NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(352800U, ceil352_32,  2U, 0U, 8U, 3U), 1);
+
+        /* P=30ms @ 352.8k: 8ms x Q2 safe, 8ms x Q3 rejected */
+        NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(352800U, ceil352_30, 2U, 0U, 8U, 2U), 1);
+        NUDDC_EXPECT_EQ(NuddcIsWasapiUrbQueueSafe(352800U, ceil352_30, 2U, 0U, 8U, 3U), 0);
+
+        /* Exact ceil property across all V1 + v2 rates & zero guards (no 32-bit overflow) */
+        NUDDC_EXPECT_EQ(NuddcCalcFramesCeilFromMs(0U, 30U), 0U);
+        NUDDC_EXPECT_EQ(NuddcCalcFramesCeilFromMs(352800U, 0U), 0U);
+        NUDDC_EXPECT_EQ(NuddcCalcFramesCeilFromMs(768000U, 10000U), 7680000U); /* > UINT32_MAX before /1000 */
+        const uint32_t allRates[] = {
+            44100U, 48000U, 88200U, 96000U, 176400U, 192000U, 352800U, 384000U
+        };
+        for (uint32_t r : allRates) {
+            for (uint32_t ms = 1U; ms <= 100U; ++ms) {
+                const uint32_t f = NuddcCalcFramesCeilFromMs(r, ms);
+                const uint64_t exactNum = static_cast<uint64_t>(r) * static_cast<uint64_t>(ms);
+                NUDDC_EXPECT_GE(static_cast<uint64_t>(f) * 1000ULL, exactNum);
+                NUDDC_EXPECT_LT(static_cast<uint64_t>(f - 1U) * 1000ULL, exactNum);
+            }
+        }
+    }
+
+    /*
+     * 4. Item 6 WaveRT Clamp / Pool Geometry / Zero-Copy Consistency Full-Period Sweep:
+     *    Verify across all 8 V1 rates and P = 3..100 ms (including Track C cliff bands
+     *    P = 12..13, 24..25, 48..49, 64..65 ms) in Event Exclusive, Event Shared, and Push
+     *    modes that:
+     *      (a) Clamped (EffectiveUrbMs, EffectiveQueueCount) ALWAYS fits inside dual-query
+     *          pool limits (poolMaxUrb, poolMaxSlots);
+     *      (b) OutPoolBytes covers worst-case +0.5% (+5000 ppm) URB frames so PartialMdl /
+     *          PartialMdl2 & Spectre bounds mask never reject a clamped URB;
+     *      (c) Worst-case single URB frames strictly <= bufFrames so 32-bit WaveRT Zero-Copy
+     *          (direct + Chained-MDL wrap) has zero silent copy-fallback cliff at any period.
+     */
+    {
+        const uint32_t rates[] = {
+            44100U, 48000U, 88200U, 96000U, 176400U, 192000U, 352800U, 384000U
+        };
+        for (uint32_t r : rates) {
+            uint32_t rateMaxUrb = 0U, rateMaxSlots = 0U, rateMaxFb = 0U;
+            NuddcCalcRatePoolLimits(r, &rateMaxUrb, &rateMaxSlots, &rateMaxFb);
+
+            for (uint32_t pMs = 3U; pMs <= 100U; ++pMs) {
+                const uint32_t periodFrames = NuddcCalcFramesCeilFromMs(r, pMs);
+                const uint32_t bufFrames    = periodFrames * 2U;
+
+                const struct {
+                    uint32_t notifCount;
+                    uint32_t pktMode;
+                } kModes[] = {
+                    { 2U, 0U }, /* WASAPI Exclusive Event-Driven */
+                    { 2U, 1U }, /* WASAPI Shared Packet-Mode */
+                    { 0U, 0U }  /* WASAPI Push Mode */
+                };
+
+                for (const auto& m : kModes) {
+                    NUDDC_TUNING_PARAMS t{};
+                    NuddcTuningInitDefaults(&t, r);
+                    t.UrbMs         = 16U;
+                    t.UrbQueueCount = 6U;
+                    NuddcTuningApplyClampForWasapiEx(&t, r, bufFrames, m.notifCount, m.pktMode);
+
+                    uint32_t poolMaxUrb = 0U, poolMaxSlots = 0U, unusedQ = 0U, unusedU = 0U;
+                    NuddcCalcWasapiSafeUrbQueue(
+                        r, periodFrames, m.notifCount, m.pktMode,
+                        rateMaxUrb, NUDDC_MIN_QUEUE_COUNT, &poolMaxUrb, &unusedQ);
+                    NuddcCalcWasapiSafeUrbQueue(
+                        r, periodFrames, m.notifCount, m.pktMode,
+                        NUDDC_MIN_URB_MS, rateMaxSlots, &unusedU, &poolMaxSlots);
+
+                    NUDDC_EXPECT_LE(t.EffectiveUrbMs, poolMaxUrb);
+                    NUDDC_EXPECT_LE(t.EffectiveQueueCount, poolMaxSlots);
+
+                    /* Safety predicate agrees with clamped result whenever minimum 1ms x Q2 fits */
+                    if (NuddcIsWasapiUrbQueueSafe(r, periodFrames, m.notifCount, m.pktMode, 1U, 2U) != 0) {
+                        NUDDC_EXPECT_EQ(
+                            NuddcIsWasapiUrbQueueSafe(
+                                r, periodFrames, m.notifCount, m.pktMode,
+                                t.EffectiveUrbMs, t.EffectiveQueueCount),
+                            1);
+                    }
+
+                    /* Worst-case +0.5% (+5000 ppm) URB frames fit both OutPoolBytes & bufFrames (100% ZC) */
+                    const uint32_t outPoolBytes = NuddcCalcOutPoolBytes(r, poolMaxUrb, 776U);
+                    const uint32_t worstUrbFrames = static_cast<uint32_t>(
+                        (((static_cast<uint64_t>(r) * static_cast<uint64_t>(t.EffectiveUrbMs) * 1005ULL) + 999999ULL) /
+                         1000000ULL) + 1ULL);
+                    NUDDC_EXPECT_EQ(NuddcOutBoundsSpectreMask64(worstUrbFrames, outPoolBytes, 0xFFFFFFFFU), 0xFFFFFFFFU);
+                    NUDDC_EXPECT_LE(worstUrbFrames, bufFrames);
+                }
+            }
+        }
     }
 }
 

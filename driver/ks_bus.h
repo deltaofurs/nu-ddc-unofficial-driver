@@ -49,7 +49,7 @@ NuddcSignalWaveRtEventPack(
  * (used on SurpriseRemoval / StopAndDrain error wakeups).
  */
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void
+__declspec(noinline) void
 NuddcKsSignalAllNotifyEvents(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx
 );
