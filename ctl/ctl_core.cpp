@@ -2102,10 +2102,15 @@ TuningClampsDiagResult ClassifyTuningClampsDiag(uint32_t streamOwner,
     /* High-rate hardware safety auto-clamps (>= 352.8 kHz): validate every clamped bit */
     const uint32_t highRateAllowedMask =
         NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT | NUDDC_CLAMP_IIR_SHIFT_K |
-        NUDDC_CLAMP_FB_URB_MS | NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY;
+        NUDDC_CLAMP_FB_URB_MS | NUDDC_CLAMP_PACING_MODE | NUDDC_CLAMP_ZERO_COPY |
+        ((streamOwner == NUDDC_OWNER_WASAPI) ? NUDDC_CLAMP_PREROLL_MS : 0U);
     if (sampleRateHz >= 352800U && (flags & ~highRateAllowedMask) == 0U) {
         bool allValid = true;
-        if ((flags & NUDDC_CLAMP_URB_MS) != 0U) {
+        if ((flags & NUDDC_CLAMP_PREROLL_MS) != 0U &&
+            tuning.RateChangePrerollMs > NUDDC_MAX_WASAPI_EXCL_PREROLL_MS) {
+            allValid = false;
+        }
+        if (allValid && (flags & NUDDC_CLAMP_URB_MS) != 0U) {
             if (sampleRateHz >= 705600U) {
                 allValid = allValid && (tuning.UrbMs > 1U && tuning.EffectiveUrbMs == 1U);
             } else {
@@ -2114,31 +2119,37 @@ TuningClampsDiagResult ClassifyTuningClampsDiag(uint32_t streamOwner,
                 allValid = allValid && (ok8 || ok4);
             }
         }
-        if ((flags & NUDDC_CLAMP_QUEUE_COUNT) != 0U) {
+        if (allValid && (flags & NUDDC_CLAMP_QUEUE_COUNT) != 0U) {
             const uint32_t expectedMaxQ =
                 (sampleRateHz < 705600U && tuning.EffectiveUrbMs == 8U) ? 3U : 4U;
             allValid = allValid &&
                        (tuning.UrbQueueCount > expectedMaxQ &&
                         tuning.EffectiveQueueCount == expectedMaxQ);
         }
-        if ((flags & NUDDC_CLAMP_IIR_SHIFT_K) != 0U) {
+        if (allValid && (flags & NUDDC_CLAMP_IIR_SHIFT_K) != 0U) {
             allValid = allValid && isValidHighRateIirClamp();
         }
-        if ((flags & NUDDC_CLAMP_FB_URB_MS) != 0U) {
+        if (allValid && (flags & NUDDC_CLAMP_FB_URB_MS) != 0U) {
             const bool ultraFbClamp =
                 (sampleRateHz >= 705600U && tuning.FbUrbMs > 4U && tuning.EffectiveFbUrbMs == 4U);
             const bool sparseFbClamp = (sparseFbActive && tuning.EffectiveFbUrbMs == 16U);
             allValid = allValid && (ultraFbClamp || sparseFbClamp);
         }
-        if ((flags & NUDDC_CLAMP_PACING_MODE) != 0U) {
+        if (allValid && (flags & NUDDC_CLAMP_PACING_MODE) != 0U) {
             allValid = allValid &&
                        (tuning.PacingMode == NUDDC_PACING_INFRA_BLK16 &&
                         tuning.EffectiveUrbMs < 16U);
         }
         if (allValid) {
-            res.status  = TuningClampsDiagStatus::ExpectedHighRateClamp;
-            res.isInfo  = true;
-            res.message = formatClampMsg("High-rate safety auto-clamp active");
+            if ((flags & NUDDC_CLAMP_PREROLL_MS) != 0U) {
+                res.status  = TuningClampsDiagStatus::ExpectedWaveRtClamp;
+                res.isOk    = true;
+                res.message = formatClampMsg("WaveRT period auto-clamp active");
+            } else {
+                res.status  = TuningClampsDiagStatus::ExpectedHighRateClamp;
+                res.isInfo  = true;
+                res.message = formatClampMsg("High-rate safety auto-clamp active");
+            }
             return res;
         }
     }

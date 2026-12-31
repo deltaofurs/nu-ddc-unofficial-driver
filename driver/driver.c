@@ -25,6 +25,77 @@
 #pragma alloc_text(PAGE, NuddcEvtDeviceSurpriseRemoval)
 #endif
 
+/*
+ * Non-paged pure-GPR scalar memory zero/copy helpers:
+ *   - volatile UCHAR* head/tail + bulk volatile ULONG_PTR* (8B) loops.
+ *   - Immune to MSVC /O1 /O2 /GL memset/memcpy synthesis, 0 XMM, 0 rep.
+ *   - Fast for 64 B..48 KB DPC fallback buffers while dropping CRT memcpy/memset
+ *     and __cpu_features_init from .text.
+ */
+_Use_decl_annotations_
+__declspec(noinline) void
+NuddcZeroMemScalar(
+    PVOID  Dst,
+    SIZE_T Bytes
+)
+{
+    volatile UCHAR* d   = (volatile UCHAR*)Dst;
+    SIZE_T          rem = Bytes;
+
+    while (rem > 0U && (((ULONG_PTR)d) & (sizeof(ULONG_PTR) - 1U)) != 0U) {
+        *d++ = 0U;
+        rem--;
+    }
+    if (rem >= sizeof(ULONG_PTR)) {
+        volatile ULONG_PTR* d64    = (volatile ULONG_PTR*)d;
+        SIZE_T              qwords = rem / sizeof(ULONG_PTR);
+        while (qwords > 0U) {
+            *d64++ = 0U;
+            qwords--;
+        }
+        d    = (volatile UCHAR*)d64;
+        rem &= (sizeof(ULONG_PTR) - 1U);
+    }
+    while (rem > 0U) {
+        *d++ = 0U;
+        rem--;
+    }
+}
+
+_Use_decl_annotations_
+__declspec(noinline) void
+NuddcCopyMemScalar(
+    PVOID       Dst,
+    const VOID* Src,
+    SIZE_T      Bytes
+)
+{
+    volatile UCHAR*       d   = (volatile UCHAR*)Dst;
+    const volatile UCHAR* s   = (const volatile UCHAR*)Src;
+    SIZE_T                rem = Bytes;
+
+    while (rem > 0U && (((ULONG_PTR)d) & (sizeof(ULONG_PTR) - 1U)) != 0U) {
+        *d++ = *s++;
+        rem--;
+    }
+    if (rem >= sizeof(ULONG_PTR)) {
+        volatile ULONG_PTR*       d64    = (volatile ULONG_PTR*)d;
+        const volatile ULONG_PTR* s64    = (const volatile ULONG_PTR*)s;
+        SIZE_T                    qwords = rem / sizeof(ULONG_PTR);
+        while (qwords > 0U) {
+            *d64++ = *s64++;
+            qwords--;
+        }
+        d    = (volatile UCHAR*)d64;
+        s    = (const volatile UCHAR*)s64;
+        rem &= (sizeof(ULONG_PTR) - 1U);
+    }
+    while (rem > 0U) {
+        *d++ = *s++;
+        rem--;
+    }
+}
+
 /* Non-paged helper so PAGE-resident PnP callbacks never acquire SpinLock directly */
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
@@ -39,10 +110,10 @@ NuddcInvalidatePpmCacheLocked(
     }
 
     KeAcquireSpinLock(&DevCtx->Hot->LockLine.SpinLock, &oldIrql);
-    RtlZeroMemory(DevCtx->CachedRate16_48, sizeof(DevCtx->CachedRate16_48));
-    RtlZeroMemory(DevCtx->CachedRateValid, sizeof(DevCtx->CachedRateValid));
-    RtlZeroMemory(DevCtx->CachedFamilyBase16_48, sizeof(DevCtx->CachedFamilyBase16_48));
-    RtlZeroMemory(DevCtx->CachedFamilyValid, sizeof(DevCtx->CachedFamilyValid));
+    NuddcZeroMemScalar(DevCtx->CachedRate16_48, sizeof(DevCtx->CachedRate16_48));
+    NuddcZeroMemScalar(DevCtx->CachedFamilyBase16_48, sizeof(DevCtx->CachedFamilyBase16_48));
+    NuddcZeroMemScalar(DevCtx->CachedRateValid, sizeof(DevCtx->CachedRateValid));
+    NuddcZeroMemScalar(DevCtx->CachedFamilyValid, sizeof(DevCtx->CachedFamilyValid));
     DevCtx->Hot->Engine.PpmCacheHit             = 0U;
     DevCtx->Hot->Engine.FbSparseFallbackLatched = 0U;
     DevCtx->Hot->Engine.FbSparseConsecZeroLen   = 0U;
@@ -157,7 +228,8 @@ NuddcEvtDeviceAdd(
         return status;
     }
 
-    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
+    NuddcZeroMemScalar(&pnpCallbacks, sizeof(pnpCallbacks));
+    pnpCallbacks.Size                     = WDF_STRUCTURE_SIZE(WDF_PNPPOWER_EVENT_CALLBACKS);
     pnpCallbacks.EvtDevicePrepareHardware = NuddcEvtDevicePrepareHardware;
     pnpCallbacks.EvtDeviceReleaseHardware = NuddcEvtDeviceReleaseHardware;
     pnpCallbacks.EvtDeviceD0Entry         = NuddcEvtDeviceD0Entry;
@@ -190,7 +262,7 @@ NuddcEvtDeviceAdd(
     }
 
     devCtx = NuddcGetDeviceContext(device);
-    RtlZeroMemory(devCtx, sizeof(*devCtx));
+    NuddcZeroMemScalar(devCtx, sizeof(*devCtx));
     devCtx->Device = device;
 
     /*
@@ -262,7 +334,12 @@ NuddcEvtDeviceAdd(
         WDF_OBJECT_ATTRIBUTES_INIT(&queueAttrs);
         queueAttrs.ExecutionLevel = WdfExecutionLevelPassive;
 
-        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
+        NuddcZeroMemScalar(&queueConfig, sizeof(queueConfig));
+        queueConfig.Size         = WDF_STRUCTURE_SIZE(WDF_IO_QUEUE_CONFIG);
+        queueConfig.PowerManaged = WdfUseDefault;
+        queueConfig.DefaultQueue = TRUE;
+        queueConfig.DispatchType = WdfIoQueueDispatchParallel;
+        queueConfig.Settings.Parallel.NumberOfPresentedRequests = (ULONG)-1;
         queueConfig.EvtIoDeviceControl = NuddcEvtIoDeviceControl;
 
         status = WdfIoQueueCreate(device, &queueConfig, &queueAttrs, WDF_NO_HANDLE);
@@ -400,7 +477,7 @@ NuddcEvtDevicePrepareHardware(
 
     /* 5. Query USB_BUS_INTERFACE_USBDI_V1 for DISPATCH_LEVEL QueryBusTime (seed/recovery only) */
     if (!devCtx->HasBusInterface) {
-        RtlZeroMemory(&devCtx->BusInterface, sizeof(devCtx->BusInterface));
+        NuddcZeroMemScalar(&devCtx->BusInterface, sizeof(devCtx->BusInterface));
         status = WdfFdoQueryForInterface(
             Device,
             &USB_BUS_INTERFACE_USBDI_GUID,
@@ -415,7 +492,7 @@ NuddcEvtDevicePrepareHardware(
             if (NT_SUCCESS(status) && devCtx->BusInterface.InterfaceDereference != NULL) {
                 devCtx->BusInterface.InterfaceDereference(devCtx->BusInterface.BusContext);
             }
-            RtlZeroMemory(&devCtx->BusInterface, sizeof(devCtx->BusInterface));
+            NuddcZeroMemScalar(&devCtx->BusInterface, sizeof(devCtx->BusInterface));
             devCtx->HasBusInterface = FALSE;
         }
     }
@@ -425,7 +502,7 @@ NuddcEvtDevicePrepareHardware(
         COUNTED_REASON_CONTEXT reasonCtx;
         NTSTATUS               prStatus;
 
-        RtlZeroMemory(&reasonCtx, sizeof(reasonCtx));
+        NuddcZeroMemScalar(&reasonCtx, sizeof(reasonCtx));
         reasonCtx.Version      = DIAGNOSTIC_REASON_VERSION;
         reasonCtx.Flags        = DIAGNOSTIC_REASON_SIMPLE_STRING;
         reasonCtx.SimpleString = kPowerReasonString;
@@ -588,11 +665,12 @@ NuddcEvtDeviceD0Exit(
 }
 
 /*
- * PASSIVE_LEVEL async DPC error cleanup work item (Item 8; placed in non-paged .text
- * to preserve PAGE <= 9 pg while still running strictly at PASSIVE_LEVEL):
- * Releases PowerRequestSystemRequired if an async DPC faulted StreamState into
- * NUDDC_STATE_ERROR and the client never called STOP, preventing indefinite host
- * sleep inhibition while keeping StreamState == NUDDC_STATE_ERROR visible.
+ * Non-paged async DPC ERROR cleanup workitem callback (PASSIVE_LEVEL, 0 B PAGE, 0 B Hot-6):
+ * KA-2: performs full passive teardown (URB purge/drain, pool release, PowerRequest clear,
+ * IF 1 Alt 0 return, ActiveStreamOwner -> NONE, idle tuning restore) if an async DPC faulted
+ * the stream into NUDDC_STATE_ERROR and the client stays open/hung.
+ * Strictly idempotent under ControlLock (0 Stop+Restart race; lock order ControlLock -> SpinLock,
+ * never acquires PersistLock).
  */
 _Use_decl_annotations_
 VOID
@@ -600,10 +678,9 @@ NuddcEvtErrorCleanupWorkItem(
     WDFWORKITEM WorkItem
 )
 {
-    WDFDEVICE             device;
+    WDFDEVICE             device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PNUDDC_DEVICE_CONTEXT devCtx;
 
-    device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     if (device == NULL) {
         return;
     }
@@ -613,15 +690,78 @@ NuddcEvtErrorCleanupWorkItem(
     }
 
     NuddcAcquireControlLock(devCtx);
-    if (devCtx->PowerRequest != NULL &&
-        NuddcShouldClearPowerRequestOnErrorCleanup(
-            (int)ReadAcquire(&devCtx->StreamState),
-            1,
-            devCtx->SystemPowerRequestActive ? 1 : 0) != 0) {
-        (void)PoClearPowerRequest(devCtx->PowerRequest, PowerRequestSystemRequired);
-        devCtx->SystemPowerRequestActive = FALSE;
+    if (devCtx->Hot != NULL) {
+        BOOLEAN hwPresent   = (ReadAcquire(&devCtx->HardwarePresent) != 0) ? TRUE : FALSE;
+        BOOLEAN devInD0     = (ReadAcquire(&devCtx->DeviceInD0) != 0) ? TRUE : FALSE;
+        BOOLEAN canTalkToHw = (hwPresent && devInD0) ? TRUE : FALSE;
+
+        if (NuddcShouldRunErrorCleanupTeardown(
+                (int32_t)ReadAcquire(&devCtx->StreamState),
+                (int32_t)ReadAcquire(&devCtx->ActiveStreamOwner),
+                devCtx->Hot->Engine.RunningBiasActive,
+                devCtx->SystemPowerRequestActive ? 1U : 0U,
+                hwPresent ? 1U : 0U,
+                devInD0 ? 1U : 0U,
+                devCtx->CurrentAsAltSetting) != 0) {
+            NuddcStreamStopAndDrain(devCtx, canTalkToHw, TRUE, FALSE, FALSE);
+            NUDDC_LOG_INFO("Async ERROR workitem completed full passive teardown (canTalkToHw=%u)",
+                (unsigned)canTalkToHw);
+        }
     }
     NuddcReleaseControlLock(devCtx);
+}
+
+/*
+ * KA-2 Residual ERROR clear helper (non-paged .text, 0 B PAGE, 0 B Hot-6):
+ * Caller MUST hold DevCtx->ControlLock (may also hold Hot->LockLine.SpinLock at
+ * DISPATCH_LEVEL as in NuddcKsCloseStreamLocked).
+ *   - IncludeAsioShm == FALSE (WASAPI STOP / pin CLOSE): clears residual DevCtx->StreamState
+ *     ONLY (never touches asioHdr).
+ *   - IncludeAsioShm == TRUE  (ASIO IOCTL_NUDDC_STOP): clears residual ERROR when either
+ *     DevCtx->StreamState == ERROR or asioHdr->Consumer.StreamState == ERROR, synchronizing
+ *     both to READY/OPENED so cross-owner WASAPI STOP/CLOSE can never strand asioHdr at ERROR.
+ */
+_Use_decl_annotations_
+__declspec(noinline) VOID
+NuddcClearResidualErrorIfIdle(
+    PNUDDC_DEVICE_CONTEXT DevCtx,
+    BOOLEAN IncludeAsioShm
+)
+{
+    LONG              devState  = ReadAcquire(&DevCtx->StreamState);
+    LONG              curOwner  = ReadAcquire(&DevCtx->ActiveStreamOwner);
+    uint8_t           hwPresent = (ReadAcquire(&DevCtx->HardwarePresent) != 0) ? 1U : 0U;
+    uint8_t           devInD0   = (ReadAcquire(&DevCtx->DeviceInD0) != 0) ? 1U : 0U;
+    NUDDC_SHM_HEADER* asioHdr   = IncludeAsioShm ? (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa : NULL;
+    int               shouldClear;
+
+    if (IncludeAsioShm) {
+        LONG shmState = (asioHdr != NULL)
+                      ? ReadAcquire((volatile LONG*)&asioHdr->Consumer.StreamState)
+                      : (LONG)NUDDC_STATE_CLOSED;
+        shouldClear = NuddcShouldClearResidualErrorOnAsioStop(
+            (int32_t)devState,
+            (int32_t)shmState,
+            (int32_t)curOwner,
+            hwPresent,
+            devInD0);
+    } else {
+        shouldClear = NuddcShouldClearResidualErrorOnStop(
+            (int32_t)devState,
+            (int32_t)curOwner,
+            hwPresent,
+            devInD0);
+    }
+
+    if (shouldClear != 0) {
+        LONG nextState = (LONG)NuddcResolveResidualClearedStreamState(
+            (DevCtx->Shm.StreamOwnerFile != NULL) ? 1U : 0U,
+            DevCtx->Shm.FormatConfigured ? 1U : 0U);
+        WriteRelease(&DevCtx->StreamState, nextState);
+        if (asioHdr != NULL) {
+            WriteRelease((volatile LONG*)&asioHdr->Consumer.StreamState, nextState);
+        }
+    }
 }
 
 _Use_decl_annotations_
@@ -696,7 +836,7 @@ NuddcEvtDeviceReleaseHardware(
         if (devCtx->BusInterface.InterfaceDereference != NULL) {
             devCtx->BusInterface.InterfaceDereference(devCtx->BusInterface.BusContext);
         }
-        RtlZeroMemory(&devCtx->BusInterface, sizeof(devCtx->BusInterface));
+        NuddcZeroMemScalar(&devCtx->BusInterface, sizeof(devCtx->BusInterface));
         devCtx->HasBusInterface = FALSE;
     }
 

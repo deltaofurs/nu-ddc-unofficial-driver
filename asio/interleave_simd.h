@@ -39,10 +39,12 @@ StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t requestedSimdMode) n
 // Concrete PCM S32LE interleave kernels.
 // InterleavePcmS32_Avx2 is compiled in its own TU (interleave_avx2.cpp) with /arch:AVX2
 // so non-AVX2 hosts can safely load the DLL and fall back to SSE2 or Scalar.
+#if !(defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64))
 void InterleavePcmS32_Scalar(int32_t* dstInterleaved,
                              const int32_t* ch0,
                              const int32_t* ch1,
                              uint32_t frameCount) noexcept;
+#endif
 
 void InterleavePcmS32_Sse2(int32_t* dstInterleaved,
                            const int32_t* ch0,

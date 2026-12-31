@@ -369,6 +369,7 @@ NuddcKsCloseStreamLocked(
         eng->ActiveRateSlot = -1;
         clearedFmt          = TRUE;
     }
+    NuddcClearResidualErrorIfIdle(DevCtx, FALSE);
     NuddcKsClearBufferAndResetLocked(DevCtx);
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 
@@ -380,6 +381,9 @@ NuddcKsCloseStreamLocked(
  * Interface Reference / Dereference (real WDFDEVICE lifetime pin)
  * ========================================================================= */
 
+/* Empty NUL-terminated string in .rdata (0 FNODOBFM in .text; satisfies _In_z_ PCCH) */
+static const CHAR kNuddcKsEmptyRefFile[1] = { '\0' };
+
 static VOID
 NuddcKsBusInterfaceRef(
     _In_ PVOID Context
@@ -387,7 +391,7 @@ NuddcKsBusInterfaceRef(
 {
     PNUDDC_DEVICE_CONTEXT devCtx = (PNUDDC_DEVICE_CONTEXT)Context;
     if (devCtx != NULL && devCtx->Device != NULL) {
-        WdfObjectReference(devCtx->Device);
+        WdfObjectReferenceActual(devCtx->Device, NULL, __LINE__, kNuddcKsEmptyRefFile);
     }
 }
 
@@ -398,7 +402,7 @@ NuddcKsBusInterfaceDeref(
 {
     PNUDDC_DEVICE_CONTEXT devCtx = (PNUDDC_DEVICE_CONTEXT)Context;
     if (devCtx != NULL && devCtx->Device != NULL) {
-        WdfObjectDereference(devCtx->Device);
+        WdfObjectDereferenceActual(devCtx->Device, NULL, __LINE__, kNuddcKsEmptyRefFile);
     }
 }
 
@@ -544,7 +548,7 @@ NuddcKsBusInitInDeviceAdd(
     powerCaps.DeviceWake = PowerDeviceUnspecified;
     WdfDeviceSetPowerCapabilities(childPdo, &powerCaps);
 
-    busIf = kBusIfTemplate;
+    NuddcCopyMemScalar(&busIf, &kBusIfTemplate, sizeof(busIf));
     busIf.InterfaceHeader.Context = DevCtx;
 
     WDF_QUERY_INTERFACE_CONFIG_INIT(
@@ -709,7 +713,7 @@ NuddcKsQueryCaps(
         return STATUS_INVALID_PARAMETER;
     }
 
-    RtlZeroMemory(OutCaps, sizeof(*OutCaps));
+    NuddcZeroMemScalar(OutCaps, sizeof(*OutCaps));
 
     if (devCtx == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -1227,6 +1231,8 @@ NuddcKsStopWaveRtStream(
                        ReadAcquire(&devCtx->DeviceInD0) != 0) ? TRUE : FALSE;
         /* Clean WASAPI STOP/PAUSE uses graceful 16 ms click-free post-roll & retains pools */
         NuddcStreamStopAndDrain(devCtx, canTalkToHw, FALSE, canTalkToHw, canTalkToHw);
+    } else {
+        NuddcClearResidualErrorIfIdle(devCtx, FALSE);
     }
 
     /*
@@ -1294,16 +1300,6 @@ NuddcKsCloseWaveRtStream(
     }
 }
 
-/* Pure-GPR 48B scalar zero helper (prevents MSVC xorps/movups XMM in hot GetPosition) */
-static __declspec(noinline) void
-NuddcKsZeroPositionCold(
-    _Out_ PNUDDC_KS_POSITION OutPosition
-)
-{
-    C_ASSERT(sizeof(NUDDC_KS_POSITION) == 48U);
-    __stosq((unsigned __int64*)OutPosition, 0ULL, 6U);
-}
-
 /* Outlined SpinLock snapshot fallback (PosSnap is always kept in sync under SpinLock) */
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
@@ -1340,7 +1336,7 @@ NuddcKsGetPosition(
         return STATUS_INVALID_PARAMETER;
     }
     if (devCtx == NULL) {
-        NuddcKsZeroPositionCold(OutPosition);
+        NuddcZeroMemScalar(OutPosition, sizeof(*OutPosition));
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1352,7 +1348,7 @@ NuddcKsGetPosition(
         snap.StreamToken == 0U ||
         StreamHandle == NULL ||
         (ULONG_PTR)StreamHandle != (ULONG_PTR)snap.StreamToken) {
-        NuddcKsZeroPositionCold(OutPosition);
+        NuddcZeroMemScalar(OutPosition, sizeof(*OutPosition));
         return STATUS_INVALID_HANDLE;
     }
 

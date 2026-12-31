@@ -223,7 +223,7 @@ void PrintUsage() {
         "      Combined caps + stats + diag output in a single process / single device handle.\n");
 }
 
-void PrintClampedNote(uint32_t clampedFlags) {
+__declspec(noinline) void PrintDriverClampNote(uint32_t clampedFlags) {
     if (clampedFlags == 0U) {
         return;
     }
@@ -749,7 +749,7 @@ int CmdTune(uint32_t deviceIndex, int argc, char* argv[]) {
         WriteOutStr("[NOTE] --asio-cpu / --simd / --batch are ASIO-only settings; "
                     "stored for next ASIO stream (active WASAPI playback unaffected).\n");
     }
-    PrintClampedNote(eff.ClampedFlags);
+    PrintDriverClampNote(eff.ClampedFlags);
     return 0;
 }
 
@@ -798,7 +798,7 @@ int CmdPreset(uint32_t deviceIndex, int argc, char* argv[]) {
         WriteOut(sb);
     }
     PrintTuningSummary(eff, stats.SampleRateHz, hasAsioInfo ? &asioInfo : nullptr);
-    PrintClampedNote(eff.ClampedFlags);
+    PrintDriverClampNote(eff.ClampedFlags);
 
     const uint32_t recBuf = PresetRecommendedBufferFrames(preset);
     {

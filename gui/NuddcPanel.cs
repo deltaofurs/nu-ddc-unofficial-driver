@@ -720,13 +720,37 @@ namespace NuddcPanel
         public int IirK = 6;
         public string Pacing = "ds";
         public string StartMode = "explicit";
-        public string TargetAsioCpuArg = "auto";
         public string SimdMode = "sse2-nt";
         public int BatchRefill = 1;
         public int PpmCache = 1;
         public int PrerollMs = 40;
+        public string TargetAsioCpu = "keep";
         public string BufferFrames = "auto";
         public string SavedAt = string.Empty;
+
+        public static string NormalizeTargetAsioCpu(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) { return "keep"; }
+            string s = raw.Trim().ToLowerInvariant();
+            if (s.Length == 0 || s == "keep" || s == "unchanged") { return "keep"; }
+            if (s == "auto" || s == "default") { return "auto"; }
+            int cpu;
+            if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out cpu) &&
+                cpu >= 0 && cpu <= 63)
+            {
+                return cpu.ToString(CultureInfo.InvariantCulture);
+            }
+            return "keep";
+        }
+
+        public static bool TargetAsioCpuMatches(string savedCpu, string liveCpuArg)
+        {
+            string normSaved = NormalizeTargetAsioCpu(savedCpu);
+            if (string.Equals(normSaved, "keep", StringComparison.OrdinalIgnoreCase)) { return true; }
+            string normLive = NormalizeTargetAsioCpu(liveCpuArg);
+            if (string.Equals(normLive, "keep", StringComparison.OrdinalIgnoreCase)) { normLive = "auto"; }
+            return string.Equals(normSaved, normLive, StringComparison.OrdinalIgnoreCase);
+        }
 
         public static string NormalizeFbUrb(string raw)
         {
@@ -853,6 +877,7 @@ namespace NuddcPanel
             BatchRefill = NormalizeBatchMultiplier(BatchRefill);
             PpmCache = (PpmCache != 0) ? 1 : 0;
             PrerollMs = (PrerollMs == -1 || (PrerollMs >= 0 && PrerollMs <= 500)) ? PrerollMs : 40;
+            TargetAsioCpu = NormalizeTargetAsioCpu(TargetAsioCpu);
             BufferFrames = NormalizeBufferFrames(BufferFrames);
             if (SavedAt == null) { SavedAt = string.Empty; }
         }
@@ -881,6 +906,14 @@ namespace NuddcPanel
                 d.SimdMode = t.SimdMode;
                 d.BatchRefill = NormalizeBatchMultiplier(t.BatchMultiplier);
                 d.PpmCache = (t.PpmCacheReq != 0) ? 1 : 0;
+                string liveCpu = NormalizeTargetAsioCpu(t.TargetAsioCpuArg);
+                // Public Edition built-in presets preserve user's --asio-cpu (generic auto/OS-managed policy):
+                // persist explicit dedicated-core pins ("0".."63") so Custom recall restores them, while
+                // default "auto" saves as "keep" so Custom recall never clobbers a later CLI CPU pin.
+                d.TargetAsioCpu = (string.Equals(liveCpu, "auto", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(liveCpu, "keep", StringComparison.OrdinalIgnoreCase))
+                    ? "keep"
+                    : liveCpu;
                 if (t.IsPrerollClamped)
                 {
                     if (unclampedPrerollFallback.HasValue &&
@@ -933,6 +966,7 @@ namespace NuddcPanel
                    string.Equals(NormalizeSimdMode(SimdMode), NormalizeSimdMode(t.SimdMode), StringComparison.OrdinalIgnoreCase) &&
                    NormalizeBatchMultiplier(BatchRefill) == NormalizeBatchMultiplier(t.BatchMultiplier) &&
                    ((PpmCache != 0) == (t.PpmCacheReq != 0)) &&
+                   TargetAsioCpuMatches(TargetAsioCpu, t.TargetAsioCpuArg) &&
                    (t.IsPrerollClamped || PrerollMs < 0 || PrerollMs == t.RateChangePrerollMs);
         }
 
@@ -945,7 +979,7 @@ namespace NuddcPanel
         {
             string baseArgs = string.Format(
                 CultureInfo.InvariantCulture,
-                "tune --urb {0} --queue {1} --zerocopy {2} --fb-urb {3} --fb-align {4} --fb-sparse {5} --chained-mdl {6} --fb-filter {7} --k {8} --pacing {9} --start {10} --margin 6 --asio-cpu keep --simd {11} --batch {12} --telem {13} --ppm-cache {14}",
+                "tune --urb {0} --queue {1} --zerocopy {2} --fb-urb {3} --fb-align {4} --fb-sparse {5} --chained-mdl {6} --fb-filter {7} --k {8} --pacing {9} --start {10} --margin 6 --asio-cpu {15} --simd {11} --batch {12} --telem {13} --ppm-cache {14}",
                 NormalizeUrbMs(UrbMs),
                 (Queue >= 2 && Queue <= 6) ? Queue : 3,
                 (ZeroCopy != 0) ? 1 : 0,
@@ -960,7 +994,8 @@ namespace NuddcPanel
                 NormalizeSimdMode(SimdMode),
                 NormalizeBatchMultiplier(BatchRefill),
                 liveMonitorOn ? 1 : 0,
-                (PpmCache != 0) ? 1 : 0);
+                (PpmCache != 0) ? 1 : 0,
+                NormalizeTargetAsioCpu(TargetAsioCpu));
             if (PrerollMs >= 0 && PrerollMs <= 500)
             {
                 baseArgs += string.Format(CultureInfo.InvariantCulture, " --preroll {0}", PrerollMs);
@@ -1014,6 +1049,8 @@ namespace NuddcPanel
             t.BatchMultiplier = NormalizeBatchMultiplier(BatchRefill);
             t.PpmCacheReq = (PpmCache != 0) ? 1 : 0;
             t.RateChangePrerollMs = (PrerollMs >= 0 && PrerollMs <= 500) ? PrerollMs : 40;
+            string normCpu = NormalizeTargetAsioCpu(TargetAsioCpu);
+            t.TargetAsioCpuArg = string.Equals(normCpu, "keep", StringComparison.OrdinalIgnoreCase) ? "auto" : normCpu;
             return t;
         }
 
@@ -1058,6 +1095,7 @@ namespace NuddcPanel
                     d.BatchRefill = ReadInt(key, "BatchRefill", 1);
                     d.PpmCache = ReadInt(key, "PpmCache", 1);
                     d.PrerollMs = ReadInt(key, "PrerollMs", 40);
+                    d.TargetAsioCpu = ReadStr(key, "TargetAsioCpu", "keep");
                     d.BufferFrames = ReadStr(key, "BufferFrames", "auto");
                     d.SavedAt = ReadStr(key, "SavedAt", string.Empty);
                     d.NormalizeInPlace();
@@ -1099,6 +1137,7 @@ namespace NuddcPanel
                     key.SetValue("BatchRefill", data.BatchRefill, RegistryValueKind.DWord);
                     key.SetValue("PpmCache", data.PpmCache, RegistryValueKind.DWord);
                     key.SetValue("PrerollMs", data.PrerollMs, RegistryValueKind.DWord);
+                    key.SetValue("TargetAsioCpu", data.TargetAsioCpu, RegistryValueKind.String);
                     key.SetValue("BufferFrames", data.BufferFrames, RegistryValueKind.String);
                     key.SetValue("SavedAt", data.SavedAt, RegistryValueKind.String);
                     return true;
@@ -1123,6 +1162,10 @@ namespace NuddcPanel
             string matchedBuiltIn = DriverService.DetectMatchingPreset(currentTuning, sampleRateHz);
             if (!string.IsNullOrEmpty(matchedBuiltIn)) { return false; }
             if (existingSaved == null) { return true; }
+            if (!string.Equals(CustomPresetData.NormalizeTargetAsioCpu(existingSaved.TargetAsioCpu), "keep", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
             string existingBuiltIn = DriverService.DetectMatchingPreset(existingSaved.ToTuningSnapshotForMatch(), sampleRateHz);
             return !string.IsNullOrEmpty(existingBuiltIn);
         }
@@ -1595,6 +1638,9 @@ namespace NuddcPanel
 
         public static string DetectMatchingPreset(TuningSnapshot t, int sampleRateHz)
         {
+            // Public Edition built-in presets (ultra-quiet/balanced/low-latency/compat) preserve
+            // user's --asio-cpu via BuildLivePresetRequest (auto/OS-managed default), so preset
+            // matching is intentionally CPU-agnostic.
             if (t == null || !t.HasValues) { return string.Empty; }
             if (CustomPresetData.NormalizeBatchMultiplier(t.BatchMultiplier) != 1)
             {
@@ -4228,6 +4274,7 @@ namespace NuddcPanel
         private bool _enabledVisual = true;
         private bool _hoverA;
         private bool _hoverB;
+        private bool _focused;
         private int _visualState = -1;
 
         public event Action<SegmentedToggle, string> ValueChanged;
@@ -4246,6 +4293,7 @@ namespace NuddcPanel
             Height = 26;
             Width = 114;
             Focusable = true;
+            FocusVisualStyle = null;
             SnapsToDevicePixels = true;
 
             Grid grid = new Grid();
@@ -4289,33 +4337,68 @@ namespace NuddcPanel
             grid.Children.Add(_segB);
             Child = grid;
 
+            GotKeyboardFocus += delegate { if (!_focused) { _focused = true; UpdateVisuals(); } };
+            LostKeyboardFocus += delegate { if (_focused) { _focused = false; UpdateVisuals(); } };
             KeyDown += delegate(object s, KeyEventArgs e)
             {
-                if (!_enabledVisual) { return; }
-                if (e.Key == Key.Left && !_isA)
+                if (HandleKeyAction(e.Key, e.IsRepeat))
                 {
                     e.Handled = true;
-                    _isA = true;
-                    UpdateVisuals();
-                    if (ValueChanged != null) { ValueChanged(this, ValueA); }
-                }
-                else if (e.Key == Key.Right && _isA)
-                {
-                    e.Handled = true;
-                    _isA = false;
-                    UpdateVisuals();
-                    if (ValueChanged != null) { ValueChanged(this, ValueB); }
-                }
-                else if (e.Key == Key.Space || e.Key == Key.Enter)
-                {
-                    e.Handled = true;
-                    _isA = !_isA;
-                    UpdateVisuals();
-                    if (ValueChanged != null) { ValueChanged(this, _isA ? ValueA : ValueB); }
                 }
             };
 
             UpdateVisuals();
+        }
+
+        internal Brush BorderBrushForTest { get { return BorderBrush; } }
+
+        internal void SetKeyboardFocusVisualForTest(bool focused)
+        {
+            if (_focused == focused) { return; }
+            _focused = focused;
+            UpdateVisuals();
+        }
+
+        internal bool HandleKeyAction(Key key)
+        {
+            return HandleKeyAction(key, false);
+        }
+
+        internal bool HandleKeyAction(Key key, bool isRepeat)
+        {
+            if (!_enabledVisual) { return false; }
+            bool nextA;
+            if (key == Key.Space || key == Key.Enter)
+            {
+                nextA = !_isA;
+            }
+            else if (key == Key.Left)
+            {
+                nextA = true;
+            }
+            else if (key == Key.Right)
+            {
+                nextA = false;
+            }
+            else
+            {
+                return false;
+            }
+
+            // Swallow auto-repeat activation keys so ScrollViewer does not scroll and
+            // holding Space/Enter on synchronous toggles (e.g. NO-MMCSS) cannot bounce OFF->ON.
+            if (isRepeat)
+            {
+                return true;
+            }
+
+            if (_isA != nextA)
+            {
+                _isA = nextA;
+                UpdateVisuals();
+                if (ValueChanged != null) { ValueChanged(this, _isA ? ValueA : ValueB); }
+            }
+            return true;
         }
 
         private static Border CreateSegment(string label, out TextBlock tb)
@@ -4353,6 +4436,7 @@ namespace NuddcPanel
             {
                 _hoverA = false;
                 _hoverB = false;
+                _focused = false;
             }
             Cursor = enabled ? Cursors.Hand : Cursors.Arrow;
             _segA.Cursor = Cursor;
@@ -4362,7 +4446,7 @@ namespace NuddcPanel
 
         private void UpdateVisuals()
         {
-            int nextState = (_enabledVisual ? 1 : 0) | (_isA ? 2 : 0) | (_hoverA ? 4 : 0) | (_hoverB ? 8 : 0);
+            int nextState = (_enabledVisual ? 1 : 0) | (_isA ? 2 : 0) | (_hoverA ? 4 : 0) | (_hoverB ? 8 : 0) | (_focused ? 16 : 0);
             if (nextState == _visualState) { return; }
             _visualState = nextState;
 
@@ -4380,7 +4464,7 @@ namespace NuddcPanel
             }
 
             Background = UiTheme.SegTrackBg;
-            BorderBrush = UiTheme.SegTrackBorder;
+            BorderBrush = _focused ? UiTheme.AccentBlue : UiTheme.SegTrackBorder;
 
             if (_isA)
             {
@@ -5602,6 +5686,7 @@ namespace NuddcPanel
         public SelectableCard CardPresetCustom { get { return _cardPresetCustom; } }
         public Button SaveCustomPresetButton { get { return _btnSaveCustomPreset; } }
         public SelectableCard[] AllPresetCards { get { return new SelectableCard[] { _cardPresetUltraQuiet, _cardPresetBalanced, _cardPresetLowLatency, _cardPresetCompat, _cardPresetCustom }; } }
+        internal SegmentedToggle[] AllSegmentedTogglesForTest { get { return new SegmentedToggle[] { _togZeroCopy, _togFbAlign, _togFbSparse, _togChainedMdl, _togPpmCache, _togFbFilter, _togStartMode, _togNoMmcss }; } }
         public bool IsUnsavedCustomPillVisible { get { return _pillPresetCustom != null && _pillPresetCustom.Visibility == Visibility.Visible; } }
         public string CurrentGuideTitle { get { return _currentGuideHeadingText; } }
         public string CurrentDriverHelperText { get { return _txtDriverHelper != null ? (_txtDriverHelper.Text ?? string.Empty) : string.Empty; } }
@@ -9444,6 +9529,33 @@ namespace NuddcPanel
             {
                 failures.Add("Preset detection failed for low-latency.");
             }
+            // G3 (Public Edition generic CPU policy): built-in presets preserve user's --asio-cpu via
+            // BuildLivePresetRequest (auto/OS-managed default), so all 4 built-in presets MUST remain
+            // CPU-agnostic (NO hardcoded CPU #1/#2 requirement) and MUST NOT trigger spurious auto-save.
+            {
+                TuningSnapshot uqCpu3 = new TuningSnapshot(); uqCpu3.HasValues = true; uqCpu3.TargetAsioCpuArg = "3";
+                TuningSnapshot balCpu3 = new TuningSnapshot(); balCpu3.HasValues = true; balCpu3.UrbMsReq = 4; balCpu3.IirShiftKReq = 5; balCpu3.SimdMode = "sse2"; balCpu3.TargetAsioCpuArg = "3";
+                TuningSnapshot lowCpuAuto = t.Clone(); lowCpuAuto.TargetAsioCpuArg = "auto";
+                TuningSnapshot lowCpu3 = t.Clone(); lowCpu3.TargetAsioCpuArg = "3";
+                TuningSnapshot compatCpu3 = new TuningSnapshot();
+                compatCpu3.HasValues = true;
+                compatCpu3.UrbMsReq = 8; compatCpu3.QueueReq = 4; compatCpu3.ZeroCopy = 0;
+                compatCpu3.FbUrbReq = "4"; compatCpu3.FbAlign = 0; compatCpu3.FbSparseReq = 0;
+                compatCpu3.ChainedMdlReq = 0; compatCpu3.PpmCacheReq = 0;
+                compatCpu3.FbFilter = "legacy"; compatCpu3.Pacing = "simple";
+                compatCpu3.IirShiftKReq = 2; compatCpu3.StartMode = "asap";
+                compatCpu3.SimdMode = "avx2"; compatCpu3.RateChangePrerollMs = 0;
+                compatCpu3.TargetAsioCpuArg = "3";
+                if (DriverService.DetectMatchingPreset(uqCpu3, 48000) != "ultra-quiet" ||
+                    DriverService.DetectMatchingPreset(balCpu3, 48000) != "balanced" ||
+                    DriverService.DetectMatchingPreset(lowCpuAuto, 48000) != "low-latency" ||
+                    DriverService.DetectMatchingPreset(lowCpu3, 48000) != "low-latency" ||
+                    DriverService.DetectMatchingPreset(compatCpu3, 48000) != "compat" ||
+                    CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(uqCpu3, 48000, null))
+                {
+                    failures.Add("G3: Public Edition built-in presets must remain CPU-agnostic across auto and explicit --asio-cpu pins.");
+                }
+            }
             t.UrbMsReq = 16;
             if (DriverService.DetectMatchingPreset(t, 48000) != string.Empty)
             {
@@ -9660,15 +9772,114 @@ namespace NuddcPanel
                 // Restore clean values for subsequent roundtrip checks
                 CustomPresetStore.Save(toSave, testSubKey);
 
-                // Verify backward compatibility when BatchRefill value is missing from legacy HKCU CustomPreset
+                // Verify backward compatibility when BatchRefill or TargetAsioCpu value is missing from legacy HKCU CustomPreset
                 using (RegistryKey legacyKey = Registry.CurrentUser.OpenSubKey(testSubKey, true))
                 {
-                    if (legacyKey != null) { legacyKey.DeleteValue("BatchRefill", false); }
+                    if (legacyKey != null)
+                    {
+                        legacyKey.DeleteValue("BatchRefill", false);
+                        legacyKey.DeleteValue("TargetAsioCpu", false);
+                    }
                 }
                 CustomPresetData legacyLoaded = CustomPresetStore.Load(testSubKey);
-                if (legacyLoaded == null || legacyLoaded.BatchRefill != 1)
+                if (legacyLoaded == null || legacyLoaded.BatchRefill != 1 || legacyLoaded.TargetAsioCpu != "keep" ||
+                    !legacyLoaded.ToTuneArgs().Contains("--asio-cpu keep"))
                 {
-                    failures.Add("CustomPresetStore legacy backward-compat failed when BatchRefill key missing.");
+                    failures.Add("CustomPresetStore legacy backward-compat failed when BatchRefill/TargetAsioCpu key missing.");
+                }
+
+                // G3 (Public Edition): TargetAsioCpu normalization, dedicated-core roundtrip, "keep"/"auto"/corrupt-HKCU checks
+                if (CustomPresetData.NormalizeTargetAsioCpu(null) != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu(string.Empty) != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("   ") != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("keep") != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("KEEP") != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("unchanged") != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("auto") != "auto" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("AUTO") != "auto" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("default") != "auto" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("DEFAULT") != "auto" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("-1") != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("64") != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("999") != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("abc") != "keep" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("0") != "0" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("2") != "2" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("3") != "3" ||
+                    CustomPresetData.NormalizeTargetAsioCpu("63") != "63")
+                {
+                    failures.Add("G3: CustomPresetData.NormalizeTargetAsioCpu validation failed.");
+                }
+                TuningSnapshot cpu3Snap = customSnap.Clone();
+                cpu3Snap.TargetAsioCpuArg = "3";
+                CustomPresetData cpu3Data = CustomPresetData.FromSnapshot(cpu3Snap, 2048, "auto");
+                CustomPresetStore.Save(cpu3Data, testSubKey);
+                CustomPresetData reloadedCpu3 = CustomPresetStore.Load(testSubKey);
+                if (reloadedCpu3 == null || reloadedCpu3.TargetAsioCpu != "3" ||
+                    !reloadedCpu3.ToTuneArgs().Contains("--asio-cpu 3") ||
+                    !reloadedCpu3.ToTuneArgs(true).Contains("--asio-cpu 3") ||
+                    !reloadedCpu3.MatchesTuning(cpu3Snap))
+                {
+                    failures.Add("G3: CustomPresetStore dedicated-core TargetAsioCpu='3' roundtrip / ToTuneArgs / MatchesTuning failed.");
+                }
+                TuningSnapshot cpuAutoSnap = customSnap.Clone(); cpuAutoSnap.TargetAsioCpuArg = "auto";
+                TuningSnapshot cpu0Snap = customSnap.Clone(); cpu0Snap.TargetAsioCpuArg = "0";
+                TuningSnapshot cpu4Snap = customSnap.Clone(); cpu4Snap.TargetAsioCpuArg = "4";
+                if (reloadedCpu3 != null &&
+                    (reloadedCpu3.MatchesTuning(cpuAutoSnap) || reloadedCpu3.MatchesTuning(cpu0Snap) || reloadedCpu3.MatchesTuning(cpu4Snap)))
+                {
+                    failures.Add("G3: Saved TargetAsioCpu='3' falsely matched auto/0/4.");
+                }
+                // Public default "auto" saves as "keep" so recalling Custom never clobbers a later CLI CPU pin
+                CustomPresetData keepCpuData = CustomPresetData.FromSnapshot(cpuAutoSnap, 2048, "auto");
+                if (keepCpuData.TargetAsioCpu != "keep" ||
+                    !keepCpuData.ToTuneArgs().Contains("--asio-cpu keep") ||
+                    !keepCpuData.MatchesTuning(cpuAutoSnap) ||
+                    !keepCpuData.MatchesTuning(cpu3Snap))
+                {
+                    failures.Add("G3: Public default 'auto' snapshot must save TargetAsioCpu='keep', emit '--asio-cpu keep', and match auto/pinned live states.");
+                }
+                // Explicit HKCU TargetAsioCpu='auto'/'default' emits '--asio-cpu auto' and distinguishes explicit CPU pins
+                using (RegistryKey autoCpuKey = Registry.CurrentUser.OpenSubKey(testSubKey, true))
+                {
+                    if (autoCpuKey != null) { autoCpuKey.SetValue("TargetAsioCpu", "auto", RegistryValueKind.String); }
+                }
+                CustomPresetData explicitAutoCpu = CustomPresetStore.Load(testSubKey);
+                if (explicitAutoCpu == null || explicitAutoCpu.TargetAsioCpu != "auto" ||
+                    !explicitAutoCpu.ToTuneArgs().Contains("--asio-cpu auto") ||
+                    !explicitAutoCpu.MatchesTuning(cpuAutoSnap) ||
+                    explicitAutoCpu.MatchesTuning(cpu3Snap))
+                {
+                    failures.Add("G3: Explicit HKCU TargetAsioCpu='auto' roundtrip / ToTuneArgs / MatchesTuning failed.");
+                }
+                string[] badCpuRegVals = new string[] { "", "-1", "64", "bad", "keep" };
+                for (int bi = 0; bi < badCpuRegVals.Length; bi++)
+                {
+                    using (RegistryKey corruptKey = Registry.CurrentUser.OpenSubKey(testSubKey, true))
+                    {
+                        if (corruptKey != null) { corruptKey.SetValue("TargetAsioCpu", badCpuRegVals[bi], RegistryValueKind.String); }
+                    }
+                    CustomPresetData sanitized = CustomPresetStore.Load(testSubKey);
+                    if (sanitized == null || sanitized.TargetAsioCpu != "keep" || !sanitized.ToTuneArgs().Contains("--asio-cpu keep"))
+                    {
+                        failures.Add("G3: Corrupt/keep HKCU TargetAsioCpu='" + badCpuRegVals[bi] + "' did not normalize to 'keep'.");
+                    }
+                }
+                using (RegistryKey binCpuKey = Registry.CurrentUser.OpenSubKey(testSubKey, true))
+                {
+                    if (binCpuKey != null) { binCpuKey.SetValue("TargetAsioCpu", new byte[] { 1, 2 }, RegistryValueKind.Binary); }
+                }
+                CustomPresetData binCpuLoaded = CustomPresetStore.Load(testSubKey);
+                if (binCpuLoaded == null || binCpuLoaded.TargetAsioCpu != "keep" || !binCpuLoaded.ToTuneArgs().Contains("--asio-cpu keep"))
+                {
+                    failures.Add("G3: Corrupt REG_BINARY HKCU TargetAsioCpu did not fall back to 'keep'.");
+                }
+                // Anti-loss MUST protect an existing saved CustomPreset that pins an explicit TargetAsioCpu='3'
+                TuningSnapshot uqPinnedSnap = new TuningSnapshot(); uqPinnedSnap.HasValues = true; uqPinnedSnap.TargetAsioCpuArg = "3";
+                CustomPresetData uqPinnedSaved = CustomPresetData.FromSnapshot(uqPinnedSnap, 1024, "auto");
+                if (CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(customSnap, 48000, uqPinnedSaved))
+                {
+                    failures.Add("G3: Anti-loss MUST NOT overwrite an existing CustomPreset with explicit TargetAsioCpu='3'.");
                 }
 
                 // Verify "auto", "harmonic", and "harmonic-long" buffer roundtrips
@@ -9902,6 +10113,51 @@ namespace NuddcPanel
                 if (mw.CardPresetCustom.SubtitleText.IndexOf("クリックで保存済み設定に戻す", StringComparison.Ordinal) < 0)
                 {
                     failures.Add("Custom preset card revert subtitle missing when unsaved tweaks active: " + mw.CardPresetCustom.SubtitleText);
+                }
+
+                // G3 UI highlight checks under Public Edition's generic CPU policy:
+                // (a) ultra-quiet + --asio-cpu 3 still highlights ultra-quiet (BuildLivePresetRequest preserves CPU pin)
+                // (b) saved custom with explicit TargetAsioCpu='3' highlights Custom ('選択中') on CPU #3 and flips to
+                //     unsaved ('適用中（未保存）') when live CPU diverges to 'auto' or '4'.
+                if (d == 0)
+                {
+                    DriverStatusSnapshot uqCpu3UiSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                    uqCpu3UiSnap.Tuning.TargetAsioCpuArg = "3";
+                    mw.SetPreferCustomCardHighlightForTest(false);
+                    mw.SetSavedCustomPresetForTest(null);
+                    mw.ApplyStatusToUi(uqCpu3UiSnap);
+                    if (!mw.AllPresetCards[0].IsActiveState || mw.CardPresetCustom.IsActiveState || mw.IsUnsavedCustomPillVisible)
+                    {
+                        failures.Add("G3: Public Edition ultra-quiet + --asio-cpu 3 must remain highlighted as ultra-quiet.");
+                    }
+
+                    DriverStatusSnapshot customCpu3UiSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                    customCpu3UiSnap.Tuning.UrbMsReq = 8;
+                    customCpu3UiSnap.Tuning.UrbMsEff = 8;
+                    customCpu3UiSnap.Tuning.TargetAsioCpuArg = "3";
+                    CustomPresetData savedCpu3Ui = CustomPresetData.FromSnapshot(customCpu3UiSnap.Tuning, 1024, "auto", 40);
+                    mw.SetPreferCustomCardHighlightForTest(false);
+                    mw.SetSavedCustomPresetForTest(savedCpu3Ui);
+                    mw.ApplyStatusToUi(customCpu3UiSnap);
+                    if (mw.AllPresetCards[0].IsActiveState || !mw.CardPresetCustom.IsActiveState ||
+                        mw.CardPresetCustom.BadgeText != "選択中" || mw.IsUnsavedCustomPillVisible)
+                    {
+                        failures.Add("G3: Saved custom (URB 8ms + --asio-cpu 3) failed '選択中' highlight when live CPU matches #3.");
+                    }
+                    DriverStatusSnapshot customCpuAutoUiSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                    customCpuAutoUiSnap.Tuning.UrbMsReq = 8;
+                    customCpuAutoUiSnap.Tuning.UrbMsEff = 8;
+                    customCpuAutoUiSnap.Tuning.TargetAsioCpuArg = "auto";
+                    mw.ApplyStatusToUi(customCpuAutoUiSnap);
+                    if (!mw.CardPresetCustom.IsActiveState || mw.CardPresetCustom.BadgeText != "適用中（未保存）" || !mw.IsUnsavedCustomPillVisible)
+                    {
+                        failures.Add("G3: Saved custom with TargetAsioCpu='3' must show unsaved highlight when live CPU diverges to 'auto'.");
+                    }
+
+                    // Restore state for subsequent hybridWasapiSnap assertions
+                    mw.SetSavedCustomPresetForTest(otherSaved);
+                    mw.ApplyStatusToUi(hybridAsioSnap);
+                    mw.ApplyStatusToUi(hybridWasapiSnap);
                 }
 
                 if (mw.CurrentDropoutPillText != "音切れ: 0回（正常）")
@@ -10496,6 +10752,84 @@ namespace NuddcPanel
                 root.Measure(avail);
                 root.Arrange(new Rect(0, 0, avail.Width, avail.Height));
                 root.UpdateLayout();
+
+                // G2: Verify all 8 SegmentedToggle controls are keyboard-focusable with BorderBrush-only 0-shift focus
+                // and Space/Enter/Left/Right + auto-repeat hardening at 100/125/150% DPI.
+                SegmentedToggle[] allToggles = mw.AllSegmentedTogglesForTest;
+                if (allToggles.Length != 8)
+                {
+                    failures.Add("G2: Expected 8 SegmentedToggle controls, found " + allToggles.Length);
+                }
+                for (int ti = 0; ti < allToggles.Length; ti++)
+                {
+                    SegmentedToggle tog = allToggles[ti];
+                    if (tog == null || !tog.Focusable || tog.FocusVisualStyle != null || tog.BorderThickness != UiTheme.Thickness1)
+                    {
+                        failures.Add("G2: SegmentedToggle[" + ti + "] missing Focusable=true / FocusVisualStyle=null / Thickness1 at " + dpiLabels[d]);
+                    }
+                }
+                if (allToggles.Length == 8)
+                {
+                    Size sizeBeforeFocus = root.DesiredSize;
+                    allToggles[0].SetKeyboardFocusVisualForTest(true);
+                    allToggles[7].SetKeyboardFocusVisualForTest(true);
+                    root.Measure(avail);
+                    root.Arrange(new Rect(0, 0, avail.Width, avail.Height));
+                    root.UpdateLayout();
+                    if (Math.Abs(root.DesiredSize.Width - sizeBeforeFocus.Width) > 0.1 ||
+                        Math.Abs(root.DesiredSize.Height - sizeBeforeFocus.Height) > 0.1 ||
+                        root.DesiredSize.Width > avail.Width + 2.0 ||
+                        root.DesiredSize.Height > avail.Height + 2.0)
+                    {
+                        failures.Add("G2: SegmentedToggle keyboard focus border caused layout shift/overflow at " + dpiLabels[d]);
+                    }
+                    allToggles[0].SetKeyboardFocusVisualForTest(false);
+                    allToggles[7].SetKeyboardFocusVisualForTest(false);
+                }
+                if (d == 0)
+                {
+                    SegmentedToggle probeTog = new SegmentedToggle("--test", "ON", "1", "OFF", "0");
+                    int firedCount = 0;
+                    string lastFired = string.Empty;
+                    probeTog.ValueChanged += delegate(SegmentedToggle s, string v) { firedCount++; lastFired = v; };
+                    probeTog.SetKeyboardFocusVisualForTest(true);
+                    if (!ReferenceEquals(probeTog.BorderBrushForTest, UiTheme.AccentBlue) || probeTog.BorderThickness != UiTheme.Thickness1)
+                    {
+                        failures.Add("G2: SegmentedToggle focus visual must highlight BorderBrush with AccentBlue and keep Thickness1.");
+                    }
+                    probeTog.SetKeyboardFocusVisualForTest(false);
+                    if (!ReferenceEquals(probeTog.BorderBrushForTest, UiTheme.SegTrackBorder) || probeTog.BorderThickness != UiTheme.Thickness1)
+                    {
+                        failures.Add("G2: SegmentedToggle blur visual did not restore SegTrackBorder.");
+                    }
+                    if (!probeTog.HandleKeyAction(Key.Space) || probeTog.IsValueA || firedCount != 1 || lastFired != "0" ||
+                        !probeTog.HandleKeyAction(Key.Enter) || !probeTog.IsValueA || firedCount != 2 || lastFired != "1" ||
+                        !probeTog.HandleKeyAction(Key.Left) || !probeTog.IsValueA || firedCount != 2 ||
+                        !probeTog.HandleKeyAction(Key.Right) || probeTog.IsValueA || firedCount != 3 || lastFired != "0" ||
+                        !probeTog.HandleKeyAction(Key.Right) || probeTog.IsValueA || firedCount != 3 ||
+                        !probeTog.HandleKeyAction(Key.Left) || !probeTog.IsValueA || firedCount != 4 || lastFired != "1" ||
+                        probeTog.HandleKeyAction(Key.Tab))
+                    {
+                        failures.Add("G2: SegmentedToggle keyboard Space/Enter/Left/Right state transitions failed.");
+                    }
+                    if (!probeTog.HandleKeyAction(Key.Space, true) || !probeTog.IsValueA || firedCount != 4 ||
+                        !probeTog.HandleKeyAction(Key.Enter, true) || !probeTog.IsValueA || firedCount != 4 ||
+                        !probeTog.HandleKeyAction(Key.Left, true) || !probeTog.IsValueA || firedCount != 4 ||
+                        !probeTog.HandleKeyAction(Key.Right, true) || !probeTog.IsValueA || firedCount != 4 ||
+                        probeTog.HandleKeyAction(Key.Tab, true))
+                    {
+                        failures.Add("G2: SegmentedToggle repeat-key guard failed to swallow Space/Enter/Left/Right without firing.");
+                    }
+                    probeTog.SetKeyboardFocusVisualForTest(true);
+                    probeTog.SetInteractiveEnabled(false);
+                    if (!ReferenceEquals(probeTog.BorderBrushForTest, UiTheme.Hairline) ||
+                        probeTog.HandleKeyAction(Key.Space) || probeTog.HandleKeyAction(Key.Enter) ||
+                        probeTog.HandleKeyAction(Key.Left) || probeTog.HandleKeyAction(Key.Right) ||
+                        firedCount != 4)
+                    {
+                        failures.Add("G2: Disabled SegmentedToggle failed to block keyboard activation or clear focus border.");
+                    }
+                }
 
                 if (mw.NoMmcssRowBorder == null || mw.NoMmcssRowBorder.ActualWidth < 300.0 || mw.NoMmcssRowBorder.ActualHeight < 24.0)
                 {

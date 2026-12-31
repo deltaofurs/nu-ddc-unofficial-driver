@@ -173,6 +173,7 @@ __declspec(noinline) bool FillSilenceContiguousSse2NtNoFence(int32_t* dst,
 #endif
 }
 
+#if !(defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64))
 __declspec(noinline) void InterleaveNullSafe_Scalar(int32_t* dst,
                                                     const int32_t* ch0,
                                                     const int32_t* ch1,
@@ -196,6 +197,7 @@ __declspec(noinline) void InterleaveNullSafe_Scalar(int32_t* dst,
         }
     }
 }
+#endif
 
 __declspec(noinline) void InterleaveNullSafe_Sse2(int32_t* dst,
                                                   const int32_t* ch0,
@@ -624,6 +626,31 @@ SimdLevel DetectSimdLevel() noexcept
     int cpuInfo[4] = {0, 0, 0, 0};
     __cpuid(cpuInfo, 0);
     const int maxLeaf = cpuInfo[0];
+#if defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64)
+    // x86-64 architectural baseline guarantees SSE2; only probe AVX2 when leaf >= 7.
+    if (maxLeaf >= 7) {
+        int leaf1[4] = {0, 0, 0, 0};
+        __cpuid(leaf1, 1);
+
+        const bool hasOsxsave = (static_cast<uint32_t>(leaf1[2]) & (1U << 27)) != 0U;
+        const bool hasAvx     = (static_cast<uint32_t>(leaf1[2]) & (1U << 28)) != 0U;
+
+        if (hasOsxsave && hasAvx) {
+            // Verify OS has enabled XMM (bit 1) and YMM (bit 2) state saving via XCR0.
+            const unsigned __int64 xcr0 = _xgetbv(0);
+            if ((xcr0 & 0x6ULL) == 0x6ULL) {
+                int leaf7[4] = {0, 0, 0, 0};
+                __cpuidex(leaf7, 7, 0);
+                const bool hasAvx2 = (static_cast<uint32_t>(leaf7[1]) & (1U << 5)) != 0U;
+                if (hasAvx2) {
+                    return SimdLevel::Avx2;
+                }
+            }
+        }
+    }
+
+    return SimdLevel::Sse2;
+#else
     if (maxLeaf < 1) {
         return SimdLevel::Scalar;
     }
@@ -653,6 +680,7 @@ SimdLevel DetectSimdLevel() noexcept
     }
 
     return SimdLevel::Sse2;
+#endif
 }
 
 SimdLevel GetMaxSupportedSimdLevel() noexcept
@@ -671,10 +699,16 @@ StereoInterleaveFn SelectPcmS32Interleaver(SimdLevel level) noexcept
     case SimdLevel::Avx2:
         return &InterleavePcmS32_Avx2;
     case SimdLevel::Sse2:
+#if defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64)
+    case SimdLevel::Scalar:
+    default:
+        return &InterleavePcmS32_Sse2;
+#else
         return &InterleavePcmS32_Sse2;
     case SimdLevel::Scalar:
     default:
         return &InterleavePcmS32_Scalar;
+#endif
     }
 }
 
@@ -683,6 +717,19 @@ __declspec(noinline) StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t
     if (requestedSimdMode == NUDDC_SIMD_NOSIMD) {
         return &NuddcInterleavePcmS32NoSimd;
     }
+#if defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64)
+    // x86-64 architectural baseline guarantees SSE2/MOVNTDQ/MOVNTI.
+    if (requestedSimdMode == NUDDC_SIMD_NOSIMD_NT) {
+        return &NuddcInterleavePcmS32NoSimdNt;
+    }
+    if (requestedSimdMode == NUDDC_SIMD_AVX2) {
+        return SelectPcmS32Interleaver(GetMaxSupportedSimdLevel());
+    }
+    if (requestedSimdMode == NUDDC_SIMD_SSE2_NT) {
+        return &NuddcInterleavePcmS32Sse2Nt;
+    }
+    return &InterleavePcmS32_Sse2;
+#else
     const SimdLevel maxLevel = GetMaxSupportedSimdLevel();
     if (requestedSimdMode == NUDDC_SIMD_NOSIMD_NT) {
         return (maxLevel == SimdLevel::Scalar)
@@ -705,8 +752,10 @@ __declspec(noinline) StereoInterleaveFn ResolvePcmS32InterleaverForMode(uint32_t
         ? SimdLevel::Scalar
         : SimdLevel::Sse2;
     return SelectPcmS32Interleaver(clamped);
+#endif
 }
 
+#if !(defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64))
 // Portable scalar reference / pre-SSE2 fallback (cold /Os; SSE2 is baseline on Win10 x86/x64;
 // callers requesting strict zero-XMM codegen use NuddcInterleavePcmS32NoSimd*).
 void InterleavePcmS32_Scalar(int32_t* dstInterleaved,
@@ -729,6 +778,7 @@ void InterleavePcmS32_Scalar(int32_t* dstInterleaved,
         dstInterleaved[i * 2U + 1U] = ch1[i];
     }
 }
+#endif
 
 // Cold public NT wrappers (called by start() preroll and unit tests; hot ring commits
 // dispatch directly to InterleavePcmS32*Unfenced inside WriteInterleavedToRingUnchecked).
@@ -995,12 +1045,17 @@ __declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,
         }
     }
 
-    const SimdLevel maxLevel = GetMaxSupportedSimdLevel();
+#if !(defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64))
+    const bool hasSse2 = (GetMaxSupportedSimdLevel() != SimdLevel::Scalar);
+#endif
 
 #if defined(_M_X64) || defined(_M_IX86)
     using NtFillNoFenceFn = bool (*)(int32_t*, uint32_t, uint32_t) noexcept;
     NtFillNoFenceFn ntFillFn = nullptr;
-    if (maxLevel != SimdLevel::Scalar) {
+#if !(defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64))
+    if (hasSse2)
+#endif
+    {
         if (simdMode == NUDDC_SIMD_NOSIMD_NT) {
             ntFillFn = &FillSilenceContiguousNoSimdNtNoFence;
         } else if (simdMode == NUDDC_SIMD_SSE2_NT) {
@@ -1024,11 +1079,17 @@ __declspec(noinline) void WriteSilenceToRingForMode(int32_t* ringBase,
     // Default fill uses SSE2 temporal stores (SSE2 is baseline on Win10 x86/x64);
     // explicit 0-SIMD / 0-SIMD-NT modes and pre-SSE2 Scalar fallback dispatch to pure-integer helpers.
     using FillFn = void (*)(int32_t*, uint32_t, uint32_t) noexcept;
-    const FillFn fillFn = (maxLevel == SimdLevel::Scalar ||
+#if defined(NUDDC_ASIO_DLL_BUILD) && defined(_M_X64)
+    const FillFn fillFn = (simdMode == NUDDC_SIMD_NOSIMD)
+        ? &FillSilenceContiguousNoSimd
+        : &FillSilenceContiguous;
+#else
+    const FillFn fillFn = (!hasSse2 ||
                            simdMode == NUDDC_SIMD_NOSIMD ||
                            simdMode == NUDDC_SIMD_NOSIMD_NT)
         ? &FillSilenceContiguousNoSimd
         : &FillSilenceContiguous;
+#endif
 
     for (int seg = 0; seg < 2; ++seg) {
         if (segFrames[seg] > 0U) {

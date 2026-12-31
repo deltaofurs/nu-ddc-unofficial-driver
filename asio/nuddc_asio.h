@@ -226,6 +226,49 @@ inline void FreeAlignedHeap(void* ptr) noexcept
     }
 }
 
+// Pure cold recovery policy shared by NuddcAsioDriver::EnumerateOpenAndQueryCaps()
+// and unit tests. Guarantees 0 handle leak on any failure (including QueryCaps() failure).
+template <typename EnumFn, typename OpenFn, typename ResetFn, typename CapsFn, typename SetOpenErrFn>
+inline bool EnumerateOpenAndQueryCapsCore(EnumFn&& enumerateDevicePath,
+                                          OpenFn&& openDeviceHandle,
+                                          ResetFn&& resetHandleExclusive,
+                                          CapsFn&& queryCaps,
+                                          SetOpenErrFn&& onPreOpenError) noexcept
+{
+    HANDLE hOpened = INVALID_HANDLE_VALUE;
+    DWORD  openErr = ERROR_SUCCESS;
+    if (!enumerateDevicePath(hOpened, openErr)) {
+        resetHandleExclusive(INVALID_HANDLE_VALUE, true);
+        return false;
+    }
+    if (hOpened != INVALID_HANDLE_VALUE) {
+        resetHandleExclusive(hOpened, false);
+    } else if (openErr != ERROR_SUCCESS) {
+        onPreOpenError(openErr);
+        resetHandleExclusive(INVALID_HANDLE_VALUE, true);
+        return false;
+    } else if (!openDeviceHandle()) {
+        resetHandleExclusive(INVALID_HANDLE_VALUE, true);
+        return false;
+    }
+    if (!queryCaps()) {
+        resetHandleExclusive(INVALID_HANDLE_VALUE, true);
+        return false;
+    }
+    return true;
+}
+
+// Fast path: reopen cached device path; ONLY when that fails, fall back to re-enumeration + QueryCaps.
+template <typename OpenFn, typename ReenumFn>
+inline bool ReopenOrFallbackReenumerate(OpenFn&& openCachedHandle,
+                                        ReenumFn&& enumerateOpenAndQueryCaps) noexcept
+{
+    if (openCachedHandle()) {
+        return true;
+    }
+    return enumerateOpenAndQueryCaps();
+}
+
 // Thin COM implementation of Steinberg IASIO (21 methods + IUnknown 3 methods).
 // Inheriting directly from Steinberg's `IASIO` (common/iasiodrv.h) and building with MSVC
 // guarantees exact vtable layout and calling convention compatibility on both x64 and Win32/x86
@@ -301,10 +344,11 @@ private:
     bool      CheckAndNotifyPreferredBufferChange(uint64_t expectedBufGen) noexcept;
     void      StartPanelWatcherLocked(HANDLE hProcess, uint64_t expectedBufGen) noexcept;
     void      StopPanelWatcherLocked() noexcept;
-    bool      ProbeAndOpenNuddcDosDevice(bool& outHardError) noexcept;
-    bool      EnumerateDevicePath() noexcept;
+    bool      ProbeAndOpenNuddcDosDevice(HANDLE& outOpenedHandle, DWORD& outOpenErr) noexcept;
+    bool      EnumerateDevicePath(HANDLE& outOpenedHandle, DWORD& outOpenErr) noexcept;
+    NUDDC_NOINLINE bool EnumerateOpenAndQueryCaps() noexcept;
     bool      OpenDeviceHandle() noexcept;
-    void      SwapDeviceHandle(HANDLE newHandle) noexcept;
+    NUDDC_NOINLINE void ResetDeviceHandleExclusive(HANDLE newHandle, bool clearPath) noexcept;
     void      CloseDeviceHandle() noexcept;
     void      UnlockShmLocked() noexcept;
     void      EnsureShmActiveRangeLocked(size_t desiredBytes) noexcept;

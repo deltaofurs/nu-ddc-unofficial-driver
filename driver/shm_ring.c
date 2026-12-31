@@ -444,7 +444,7 @@ NuddcShmOpenStreamInCallerContext(
     ObReferenceObject(ownerProc);
 
     /* Initialize Page 0 metadata header via non-paged SystemPTE mapping (zero-filled page) */
-    RtlZeroMemory(kernelVa, NUDDC_SHM_HEADER_BYTES);
+    NuddcZeroMemScalar(kernelVa, NUDDC_SHM_HEADER_BYTES);
     hdr = (NUDDC_SHM_HEADER*)kernelVa;
     hdr->Meta.Magic              = NUDDC_ABI_MAGIC;
     hdr->Meta.AbiVersion         = NUDDC_ABI_VERSION;

@@ -28,6 +28,21 @@
 
 #include "../include/nuddc_abi.h"
 #include "../include/nuddc_ks_bus.h"
+
+/* Non-paged pure-GPR scalar memory helpers (defined in driver.c; 0 XMM, 0 rep, 0 CRT memset/memcpy) */
+void
+NuddcZeroMemScalar(
+    _Out_writes_bytes_all_(Bytes) PVOID Dst,
+    _In_ SIZE_T Bytes
+);
+
+void
+NuddcCopyMemScalar(
+    _Out_writes_bytes_all_(Bytes) PVOID Dst,
+    _In_reads_bytes_(Bytes) const VOID* Src,
+    _In_ SIZE_T Bytes
+);
+
 #include "uac2_desc_parse.h"
 #pragma warning(push)
 #pragma warning(disable: 28170) /* frozen pacing_core.h PAGE inline helpers */

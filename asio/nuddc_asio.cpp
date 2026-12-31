@@ -1145,9 +1145,11 @@ NUDDC_NOINLINE void NuddcAsioDriver::SignalPendingIoCancel() noexcept
     ReleaseSRWLockShared(&m_shm.shmLock);
 }
 
-NUDDC_NOINLINE bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(bool& outHardError) noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(HANDLE& outOpenedHandle,
+                                                                DWORD& outOpenErr) noexcept
 {
-    outHardError    = false;
+    outOpenedHandle = INVALID_HANDLE_VALUE;
+    outOpenErr      = ERROR_SUCCESS;
     m_devicePath[0] = L'\0';
 
     // [RT6-1 / A11a] Zero-DLL device discovery via KERNEL32!QueryDosDeviceW(nullptr, ...)
@@ -1195,7 +1197,7 @@ NUDDC_NOINLINE bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(bool& outHardErr
     }
     ScopedProcessHeapAlloc dosBufGuard(dosBuf);
 
-    bool opened = false;
+    bool matched = false;
     (void)ForEachNuddcDosDeviceInQueryBuffer(
         dosBuf, writtenChars, usedCap,
         [&](const wchar_t* entry, size_t entryLen) noexcept -> bool {
@@ -1213,8 +1215,9 @@ NUDDC_NOINLINE bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(bool& outHardErr
             HANDLE hDev = OpenNuddcDeviceFile(candidate);
             if (hDev != INVALID_HANDLE_VALUE) {
                 std::wmemcpy(m_devicePath, candidate, 4U + entryLen + 1U);
-                SwapDeviceHandle(hDev);
-                opened = true;
+                outOpenedHandle = hDev;
+                outOpenErr      = ERROR_SUCCESS;
+                matched         = true;
                 return true;
             }
 
@@ -1222,20 +1225,29 @@ NUDDC_NOINLINE bool NuddcAsioDriver::ProbeAndOpenNuddcDosDevice(bool& outHardErr
             if (IsNuddcAccessConflictError(err)) {
                 // Real live device reported sharing violation / busy / access denied:
                 // stop immediately and do NOT fall back to cfgmgr32.dll.
-                SetErrorMessage("CreateFileW on NU-DDC failed (err=%lu)", err);
-                outHardError = true;
+                outOpenedHandle = INVALID_HANDLE_VALUE;
+                outOpenErr      = err;
+                matched         = true;
                 return true;
             }
             // Stale / unplugged PnP symlink: skip and continue scanning.
             return false;
         });
 
-    return opened;
+    return matched;
 }
 
-NUDDC_NOINLINE bool NuddcAsioDriver::EnumerateDevicePath() noexcept
+NUDDC_NOINLINE bool NuddcAsioDriver::EnumerateDevicePath(HANDLE& outOpenedHandle,
+                                                         DWORD& outOpenErr) noexcept
 {
+    outOpenedHandle = INVALID_HANDLE_VALUE;
+    outOpenErr      = ERROR_SUCCESS;
     m_devicePath[0] = L'\0';
+
+    // [RT6-1] Primary: zero-DLL QueryDosDeviceW discovery + single-CreateFileW handoff.
+    if (ProbeAndOpenNuddcDosDevice(outOpenedHandle, outOpenErr)) {
+        return true;
+    }
 
     // Dynamically load cfgmgr32.dll strictly from System32 and release on all exit paths,
     // eliminating static SETUPAPI.dll linkage and its transitive DLL/thread overhead.
@@ -1351,7 +1363,7 @@ NUDDC_NOINLINE bool NuddcAsioDriver::EnumerateDevicePath() noexcept
 NUDDC_NOINLINE bool NuddcAsioDriver::OpenDeviceHandle() noexcept
 {
     if (m_devicePath[0] == L'\0') {
-        SwapDeviceHandle(INVALID_HANDLE_VALUE);
+        ResetDeviceHandleExclusive(INVALID_HANDLE_VALUE, false);
         return false;
     }
 
@@ -1359,20 +1371,24 @@ NUDDC_NOINLINE bool NuddcAsioDriver::OpenDeviceHandle() noexcept
     HANDLE hDev = OpenNuddcDeviceFile(m_devicePath);
     if (hDev == INVALID_HANDLE_VALUE) {
         SetErrorMessage("CreateFileW on NU-DDC failed (err=%lu)", GetLastError());
-        SwapDeviceHandle(INVALID_HANDLE_VALUE);
+        ResetDeviceHandleExclusive(INVALID_HANDLE_VALUE, false);
         return false;
     }
 
-    SwapDeviceHandle(hDev);
+    ResetDeviceHandleExclusive(hDev, false);
     return true;
 }
 
-NUDDC_NOINLINE void NuddcAsioDriver::SwapDeviceHandle(HANDLE newHandle) noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::ResetDeviceHandleExclusive(HANDLE newHandle,
+                                                                bool clearPath) noexcept
 {
     AcquireSRWLockExclusive(&m_shm.shmLock);
     CloseDeviceHandle();
     m_lc.hDevice = newHandle;
     ReleaseSRWLockExclusive(&m_shm.shmLock);
+    if (clearPath) {
+        m_devicePath[0] = L'\0';
+    }
 }
 
 NUDDC_NOINLINE void NuddcAsioDriver::CloseDeviceHandle() noexcept
@@ -1559,6 +1575,20 @@ NUDDC_NOINLINE void NuddcAsioDriver::ResetStreamStateLocked() noexcept
     m_lc.callbacks          = {};
 }
 
+NUDDC_NOINLINE bool NuddcAsioDriver::EnumerateOpenAndQueryCaps() noexcept
+{
+    const bool ok = EnumerateOpenAndQueryCapsCore(
+        [this](HANDLE& h, DWORD& err) noexcept { return EnumerateDevicePath(h, err); },
+        [this]() noexcept { return OpenDeviceHandle(); },
+        [this](HANDLE h, bool clearPath) noexcept { ResetDeviceHandleExclusive(h, clearPath); },
+        [this]() noexcept { return QueryCaps(); },
+        [this](DWORD err) noexcept { SetErrorMessage("CreateFileW on NU-DDC failed (err=%lu)", err); });
+    if (ok) {
+        m_errorMessage[0] = '\0';
+    }
+    return ok;
+}
+
 NUDDC_NOINLINE void NuddcAsioDriver::ReleaseStreamAndReopenHandle() noexcept
 {
     // Caller guarantees m_lc.lifecycleLock is held and worker thread is stopped/joined.
@@ -1573,8 +1603,12 @@ NUDDC_NOINLINE void NuddcAsioDriver::ReleaseStreamAndReopenHandle() noexcept
     // SignalPendingIoCancel() calls on MTA hosts never race with CloseHandle.
     CloseNotifyEvent();
 
-    if (!m_initialized.load(std::memory_order_acquire) || !OpenDeviceHandle()) {
+    if (!m_initialized.load(std::memory_order_acquire) ||
+        !ReopenOrFallbackReenumerate(
+            [this]() noexcept { return OpenDeviceHandle(); },
+            [this]() noexcept { return EnumerateOpenAndQueryCaps(); })) {
         m_initialized.store(false, std::memory_order_release);
+        // Device disappeared/uninitialized: release retained backing VA and `.text`/`this` pins.
         FreeDoubleBuffers(/*releaseBackingVa=*/true);
     }
 }
@@ -1970,24 +2004,7 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
     m_errorMessage[0] = '\0';
     m_cancelPendingIo.store(false, std::memory_order_release);
 
-    bool dosHardError = false;
-    if (!ProbeAndOpenNuddcDosDevice(dosHardError)) {
-        if (dosHardError) {
-            m_devicePath[0] = L'\0';
-            return ASIOFalse;
-        }
-        // Cold fallback to dynamically loaded cfgmgr32.dll only on 0 live QueryDosDeviceW hits.
-        if (!EnumerateDevicePath()) {
-            return ASIOFalse;
-        }
-        if (!OpenDeviceHandle()) {
-            m_devicePath[0] = L'\0';
-            return ASIOFalse;
-        }
-    }
-    if (!QueryCaps()) {
-        SwapDeviceHandle(INVALID_HANDLE_VALUE);
-        m_devicePath[0] = L'\0';
+    if (!EnumerateOpenAndQueryCaps()) {
         return ASIOFalse;
     }
 
@@ -1998,8 +2015,7 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
     if (hIoCancel == nullptr) {
         const DWORD evtErr = GetLastError();
         SetErrorMessage("CreateEventW(cancel) failed (err=%lu)", evtErr);
-        SwapDeviceHandle(INVALID_HANDLE_VALUE);
-        m_devicePath[0] = L'\0';
+        ResetDeviceHandleExclusive(INVALID_HANDLE_VALUE, true);
         return ASIOFalse;
     }
     AcquireSRWLockExclusive(&m_shm.shmLock);

@@ -4694,4 +4694,220 @@ NUDDC_TEST(V128_CrossModeFbCounterRecoveryAllowsStopPpmFlush) {
     NUDDC_EXPECT_EQ(fbSparseConsecZeroLen, static_cast<uint8_t>(0U));
 }
 
+NUDDC_TEST(Ka2ErrorCleanupIdempotencyCrossOwnerIsolationAndResidualStopClear) {
+    /*
+     * 1. KA-2 NuddcEvtErrorCleanupWorkItem idempotency guard (exhaustive truth table):
+     *    Tear down ONLY iff StreamState == ERROR and at least one runtime resource
+     *    (ActiveStreamOwner != NONE, RunningBiasActive != 0, SystemPowerRequestActive != 0,
+     *     or HardwarePresent && DeviceInD0 && CurrentAsAltSetting != 0) is still held.
+     */
+    const int32_t allStates[] = {
+        NUDDC_STATE_CLOSED,
+        NUDDC_STATE_OPENED,
+        NUDDC_STATE_READY,
+        NUDDC_STATE_RUNNING,
+        NUDDC_STATE_STOPPING,
+        NUDDC_STATE_ERROR,
+        NUDDC_STATE_SUSPENDED
+    };
+    const int32_t allOwners[] = {
+        NUDDC_OWNER_NONE,
+        NUDDC_OWNER_ASIO,
+        NUDDC_OWNER_WASAPI
+    };
+
+    for (int32_t st : allStates) {
+        for (int32_t owner : allOwners) {
+            for (uint8_t bias = 0U; bias <= 1U; ++bias) {
+                for (uint8_t pwr = 0U; pwr <= 1U; ++pwr) {
+                    for (uint8_t hw = 0U; hw <= 1U; ++hw) {
+                        for (uint8_t d0 = 0U; d0 <= 1U; ++d0) {
+                            for (uint8_t alt = 0U; alt <= 1U; ++alt) {
+                                const int expected =
+                                    (st == static_cast<int32_t>(NUDDC_STATE_ERROR) &&
+                                     (owner != static_cast<int32_t>(NUDDC_OWNER_NONE) ||
+                                      bias != 0U ||
+                                      pwr != 0U ||
+                                      (hw != 0U && d0 != 0U && alt != 0U))) ? 1 : 0;
+                                NUDDC_EXPECT_EQ(
+                                    NuddcShouldRunErrorCleanupTeardown(st, owner, bias, pwr, hw, d0, alt),
+                                    expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Explicit idempotency & Stop+Restart race spot checks */
+    NUDDC_EXPECT_EQ(NuddcShouldRunErrorCleanupTeardown(NUDDC_STATE_ERROR, NUDDC_OWNER_NONE, 0U, 0U, 1U, 1U, 0U), 0);   /* Already cleaned -> idempotent no-op */
+    NUDDC_EXPECT_EQ(NuddcShouldRunErrorCleanupTeardown(NUDDC_STATE_ERROR, NUDDC_OWNER_NONE, 0U, 0U, 0U, 1U, 1U), 0);   /* Unplugged + Alt!=0 -> no EP0 attempt */
+    NUDDC_EXPECT_EQ(NuddcShouldRunErrorCleanupTeardown(NUDDC_STATE_ERROR, NUDDC_OWNER_NONE, 0U, 0U, 1U, 0U, 1U), 0);   /* D3 + Alt!=0 -> no EP0 attempt */
+    NUDDC_EXPECT_EQ(NuddcShouldRunErrorCleanupTeardown(NUDDC_STATE_ERROR, NUDDC_OWNER_NONE, 0U, 0U, 1U, 1U, 1U), 1);   /* Attached D0 Alt 1 stuck -> tear down */
+    NUDDC_EXPECT_EQ(NuddcShouldRunErrorCleanupTeardown(NUDDC_STATE_ERROR, NUDDC_OWNER_WASAPI, 0U, 0U, 0U, 0U, 0U), 1); /* Owner stuck -> tear down */
+    NUDDC_EXPECT_EQ(NuddcShouldRunErrorCleanupTeardown(NUDDC_STATE_ERROR, NUDDC_OWNER_NONE, 1U, 0U, 0U, 0U, 0U), 1);   /* RunningBias stuck -> tear down */
+    NUDDC_EXPECT_EQ(NuddcShouldRunErrorCleanupTeardown(NUDDC_STATE_ERROR, NUDDC_OWNER_NONE, 0U, 1U, 0U, 0U, 0U), 1);   /* PowerRequest stuck -> tear down */
+    NUDDC_EXPECT_EQ(NuddcShouldRunErrorCleanupTeardown(NUDDC_STATE_RUNNING, NUDDC_OWNER_ASIO, 1U, 1U, 1U, 1U, 1U), 0); /* Client restarted cleanly -> never abort */
+
+    /*
+     * 2. KA-2 Cross-Owner Isolation predicates in NuddcStreamStopAndDrainInternal (exhaustive):
+     *    - WASAPI async ERROR with HW present (hwGone=0) MUST NOT poison asioHdr or wake ASIO.
+     *    - ASIO async ERROR with HW present (hwGone=0) MUST NOT wake idle WASAPI WaveRT.
+     *    - Physical disconnect (markErr=1, hwGone=1) notifies both ASIO (!forSuspend) and WASAPI.
+     */
+    for (int32_t prevOwner : allOwners) {
+        for (uint8_t hwGone = 0U; hwGone <= 1U; ++hwGone) {
+            const int expMarkAsio = (prevOwner == static_cast<int32_t>(NUDDC_OWNER_ASIO) || hwGone != 0U) ? 1 : 0;
+            NUDDC_EXPECT_EQ(NuddcShouldMarkAsioShmErrorOnStop(prevOwner, hwGone), expMarkAsio);
+
+            for (uint8_t markErr = 0U; markErr <= 1U; ++markErr) {
+                const int expSigWaveRt =
+                    (prevOwner == static_cast<int32_t>(NUDDC_OWNER_WASAPI) ||
+                     (markErr != 0U && hwGone != 0U)) ? 1 : 0;
+                NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStop(prevOwner, markErr, hwGone), expSigWaveRt);
+
+                for (uint8_t forSusp = 0U; forSusp <= 1U; ++forSusp) {
+                    const int expSigAsio =
+                        (forSusp == 0U &&
+                         (prevOwner == static_cast<int32_t>(NUDDC_OWNER_ASIO) ||
+                          (markErr != 0U && hwGone != 0U))) ? 1 : 0;
+                    NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStop(forSusp, prevOwner, markErr, hwGone), expSigAsio);
+                }
+            }
+        }
+    }
+
+    /* Critical cross-owner fault scenarios */
+    NUDDC_EXPECT_EQ(NuddcShouldMarkAsioShmErrorOnStop(NUDDC_OWNER_WASAPI, 0U), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStop(0U, NUDDC_OWNER_WASAPI, 1U, 0U), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStop(NUDDC_OWNER_WASAPI, 1U, 0U), 1);
+
+    NUDDC_EXPECT_EQ(NuddcShouldMarkAsioShmErrorOnStop(NUDDC_OWNER_ASIO, 0U), 1);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStop(0U, NUDDC_OWNER_ASIO, 1U, 0U), 1);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStop(NUDDC_OWNER_ASIO, 1U, 0U), 0);
+
+    /* Hardware unplug (SurpriseRemoval / ReleaseHardware) wakes both open owners */
+    NUDDC_EXPECT_EQ(NuddcShouldMarkAsioShmErrorOnStop(NUDDC_OWNER_NONE, 1U), 1);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStop(0U, NUDDC_OWNER_NONE, 1U, 1U), 1);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStop(NUDDC_OWNER_NONE, 1U, 1U), 1);
+
+    /* S3 Suspend never wakes ASIO */
+    NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStop(1U, NUDDC_OWNER_ASIO, 0U, 0U), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStop(1U, NUDDC_OWNER_ASIO, 1U, 1U), 0);
+
+    /*
+     * 3. KA-2 Residual ERROR clear on STOP / CLOSE (NuddcHandleStop, NuddcKsStopWaveRtStream,
+     *    NuddcKsCloseStreamLocked):
+     *    Clear ONLY iff StreamState == ERROR && ActiveStreamOwner == NONE && hwPresent && devInD0.
+     */
+    for (int32_t st : allStates) {
+        for (int32_t owner : allOwners) {
+            for (uint8_t hw = 0U; hw <= 1U; ++hw) {
+                for (uint8_t d0 = 0U; d0 <= 1U; ++d0) {
+                    const int expected =
+                        (st == static_cast<int32_t>(NUDDC_STATE_ERROR) &&
+                         owner == static_cast<int32_t>(NUDDC_OWNER_NONE) &&
+                         hw != 0U &&
+                         d0 != 0U) ? 1 : 0;
+                    NUDDC_EXPECT_EQ(
+                        NuddcShouldClearResidualErrorOnStop(st, owner, hw, d0),
+                        expected);
+                }
+            }
+        }
+    }
+
+    /*
+     * 4. KA-2 Bug #1 (WASAPI pin CLOSE residual ERROR clear) & resolved idle state table:
+     *    After WASAPI async DPC error + KA-2 workitem clears ActiveStreamOwner=NONE,
+     *    FreeAudioBuffer + ~CMiniportWaveRTStream skips StopWaveRtStream and invokes
+     *    NuddcKsCloseStreamLocked: residual ERROR must resolve to CLOSED (0 open streams),
+     *    OPENED (ASIO open unformatted), or READY (ASIO open formatted) on attached D0 HW,
+     *    while leaving ERROR intact if unplugged or in D3.
+     */
+    NUDDC_EXPECT_EQ(NuddcResolveResidualClearedStreamState(0U, 0U), static_cast<int32_t>(NUDDC_STATE_CLOSED));
+    NUDDC_EXPECT_EQ(NuddcResolveResidualClearedStreamState(0U, 1U), static_cast<int32_t>(NUDDC_STATE_CLOSED));
+    NUDDC_EXPECT_EQ(NuddcResolveResidualClearedStreamState(1U, 0U), static_cast<int32_t>(NUDDC_STATE_OPENED));
+    NUDDC_EXPECT_EQ(NuddcResolveResidualClearedStreamState(1U, 1U), static_cast<int32_t>(NUDDC_STATE_READY));
+
+    {
+        /* Simulate Bug #1: WASAPI-only async error -> KA-2 workitem -> CloseWaveRtStream */
+        int32_t devState = NUDDC_STATE_ERROR;
+        int32_t asioShmState = NUDDC_STATE_READY;
+        const int32_t ownerAfterWorkitem = NUDDC_OWNER_NONE;
+        if (NuddcShouldClearResidualErrorOnStop(devState, ownerAfterWorkitem, 1U, 1U) != 0) {
+            devState = NuddcResolveResidualClearedStreamState(0U, 0U);
+        }
+        NUDDC_EXPECT_EQ(devState, static_cast<int32_t>(NUDDC_STATE_CLOSED));
+        NUDDC_EXPECT_EQ(asioShmState, static_cast<int32_t>(NUDDC_STATE_READY)); /* Never touches asioHdr */
+
+        /* Unplugged / D3 must NOT clear residual ERROR on pin CLOSE */
+        int32_t unpluggedState = NUDDC_STATE_ERROR;
+        if (NuddcShouldClearResidualErrorOnStop(unpluggedState, NUDDC_OWNER_NONE, 0U, 1U) != 0) {
+            unpluggedState = NuddcResolveResidualClearedStreamState(0U, 0U);
+        }
+        NUDDC_EXPECT_EQ(unpluggedState, static_cast<int32_t>(NUDDC_STATE_ERROR));
+
+        int32_t d3State = NUDDC_STATE_ERROR;
+        if (NuddcShouldClearResidualErrorOnStop(d3State, NUDDC_OWNER_NONE, 1U, 0U) != 0) {
+            d3State = NuddcResolveResidualClearedStreamState(0U, 0U);
+        }
+        NUDDC_EXPECT_EQ(d3State, static_cast<int32_t>(NUDDC_STATE_ERROR));
+    }
+
+    /*
+     * 5. KA-2 Bug #3 (Cross-Owner Desync in NuddcHandleStop):
+     *    Exhaustive truth table for NuddcShouldClearResidualErrorOnAsioStop AND explicit
+     *    repro of: ASIO async DPC error -> KA-2 workitem -> idle WASAPI STOP/CLOSE clears
+     *    DevCtx->StreamState to READY without touching asioHdr -> ASIO IOCTL_NUDDC_STOP
+     *    must still clear stranded asioHdr->Consumer.StreamState == ERROR to READY!
+     */
+    for (int32_t devSt : allStates) {
+        for (int32_t shmSt : allStates) {
+            for (int32_t owner : allOwners) {
+                for (uint8_t hw = 0U; hw <= 1U; ++hw) {
+                    for (uint8_t d0 = 0U; d0 <= 1U; ++d0) {
+                        const int expected =
+                            ((devSt == static_cast<int32_t>(NUDDC_STATE_ERROR) ||
+                              shmSt == static_cast<int32_t>(NUDDC_STATE_ERROR)) &&
+                             owner == static_cast<int32_t>(NUDDC_OWNER_NONE) &&
+                             hw != 0U &&
+                             d0 != 0U) ? 1 : 0;
+                        NUDDC_EXPECT_EQ(
+                            NuddcShouldClearResidualErrorOnAsioStop(devSt, shmSt, owner, hw, d0),
+                            expected);
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        /* Explicit cross-owner desync sequence reproduction */
+        int32_t devState = NUDDC_STATE_ERROR;
+        int32_t asioShmState = NUDDC_STATE_ERROR;
+
+        /* Step A: Idle WASAPI pin calls STOP/CLOSE before ASIO calls STOP (clears devState only) */
+        NUDDC_EXPECT_EQ(NuddcShouldClearResidualErrorOnStop(devState, NUDDC_OWNER_NONE, 1U, 1U), 1);
+        devState = NuddcResolveResidualClearedStreamState(1U, 1U);
+        NUDDC_EXPECT_EQ(devState, static_cast<int32_t>(NUDDC_STATE_READY));
+        NUDDC_EXPECT_EQ(asioShmState, static_cast<int32_t>(NUDDC_STATE_ERROR)); /* Stranded before fix */
+
+        /* Step B: ASIO calls IOCTL_NUDDC_STOP -> must still detect & clear asioShmState == ERROR */
+        NUDDC_EXPECT_EQ(NuddcShouldClearResidualErrorOnStop(devState, NUDDC_OWNER_NONE, 1U, 1U), 0);
+        NUDDC_EXPECT_EQ(NuddcShouldClearResidualErrorOnAsioStop(devState, asioShmState, NUDDC_OWNER_NONE, 1U, 1U), 1);
+        const int32_t nextState = NuddcResolveResidualClearedStreamState(1U, 1U);
+        devState = nextState;
+        asioShmState = nextState;
+        NUDDC_EXPECT_EQ(devState, static_cast<int32_t>(NUDDC_STATE_READY));
+        NUDDC_EXPECT_EQ(asioShmState, static_cast<int32_t>(NUDDC_STATE_READY));
+
+        /* Must NOT clear if WASAPI is actively running, HW removed, or D3 */
+        NUDDC_EXPECT_EQ(NuddcShouldClearResidualErrorOnAsioStop(NUDDC_STATE_RUNNING, NUDDC_STATE_ERROR, NUDDC_OWNER_WASAPI, 1U, 1U), 0);
+        NUDDC_EXPECT_EQ(NuddcShouldClearResidualErrorOnAsioStop(NUDDC_STATE_READY, NUDDC_STATE_ERROR, NUDDC_OWNER_NONE, 0U, 1U), 0);
+        NUDDC_EXPECT_EQ(NuddcShouldClearResidualErrorOnAsioStop(NUDDC_STATE_READY, NUDDC_STATE_ERROR, NUDDC_OWNER_NONE, 1U, 0U), 0);
+    }
+}
+
 NUDDC_TEST_MAIN("test_pacing")

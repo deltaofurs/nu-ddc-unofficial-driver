@@ -212,7 +212,7 @@ NuddcCtrlQuerySupportedRates(
 
     PAGED_CODE();
 
-    RtlZeroMemory(buf, sizeof(buf));
+    NuddcZeroMemScalar(buf, sizeof(buf));
     status = NuddcCtrlSendClassIf(
         DevCtx,
         BmRequestDeviceToHost,

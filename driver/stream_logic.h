@@ -11,6 +11,7 @@
  *   7. Idle SET_TUNING_LIVE rate resolution (prevents stale high-rate WASAPI clamp)
  *   8. Cold IOCTL_NUDDC_GET_ASIO_INFO (0x808) flag composition (incl. NO_MMCSS_ACTIVE)
  *   9. Stop-time PPM cache flush guard & cross-mode FB recovery reset (Item B1)
+ *  10. Async DPC ERROR passive teardown, cross-owner isolation & residual clear (KA-2)
  */
 #pragma once
 
@@ -355,6 +356,120 @@ NuddcShouldFlushPpmCacheOnStop(
             consecutiveFbErrors == 0U &&
             fbContigConsecEmptyWin == 0U &&
             fbSparseConsecZeroLen == 0U) ? 1 : 0;
+}
+
+/*
+ * KA-2: Idempotency guard for NuddcEvtErrorCleanupWorkItem.
+ * Run full passive teardown under ControlLock ONLY iff StreamState == ERROR and
+ * at least one runtime resource (ActiveStreamOwner, RunningBiasActive,
+ * SystemPowerRequestActive, or attached-D0 active Isoch Alt > 0) is still held.
+ */
+static __inline int NuddcShouldRunErrorCleanupTeardown(
+    int32_t streamState,
+    int32_t activeStreamOwner,
+    uint8_t runningBiasActive,
+    uint8_t systemPowerRequestActive,
+    uint8_t hardwarePresent,
+    uint8_t deviceInD0,
+    uint8_t currentAsAltSetting)
+{
+    return (streamState == (int32_t)NUDDC_STATE_ERROR &&
+            (activeStreamOwner != (int32_t)NUDDC_OWNER_NONE ||
+             runningBiasActive != 0U ||
+             systemPowerRequestActive != 0U ||
+             (hardwarePresent != 0U && deviceInD0 != 0U && currentAsAltSetting != 0U))) ? 1 : 0;
+}
+
+/*
+ * KA-2 Cross-Owner Isolation predicates for NuddcStreamStopAndDrainInternal:
+ *   - Write asioHdr->Consumer.StreamState = ERROR ONLY iff prevOwner == ASIO || hwGone.
+ *   - Signal ASIO Shm.NotifyEvent ONLY iff !ForSuspend && (prevOwner == ASIO || (MarkErrorState && hwGone)).
+ *   - Signal WASAPI WaveRT notify events ONLY iff prevOwner == WASAPI || (MarkErrorState && hwGone).
+ */
+static __inline int NuddcShouldMarkAsioShmErrorOnStop(
+    int32_t prevOwner,
+    uint8_t hwGone)
+{
+    return (prevOwner == (int32_t)NUDDC_OWNER_ASIO || hwGone != 0U) ? 1 : 0;
+}
+
+static __inline int NuddcShouldSignalAsioOnStop(
+    uint8_t forSuspend,
+    int32_t prevOwner,
+    uint8_t markErrorState,
+    uint8_t hwGone)
+{
+    return (forSuspend == 0U &&
+            (prevOwner == (int32_t)NUDDC_OWNER_ASIO ||
+             (markErrorState != 0U && hwGone != 0U))) ? 1 : 0;
+}
+
+static __inline int NuddcShouldSignalWaveRtOnStop(
+    int32_t prevOwner,
+    uint8_t markErrorState,
+    uint8_t hwGone)
+{
+    return (prevOwner == (int32_t)NUDDC_OWNER_WASAPI ||
+            (markErrorState != 0U && hwGone != 0U)) ? 1 : 0;
+}
+
+/*
+ * KA-2 Residual ERROR clear on STOP / CLOSE (NuddcHandleStop, NuddcKsStopWaveRtStream,
+ * NuddcKsCloseStreamLocked):
+ * After NuddcEvtErrorCleanupWorkItem has already released ActiveStreamOwner to NONE,
+ * a subsequent client STOP or WaveRT pin CLOSE while hardware is attached in D0
+ * clears residual ERROR.
+ */
+static __inline int NuddcShouldClearResidualErrorOnStop(
+    int32_t streamState,
+    int32_t activeStreamOwner,
+    uint8_t hardwarePresent,
+    uint8_t deviceInD0)
+{
+    return (streamState == (int32_t)NUDDC_STATE_ERROR &&
+            activeStreamOwner == (int32_t)NUDDC_OWNER_NONE &&
+            hardwarePresent != 0U &&
+            deviceInD0 != 0U) ? 1 : 0;
+}
+
+/*
+ * KA-2 Cross-Owner Residual ERROR clear for ASIO IOCTL_NUDDC_STOP (NuddcHandleStop):
+ * If an idle WASAPI pin called STOP or CLOSE first and cleared DevCtx->StreamState
+ * without touching asioHdr, asioHdr->Consumer.StreamState may still hold ERROR.
+ * Treat either DevCtx->StreamState == ERROR or asioShmStreamState == ERROR as
+ * eligible residual error whenever ActiveStreamOwner == NONE on attached D0 HW.
+ */
+static __inline int NuddcShouldClearResidualErrorOnAsioStop(
+    int32_t devStreamState,
+    int32_t asioShmStreamState,
+    int32_t activeStreamOwner,
+    uint8_t hardwarePresent,
+    uint8_t deviceInD0)
+{
+    return ((devStreamState == (int32_t)NUDDC_STATE_ERROR ||
+             asioShmStreamState == (int32_t)NUDDC_STATE_ERROR) &&
+            activeStreamOwner == (int32_t)NUDDC_OWNER_NONE &&
+            hardwarePresent != 0U &&
+            deviceInD0 != 0U) ? 1 : 0;
+}
+
+/*
+ * KA-2 Resolved idle StreamState after clearing residual ERROR (shared by ASIO STOP,
+ * WASAPI STOP, and WASAPI pin CLOSE):
+ *   - ASIO handle open & formatted  -> READY
+ *   - ASIO handle open, unformatted -> OPENED
+ *   - No ASIO handle open           -> CLOSED
+ */
+static __inline int32_t NuddcResolveResidualClearedStreamState(
+    uint8_t shmStreamOpen,
+    uint8_t shmFormatConfigured)
+{
+    if (shmStreamOpen != 0U) {
+        return (shmFormatConfigured != 0U)
+            ? (int32_t)NUDDC_STATE_READY
+            : (int32_t)NUDDC_STATE_OPENED;
+    }
+    return (int32_t)NUDDC_STATE_CLOSED;
 }
 
 #ifdef __cplusplus

@@ -322,26 +322,6 @@ NuddcStreamPersistTuningIfChanged(
 #pragma alloc_text(PAGE, NuddcKernelClampTuningForSession)
 #endif
 
-/* Compact 0-XMM struct copy & zero helpers for cold SpinLock helpers (.text compaction) */
-static __declspec(noinline) void
-NuddcCopyStructCold(
-    _Out_writes_bytes_(Bytes) void* Dst,
-    _In_reads_bytes_(Bytes) const void* Src,
-    _In_ SIZE_T Bytes
-)
-{
-    __movsb((unsigned char*)Dst, (const unsigned char*)Src, Bytes);
-}
-
-static __declspec(noinline) void
-NuddcZeroStructCold(
-    _Out_writes_bytes_(Bytes) void* Dst,
-    _In_ SIZE_T Bytes
-)
-{
-    __stosb((unsigned char*)Dst, 0U, Bytes);
-}
-
 static __declspec(noinline) BOOLEAN
 NuddcMemEqualCold(
     _In_reads_bytes_(Bytes) const void* A,
@@ -687,7 +667,7 @@ NuddcCleanupPartialMdls(
 }
 #pragma code_seg()
 
-/* Fill buffer with repeated 32-bit silence words (PCM=0x00000000, DSD=0x69696969; 0 XMM) */
+/* Fill buffer with repeated 32-bit silence words (PCM=0x00000000, DSD=0x69696969; 0 XMM, 0 rep) */
 static __declspec(noinline) void
 NuddcFillSilenceFrames(
     _Out_writes_bytes_(FrameCount * NUDDC_FRAME_STRIDE_BYTES) PVOID Dst,
@@ -695,9 +675,18 @@ NuddcFillSilenceFrames(
     _In_ uint32_t SilenceWord
 )
 {
-    C_ASSERT(NUDDC_FRAME_STRIDE_BYTES == (2U * sizeof(unsigned long)));
-    if (FrameCount > 0U) {
-        __stosd((unsigned long*)Dst, (unsigned long)SilenceWord, (SIZE_T)FrameCount * 2U);
+    if (FrameCount == 0U) {
+        return;
+    }
+    if (SilenceWord == 0U) {
+        NuddcZeroMemScalar(Dst, (SIZE_T)FrameCount * NUDDC_FRAME_STRIDE_BYTES);
+    } else {
+        volatile uint32_t* p     = (volatile uint32_t*)Dst;
+        uint32_t           words = FrameCount * 2U; /* 2ch * 32-bit */
+        uint32_t           i;
+        for (i = 0U; i < words; ++i) {
+            p[i] = SilenceWord;
+        }
     }
 }
 
@@ -1050,7 +1039,7 @@ NuddcAllocContigPreferredBuf(
     if (buf != NULL) {
         *OutIsContig   = 1U;
         *OutIsBelow4GB = 1U;
-        RtlZeroMemory(buf, Bytes);
+        NuddcZeroMemScalar(buf, Bytes);
         return buf;
     }
 
@@ -1059,7 +1048,7 @@ NuddcAllocContigPreferredBuf(
     if (buf != NULL) {
         *OutIsContig   = 1U;
         *OutIsBelow4GB = 0U;
-        RtlZeroMemory(buf, Bytes);
+        NuddcZeroMemScalar(buf, Bytes);
         return buf;
     }
 
@@ -1303,7 +1292,7 @@ NuddcStreamFreePools(
     /* Atomically clear PoolAllocated & Pool* metadata under SpinLock BEFORE freeing */
     {
         NUDDC_POOL_META zeroMeta;
-        RtlZeroMemory(&zeroMeta, sizeof(zeroMeta));
+        NuddcZeroMemScalar(&zeroMeta, sizeof(zeroMeta));
         NuddcStreamSetPoolMetaLocked(DevCtx, &zeroMeta, &fbContig);
     }
 
@@ -1642,7 +1631,7 @@ NuddcStreamAllocPools(
                 PNUDDC_OUT_URB_SLOT slot = &hot->OutSlots[s];
                 NuddcCleanupPartialMdls(slot, TRUE);
                 if (slot->DmaBuf != NULL) {
-                    RtlZeroMemory(slot->DmaBuf, outBufBytes);
+                    NuddcZeroMemScalar(slot->DmaBuf, outBufBytes);
                 }
                 NT_ASSERT((outBufBytes & 511U) == 0U && (outBufBytes >> 9) <= 255U);
                 slot->DmaBufPages = ((outBufBytes >> 9) <= 255U) ? (uint8_t)(outBufBytes >> 9) : 255U;
@@ -1650,7 +1639,7 @@ NuddcStreamAllocPools(
                 NuddcInitOutSlotUrbs(slot, outVarCount, outPipeHandle, FALSE);
             }
 
-            RtlZeroMemory(eng->FbDmaPage, PAGE_SIZE);
+            NuddcZeroMemScalar(eng->FbDmaPage, PAGE_SIZE);
             for (s = 0U; s < NUDDC_FB_URB_SLOTS; ++s) {
                 PNUDDC_FB_URB_SLOT slot = &hot->FbSlots[s];
                 NuddcResetFbSlotState(slot);
@@ -1678,7 +1667,7 @@ NuddcStreamAllocPools(
     outBoundary = (outBufBytes <= 0x10000U) ? 0x10000LL : 0LL;
 
     /* Clear all OUT slots and ZcStartFrames so unallocated upper slots remain clean */
-    RtlZeroMemory(hot->OutSlots, sizeof(hot->OutSlots));
+    NuddcZeroMemScalar(hot->OutSlots, sizeof(hot->OutSlots));
     for (s = 0U; s < NUDDC_OUT_URB_SLOTS; ++s) {
         hot->ZcLine.ZcStartFrames[s] = ~0ULL;
     }
@@ -1781,7 +1770,7 @@ NuddcStreamAllocPools(
     for (s = 0U; s < NUDDC_FB_URB_SLOTS; ++s) {
         PNUDDC_FB_URB_SLOT slot = &hot->FbSlots[s];
 
-        RtlZeroMemory(slot, sizeof(*slot));
+        NuddcZeroMemScalar(slot, sizeof(*slot));
         slot->DevCtx            = DevCtx;
         slot->SlotIndex         = (uint8_t)s;
         slot->PacketStrideBytes = (uint16_t)fbPktStride;
@@ -2098,7 +2087,7 @@ NuddcCopyRingFramesToDmaCold(
             chunk = rem;
         }
         if (SrcStrideBytes == NUDDC_FRAME_STRIDE_BYTES) {
-            NuddcCopyStructCold(dstPtr, srcPtr, (SIZE_T)chunk * NUDDC_FRAME_STRIDE_BYTES);
+            NuddcCopyMemScalar(dstPtr, srcPtr, (SIZE_T)chunk * NUDDC_FRAME_STRIDE_BYTES);
         } else {
             NuddcExpandPcmFramesToS32((int32_t*)dstPtr, srcPtr, chunk, SrcStrideBytes);
         }
@@ -2214,7 +2203,7 @@ NuddcStepOutPostrollLockedCold(
         uint32_t rampCount  = 0U;
         PURB     urb;
 
-        NuddcZeroStructCold(Plan0, sizeof(*Plan0));
+        NuddcZeroMemScalar(Plan0, sizeof(*Plan0));
         Plan0->Slot = Slot;
 
         if (devCtx->OutIsochPipe == NULL || eng->PoolOutVariants == 0U || Slot->DmaBuf == NULL) {
@@ -4136,8 +4125,8 @@ NuddcRetryChainedOutFallback(
         return FALSE;
     }
 
-    NuddcCopyStructCold(slot->DmaBuf, ringBase + Plan->ZeroCopyByteOffset, Plan->FirstBytes);
-    NuddcCopyStructCold(((uint8_t*)slot->DmaBuf) + Plan->FirstBytes, ringBase, Plan->SecondBytes);
+    NuddcCopyMemScalar(slot->DmaBuf, ringBase + Plan->ZeroCopyByteOffset, Plan->FirstBytes);
+    NuddcCopyMemScalar(((uint8_t*)slot->DmaBuf) + Plan->FirstBytes, ringBase, Plan->SecondBytes);
 
     eng->ChainedMdlFallbackLatched = 1U;
     slot->UsedZeroCopy             = 0U;
@@ -4394,7 +4383,7 @@ NuddcFillLiveTuningCasLocked(
     PNUDDC_STREAM_ENGINE eng      = &DevCtx->Hot->Engine;
     LONG                 curOwner = ReadAcquire(&DevCtx->ActiveStreamOwner);
 
-    NuddcZeroStructCold(Cas, sizeof(*Cas));
+    NuddcZeroMemScalar(Cas, sizeof(*Cas));
     Cas->RateHz              = NuddcResolveIdleTuningRateHz(
         (int)curOwner,
         eng->SampleRateHz,
@@ -4434,7 +4423,7 @@ NuddcStreamLiveTuningSnapshotLocked(
     KIRQL                oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    NuddcCopyStructCold(&Snap->ActiveTuning, &eng->ActiveTuning, sizeof(eng->ActiveTuning));
+    NuddcCopyMemScalar(&Snap->ActiveTuning, &eng->ActiveTuning, sizeof(eng->ActiveTuning));
     NuddcFillLiveTuningCasLocked(DevCtx, &Snap->Cas);
     Snap->ChainedMdlFallbackLatched = eng->ChainedMdlFallbackLatched;
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
@@ -4451,7 +4440,7 @@ NuddcTryCommitTuningLocked(
     if (Eng->ActiveTuning.TuningGeneration != ExpectedGen) {
         return FALSE;
     }
-    NuddcCopyStructCold(&Eng->ActiveTuning, NewTuning, sizeof(*NewTuning));
+    NuddcCopyMemScalar(&Eng->ActiveTuning, NewTuning, sizeof(*NewTuning));
     NuddcRefreshEffectiveTelemLocked(Eng);
     return TRUE;
 }
@@ -4487,7 +4476,7 @@ NuddcStreamCommitFormatLocked(
     eng->FormatTag          = FormatTag;
     eng->SilenceWord        = SilenceWord;
     eng->ActiveRateSlot     = RateSlot;
-    NuddcCopyStructCold(&eng->ActiveAltCap, AltCap, sizeof(*AltCap));
+    NuddcCopyMemScalar(&eng->ActiveAltCap, AltCap, sizeof(*AltCap));
     eng->RequestedPrerollMs = NewRequestedPrerollMs;
     eng->ShmUrbMetaDirty    = 1U;
 
@@ -4529,7 +4518,7 @@ NuddcStreamStartInitStateLocked(
         KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
         return FALSE;
     }
-    NuddcCopyStructCold(&eng->Pacing, InitPacing, sizeof(*InitPacing));
+    NuddcCopyMemScalar(&eng->Pacing, InitPacing, sizeof(*InitPacing));
     eng->ActiveRateSlot         = RateSlot;
     eng->PpmCacheHit            = PpmCacheHit;
     eng->PrerollFramesRemaining = PrecomputedPrerollFrames;
@@ -4557,19 +4546,25 @@ NuddcStreamStartInitStateLocked(
         eng->SubmittedFrameIndex = 0ULL;
     }
 
-    __stosq((unsigned __int64*)hot->ZcLine.ZcStartFrames, ~0ULL, NUDDC_OUT_URB_SLOTS);
+    {
+        volatile uint64_t* zc = hot->ZcLine.ZcStartFrames;
+        uint32_t           i;
+        for (i = 0U; i < NUDDC_OUT_URB_SLOTS; ++i) {
+            zc[i] = ~0ULL;
+        }
+    }
 
     eng->SafeReadFrameIndex      = eng->SubmittedFrameIndex;
     eng->LastNotifiedWriteIdx    = ~0ULL;
     eng->LastOutEndedWithSilence = 1U;
     eng->ShmUrbMetaDirty         = 1U;
 
-    /* Zero contiguous hot (124B) & cold per-session reset blocks with 0 XMM */
-    NuddcZeroStructCold(
+    /* Zero contiguous hot (124B) & cold per-session reset blocks in 2 scalar calls (0 XMM, 0 CRT memset) */
+    NuddcZeroMemScalar(
         &eng->TotalFramesSent,
         FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining) - FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent)
     );
-    NuddcZeroStructCold(
+    NuddcZeroMemScalar(
         &eng->DpcIntervalCount,
         sizeof(NUDDC_STREAM_ENGINE) - FIELD_OFFSET(NUDDC_STREAM_ENGINE, DpcIntervalCount)
     );
@@ -5503,9 +5498,13 @@ NuddcStreamStopAndDrainInternal(
         NuddcStreamReclampIdleTuning(DevCtx, TRUE);
     }
 
-    /* 9. Finalize stream state and wake waiting ASIO / WASAPI clients */
+    /* 9. Finalize stream state and wake waiting ASIO / WASAPI clients (KA-2 cross-owner isolation) */
     {
         NUDDC_SHM_HEADER* asioHdr = (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa;
+        uint8_t           hwGone  = (ReadAcquire(&DevCtx->HardwarePresent) == 0) ? 1U : 0U;
+        uint8_t           markErr = MarkErrorState ? 1U : 0U;
+        uint8_t           forSusp = ForSuspend ? 1U : 0U;
+
         if (ForSuspend && !MarkErrorState && DevCtx->Shm.StreamOwnerFile != NULL) {
             /* Park ASIO cleanly in SUSPENDED without signaling NotifyEvent until D0Entry */
             WriteRelease(&DevCtx->StreamState, NUDDC_STATE_SUSPENDED);
@@ -5515,7 +5514,8 @@ NuddcStreamStopAndDrainInternal(
         } else if (MarkErrorState) {
             if (DevCtx->Shm.StreamOwnerFile != NULL || DevCtx->Ks.StreamOpen) {
                 WriteRelease(&DevCtx->StreamState, NUDDC_STATE_ERROR);
-                if (asioHdr != NULL) {
+                if (asioHdr != NULL &&
+                    NuddcShouldMarkAsioShmErrorOnStop((int32_t)prevOwner, hwGone) != 0) {
                     WriteRelease((volatile LONG*)&asioHdr->Consumer.StreamState, NUDDC_STATE_ERROR);
                 }
             }
@@ -5528,13 +5528,14 @@ NuddcStreamStopAndDrainInternal(
         } else {
             WriteRelease(&DevCtx->StreamState, NUDDC_STATE_CLOSED);
         }
-    }
 
-    if (!ForSuspend && (prevOwner == NUDDC_OWNER_ASIO || MarkErrorState) && DevCtx->Shm.NotifyEvent != NULL) {
-        KeSetEvent(DevCtx->Shm.NotifyEvent, IO_NO_INCREMENT, FALSE);
-    }
-    if (prevOwner == NUDDC_OWNER_WASAPI || MarkErrorState) {
-        NuddcKsSignalAllNotifyEvents(DevCtx);
+        if (NuddcShouldSignalAsioOnStop(forSusp, (int32_t)prevOwner, markErr, hwGone) != 0 &&
+            DevCtx->Shm.NotifyEvent != NULL) {
+            KeSetEvent(DevCtx->Shm.NotifyEvent, IO_NO_INCREMENT, FALSE);
+        }
+        if (NuddcShouldSignalWaveRtOnStop((int32_t)prevOwner, markErr, hwGone) != 0) {
+            NuddcKsSignalAllNotifyEvents(DevCtx);
+        }
     }
 }
 
@@ -5685,7 +5686,7 @@ NuddcStreamLiveTuningCommitLocked(
         eng->Pacing.RateDot16_48 = -NewMaxRateDot16_48;
     }
 
-    NuddcCopyStructCold(&eng->ActiveTuning, Updated, sizeof(*Updated));
+    NuddcCopyMemScalar(&eng->ActiveTuning, Updated, sizeof(*Updated));
     NuddcRefreshEffectiveTelemLocked(eng);
     eng->ShmUrbMetaDirty       = 1U;
     Out->FbSparseActive        = eng->FbSparseActive;
@@ -5840,7 +5841,7 @@ NuddcQueryPersistedBlobFromKey(
 
     PAGED_CODE();
 
-    RtlZeroMemory(OutBlob, sizeof(*OutBlob));
+    NuddcZeroMemScalar(OutBlob, sizeof(*OutBlob));
     status = WdfRegistryQueryValue(
         Key,
         &kValPersistedTuningV1,
@@ -5891,7 +5892,7 @@ NuddcTryLoadPersistedFromKey(
     if (!NuddcQueryPersistedBlobFromKey(Key, &blob)) {
         return FALSE;
     }
-    RtlZeroMemory(OutLoaded, sizeof(*OutLoaded));
+    NuddcZeroMemScalar(OutLoaded, sizeof(*OutLoaded));
     if (NuddcTuningUnpackPersistedV1(&blob, sizeof(blob), 44100U, OutLoaded, OutPreroll) != 0) {
         return TRUE;
     }
@@ -5938,7 +5939,7 @@ NuddcKernelPackPersistedV1(
 )
 {
     PAGED_CODE();
-    RtlZeroMemory(OutBlob, sizeof(*OutBlob));
+    NuddcZeroMemScalar(OutBlob, sizeof(*OutBlob));
     NuddcTuningPackPersistedV1(Src, RequestedPrerollMs, OutBlob);
 }
 
@@ -5970,7 +5971,7 @@ NuddcStreamLoadPersistedTuning(
         return;
     }
 
-    RtlZeroMemory(&loaded, sizeof(loaded));
+    NuddcZeroMemScalar(&loaded, sizeof(loaded));
 
     /* 1. Primary: driver-wide persistent state key (KMDF 1.25+, survives USB port swaps
      *    on iSerialNumber==0 units without stale earlier-port DEVICE blobs shadowing new saves) */
@@ -6090,9 +6091,9 @@ NuddcStreamApplyLiveTuning(
     PAGED_CODE();
 
     explicitPreroll = ((Requested->ExtFlags & NUDDC_EXT_REQ_PREROLL_EXPLICIT) != 0U) ? TRUE : FALSE;
-    RtlZeroMemory(&updated, sizeof(updated));
-    RtlZeroMemory(&commitOut, sizeof(commitOut));
-    RtlZeroMemory(&snap, sizeof(snap));
+    NuddcZeroMemScalar(&updated, sizeof(updated));
+    NuddcZeroMemScalar(&commitOut, sizeof(commitOut));
+    NuddcZeroMemScalar(&snap, sizeof(snap));
 
     for (attempt = 0U; attempt < 16U; ++attempt) {
         uint16_t                   reqPreroll;
@@ -6100,7 +6101,7 @@ NuddcStreamApplyLiveTuning(
 
         NuddcStreamLiveTuningSnapshotLocked(DevCtx, &snap);
 
-        RtlCopyMemory(&updated, Requested, sizeof(updated));
+        NuddcCopyMemScalar(&updated, Requested, sizeof(updated));
         updated.ExtFlags = (uint16_t)(updated.ExtFlags & NUDDC_EXT_REQ_LIVE_MASK);
 
         reqPreroll = updated.RateChangePrerollMs;
@@ -6216,7 +6217,7 @@ NuddcStreamApplyLiveTuning(
 
     if (!committed) {
         NUDDC_LOG_WARN("NuddcStreamApplyLiveTuning CAS exhausted after 16 retries");
-        RtlZeroMemory(EffectiveOut, sizeof(NUDDC_TUNING_PARAMS));
+        NuddcZeroMemScalar(EffectiveOut, sizeof(NUDDC_TUNING_PARAMS));
         return STATUS_RETRY;
     }
 
@@ -6244,7 +6245,7 @@ NuddcStreamApplyLiveTuning(
     /* Best-effort PAGE registry persistence (skips I/O if only TelemetryMode changed) */
     NuddcStreamPersistTuningIfChanged(DevCtx);
 
-    RtlCopyMemory(EffectiveOut, &updated, sizeof(NUDDC_TUNING_PARAMS));
+    NuddcCopyMemScalar(EffectiveOut, &updated, sizeof(NUDDC_TUNING_PARAMS));
     return STATUS_SUCCESS;
 }
 
@@ -6307,7 +6308,7 @@ NuddcStreamGetStatsSnapshotLocked(
     Snap->Out.ZeroCopyUrbCount           = eng->ZeroCopyUrbCount;
     Snap->Out.CopyFallbackUrbCount       = eng->CopyFallbackUrbCount;
     Snap->Out.FeedbackSpikeRejectedCount = eng->Pacing.FeedbackSpikeRejectedCount;
-    NuddcCopyStructCold(&Snap->Out.CurrentTuning, &eng->ActiveTuning, sizeof(eng->ActiveTuning));
+    NuddcCopyMemScalar(&Snap->Out.CurrentTuning, &eng->ActiveTuning, sizeof(eng->ActiveTuning));
 
     if (DevCtx->Shm.ShmIsContiguous) {
         dmaFlags |= NUDDC_DMA_FLAG_SHM_CONTIGUOUS;
@@ -6358,7 +6359,7 @@ NuddcStreamGetStatsSnapshotLocked(
                  FIELD_OFFSET(NUDDC_STREAM_ENGINE, RingUnderrunCount) + 4U);
         C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, BadStartFrameCount) ==
                  FIELD_OFFSET(NUDDC_STREAM_ENGINE, RingUnderrunCount) + 8U);
-        NuddcZeroStructCold(&eng->RingUnderrunCount, 3U * sizeof(uint32_t));
+        NuddcZeroMemScalar(&eng->RingUnderrunCount, 3U * sizeof(uint32_t));
         eng->DpcIntervalCount      = 0ULL;
         eng->DpcIntervalSumUs_x100 = 0ULL;
         eng->DpcMaxUs              = 0U;
@@ -6382,7 +6383,7 @@ NuddcStreamGetStats(
 
     PAGED_CODE();
 
-    RtlZeroMemory(&snap, sizeof(snap));
+    NuddcZeroMemScalar(&snap, sizeof(snap));
     NuddcStreamGetStatsSnapshotLocked(DevCtx, ResetInterval, &snap);
 
     snap.Out.Ep0DebugPollsSent = ResetInterval
@@ -6415,7 +6416,7 @@ NuddcStreamGetStats(
         snap.TelemLeaseActive
     );
 
-    RtlCopyMemory(OutStats, &snap.Out, sizeof(*OutStats));
+    NuddcCopyMemScalar(OutStats, &snap.Out, sizeof(*OutStats));
 }
 
 typedef struct _NUDDC_ASIO_INFO_RAW {
@@ -6482,7 +6483,7 @@ NuddcStreamGetAsioInfo(
 
     PAGED_CODE();
 
-    RtlZeroMemory(OutInfo, sizeof(*OutInfo));
+    NuddcZeroMemScalar(OutInfo, sizeof(*OutInfo));
     OutInfo->ActiveAsioCpuIndex = NUDDC_CPU_UNCHANGED;
     OutInfo->RequestedAsioCpu   = NUDDC_CPU_UNCHANGED;
     NuddcStreamGetAsioInfoSnapshotLocked(DevCtx, OutInfo, &raw);

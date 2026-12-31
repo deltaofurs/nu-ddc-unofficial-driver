@@ -568,6 +568,17 @@ NuddcPublishTuningToShmLocked(
     _In_ BOOLEAN IncludeAsioCpu
 );
 
+/*
+ * KA-2 shared non-paged residual ERROR clear helper (0 B PAGE, 0 B Hot-6).
+ * Caller MUST hold DevCtx->ControlLock (valid at PASSIVE_LEVEL or under SpinLock).
+ */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+NuddcClearResidualErrorIfIdle(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ BOOLEAN IncludeAsioShm
+);
+
 /* Driver & PnP callbacks */
 DRIVER_INITIALIZE                     DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD             NuddcEvtDeviceAdd;

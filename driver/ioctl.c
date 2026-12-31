@@ -160,8 +160,7 @@ NuddcEvtIoInCallerContext(
     WDF_REQUEST_PARAMETERS params;
     NTSTATUS               status = STATUS_INVALID_DEVICE_REQUEST;
 
-    C_ASSERT((sizeof(WDF_REQUEST_PARAMETERS) % sizeof(unsigned __int64)) == 0U);
-    __stosq((unsigned __int64*)&params, 0ULL, sizeof(params) / sizeof(unsigned __int64));
+    NuddcZeroMemScalar(&params, sizeof(params));
     params.Size = (USHORT)WDF_STRUCTURE_SIZE(WDF_REQUEST_PARAMETERS);
     WdfRequestGetParameters(Request, &params);
 
@@ -216,7 +215,7 @@ NuddcHandleGetCaps(
     } else {
         DevCtx->Caps.FeaturesFlags &= ~NUDDC_FEAT_CHAINED_MDLS_SUPPORTED;
     }
-    RtlCopyMemory(outBuf, &DevCtx->Caps, sizeof(NUDDC_CAPS_OUT));
+    NuddcCopyMemScalar(outBuf, &DevCtx->Caps, sizeof(NUDDC_CAPS_OUT));
     NuddcReleaseControlLock(DevCtx);
 
     *BytesWritten = sizeof(NUDDC_CAPS_OUT);
@@ -476,6 +475,8 @@ NuddcHandleStop(
         if (asioHdr != NULL) {
             WriteRelease((volatile LONG*)&asioHdr->Consumer.StreamState, nextState);
         }
+    } else {
+        NuddcClearResidualErrorIfIdle(DevCtx, TRUE);
     }
 
     NuddcReleaseControlLock(DevCtx);
@@ -521,7 +522,7 @@ NuddcHandleSetTuningLive(
     }
 
     /* METHOD_BUFFERED shares input/output buffer: copy input before writing output */
-    RtlCopyMemory(&reqCopy, inBuf, sizeof(NUDDC_TUNING_PARAMS));
+    NuddcCopyMemScalar(&reqCopy, inBuf, sizeof(NUDDC_TUNING_PARAMS));
 
     status = NuddcStreamApplyLiveTuning(DevCtx, &reqCopy, outBuf);
     if (!NT_SUCCESS(status)) {

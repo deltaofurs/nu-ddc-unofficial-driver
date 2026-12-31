@@ -84,7 +84,7 @@ NuddcDescFetchAndParse(
     }
 
     /* Populate cached NUDDC_CAPS_OUT */
-    RtlZeroMemory(&DevCtx->Caps, sizeof(DevCtx->Caps));
+    NuddcZeroMemScalar(&DevCtx->Caps, sizeof(DevCtx->Caps));
     DevCtx->Caps.AbiVersion         = NUDDC_ABI_VERSION;
     DevCtx->Caps.VendorId           = DevCtx->UsbDeviceDesc.idVendor;
     DevCtx->Caps.ProductId          = DevCtx->UsbDeviceDesc.idProduct;

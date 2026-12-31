@@ -141,9 +141,13 @@ static __inline void NuddcDescZeroMem(void* dst, uint32_t bytes)
 {
     NUDDC_DESC_PAGED_CODE();
 #ifdef _KERNEL_MODE
-    RtlZeroMemory(dst, (SIZE_T)bytes);
+    if (bytes >= 64U) {
+        NuddcZeroMemScalar(dst, (SIZE_T)bytes);
+        return;
+    }
+    RtlZeroMemory(dst, bytes);
 #else
-    uint8_t* b = (uint8_t*)dst;
+    volatile uint8_t* b = (volatile uint8_t*)dst;
     uint32_t i;
     for (i = 0U; i < bytes; ++i) {
         b[i] = 0U;

@@ -18,7 +18,7 @@ void InterleavePcmS32_Avx2(int32_t* dstInterleaved,
         return;
     }
     if (ch0 == nullptr || ch1 == nullptr) {
-        InterleavePcmS32_Scalar(dstInterleaved, ch0, ch1, frameCount);
+        NuddcInterleavePcmS32NoSimd(dstInterleaved, ch0, ch1, frameCount);
         return;
     }
 

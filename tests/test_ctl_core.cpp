@@ -1523,4 +1523,143 @@ NUDDC_TEST(V28_HighRate352_384InvalidUrbFallback8ms) {
     }
 }
 
+NUDDC_TEST(C1_HighRateWasapiPrerollClampNoFalseWarn) {
+    /* 1. 352.8 / 384 kHz WASAPI 8 ms x Q3 with URB_MS | IIR_SHIFT_K | PREROLL_MS (no WAVERT_BUFFER) -> ExpectedWaveRtClamp (0 false warn) */
+    for (uint32_t sr : { 352800U, 384000U }) {
+        NUDDC_TUNING_PARAMS t{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, sr, t);
+        t.UrbMs = 16U;
+        t.EffectiveUrbMs = 8U;
+        t.UrbQueueCount = 3U;
+        t.EffectiveQueueCount = 3U;
+        t.FeedbackIirShiftK = 6U;
+        t.EffectiveIirShiftK = 5U;
+        t.RateChangePrerollMs = 0U;
+        t.ClampedFlags = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_IIR_SHIFT_K | NUDDC_CLAMP_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, sr, t);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::ExpectedWaveRtClamp);
+            NUDDC_EXPECT_TRUE(res.isOk);
+            NUDDC_EXPECT_FALSE(res.isInfo);
+            NUDDC_EXPECT_FALSE(res.isWarn);
+        }
+
+        /* Also valid with Queue Q4->Q3 + PrerollMs == NUDDC_MAX_WASAPI_EXCL_PREROLL_MS (200 ms) */
+        t.UrbQueueCount = 4U;
+        t.EffectiveQueueCount = 3U;
+        t.RateChangePrerollMs = NUDDC_MAX_WASAPI_EXCL_PREROLL_MS;
+        t.ClampedFlags = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT | NUDDC_CLAMP_IIR_SHIFT_K | NUDDC_CLAMP_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, sr, t);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::ExpectedWaveRtClamp);
+            NUDDC_EXPECT_TRUE(res.isOk);
+            NUDDC_EXPECT_FALSE(res.isWarn);
+        }
+
+        /* Exceeding WASAPI exclusive preroll ceiling (201 ms > 200 ms) MUST WARN */
+        t.RateChangePrerollMs = NUDDC_MAX_WASAPI_EXCL_PREROLL_MS + 1U;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, sr, t);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(res.isWarn);
+        }
+
+        /* Bogus high-rate EffectiveUrbMs (16->1 without WAVERT_BUFFER) MUST still WARN */
+        t.RateChangePrerollMs = 0U;
+        t.EffectiveUrbMs = 1U;
+        t.ClampedFlags = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, sr, t);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(res.isWarn);
+        }
+
+        /* Bogus 4 ms Queue Q4->Q3 without WAVERT_BUFFER MUST still WARN */
+        t.EffectiveUrbMs = 4U;
+        t.UrbQueueCount = 4U;
+        t.EffectiveQueueCount = 3U;
+        t.ClampedFlags = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT | NUDDC_CLAMP_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, sr, t);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(res.isWarn);
+        }
+
+        /* High-rate WASAPI without PREROLL_MS remains ExpectedHighRateClamp ([INFO]) */
+        t.EffectiveUrbMs = 8U;
+        t.UrbQueueCount = 3U;
+        t.EffectiveQueueCount = 3U;
+        t.RateChangePrerollMs = 40U;
+        t.ClampedFlags = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_IIR_SHIFT_K;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, sr, t);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::ExpectedHighRateClamp);
+            NUDDC_EXPECT_TRUE(res.isInfo);
+            NUDDC_EXPECT_FALSE(res.isWarn);
+        }
+
+        /* 2. 352.8 / 384 kHz ASIO with unexpected PREROLL_MS MUST still WARN */
+        t.ClampedFlags = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_IIR_SHIFT_K | NUDDC_CLAMP_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_ASIO, NUDDC_STATE_RUNNING, sr, t);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(res.isWarn);
+        }
+    }
+
+    /* 3. 44.1 kHz WASAPI with URB_MS / QUEUE_COUNT WITHOUT WAVERT_BUFFER MUST still WARN */
+    {
+        NUDDC_TUNING_PARAMS t44{};
+        BuildPresetTuning(TuningPreset::UltraQuiet, 44100U, t44);
+        t44.EffectiveUrbMs = 8U;
+        t44.EffectiveQueueCount = 3U;
+        t44.RateChangePrerollMs = 0U;
+        t44.ClampedFlags = NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 44100U, t44);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(res.isWarn);
+        }
+
+        t44.ClampedFlags = NUDDC_CLAMP_URB_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 44100U, t44);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(res.isWarn);
+        }
+
+        t44.EffectiveUrbMs = 16U;
+        t44.UrbQueueCount = 4U;
+        t44.EffectiveQueueCount = 3U;
+        t44.ClampedFlags = NUDDC_CLAMP_QUEUE_COUNT | NUDDC_CLAMP_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 44100U, t44);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(res.isWarn);
+        }
+
+        /* Preroll-only clamp at 44.1 kHz WASAPI remains ExpectedWaveRtClamp ([OK]) */
+        t44.UrbQueueCount = 3U;
+        t44.EffectiveQueueCount = 3U;
+        t44.ClampedFlags = NUDDC_CLAMP_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 44100U, t44);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::ExpectedWaveRtClamp);
+            NUDDC_EXPECT_TRUE(res.isOk);
+            NUDDC_EXPECT_FALSE(res.isWarn);
+        }
+    }
+}
+
 NUDDC_TEST_MAIN("test_ctl_core")

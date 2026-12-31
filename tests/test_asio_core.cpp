@@ -5813,4 +5813,198 @@ NUDDC_TEST(V128_A2_A3_FallbackQueueMatrixAndPodCtorSafety) {
     }
 }
 
+NUDDC_TEST(A4_ReopenOrFallbackReenumerateRecoveryAndZeroLeak) {
+    const HANDLE kFakeHandle1 = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x1010U));
+    const HANDLE kFakeHandle2 = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x2020U));
+
+    /* 1. Fast path: OpenDeviceHandle succeeds -> NEVER re-enumerates or queries caps */
+    {
+        int openCalls = 0;
+        int reenumCalls = 0;
+        const bool ok = ReopenOrFallbackReenumerate(
+            [&]() noexcept { ++openCalls; return true; },
+            [&]() noexcept { ++reenumCalls; return false; });
+        NUDDC_EXPECT_TRUE(ok);
+        NUDDC_EXPECT_EQ(openCalls, 1);
+        NUDDC_EXPECT_EQ(reenumCalls, 0);
+    }
+
+    /* 2. Port replug / driver restart: stale path fails -> QueryDosDeviceW pre-open + QueryCaps succeeds */
+    {
+        HANDLE activeHandle = INVALID_HANDLE_VALUE;
+        bool pathCleared = false;
+        int resetCalls = 0;
+        int openCalls = 0;
+        int capsCalls = 0;
+        DWORD capturedErr = ERROR_SUCCESS;
+
+        const bool ok = ReopenOrFallbackReenumerate(
+            [&]() noexcept { return false; },
+            [&]() noexcept {
+                return EnumerateOpenAndQueryCapsCore(
+                    [&](HANDLE& hOut, DWORD& errOut) noexcept {
+                        hOut = kFakeHandle1;
+                        errOut = ERROR_SUCCESS;
+                        return true;
+                    },
+                    [&]() noexcept { ++openCalls; return false; },
+                    [&](HANDLE hNew, bool clearPath) noexcept {
+                        ++resetCalls;
+                        activeHandle = hNew;
+                        pathCleared = clearPath;
+                    },
+                    [&]() noexcept { ++capsCalls; return activeHandle == kFakeHandle1; },
+                    [&](DWORD err) noexcept { capturedErr = err; });
+            });
+        NUDDC_EXPECT_TRUE(ok);
+        NUDDC_EXPECT_EQ(activeHandle, kFakeHandle1);
+        NUDDC_EXPECT_FALSE(pathCleared);
+        NUDDC_EXPECT_EQ(resetCalls, 1);
+        NUDDC_EXPECT_EQ(openCalls, 0);
+        NUDDC_EXPECT_EQ(capsCalls, 1);
+        NUDDC_EXPECT_EQ(capturedErr, static_cast<DWORD>(ERROR_SUCCESS));
+    }
+
+    /* 3. QueryCaps failure MUST call ResetDeviceHandleExclusive(INVALID_HANDLE_VALUE, true) -> 0 handle leak */
+    {
+        HANDLE activeHandle = INVALID_HANDLE_VALUE;
+        bool pathCleared = false;
+        int resetCalls = 0;
+        bool sawValidHandleDuringCaps = false;
+
+        const bool ok = EnumerateOpenAndQueryCapsCore(
+            [&](HANDLE& hOut, DWORD& errOut) noexcept {
+                hOut = kFakeHandle2;
+                errOut = ERROR_SUCCESS;
+                return true;
+            },
+            [&]() noexcept { return false; },
+            [&](HANDLE hNew, bool clearPath) noexcept {
+                ++resetCalls;
+                activeHandle = hNew;
+                pathCleared = clearPath;
+            },
+            [&]() noexcept {
+                sawValidHandleDuringCaps = (activeHandle == kFakeHandle2);
+                return false;
+            },
+            [&](DWORD) noexcept {});
+        NUDDC_EXPECT_FALSE(ok);
+        NUDDC_EXPECT_TRUE(sawValidHandleDuringCaps);
+        NUDDC_EXPECT_EQ(activeHandle, INVALID_HANDLE_VALUE);
+        NUDDC_EXPECT_TRUE(pathCleared);
+        NUDDC_EXPECT_EQ(resetCalls, 2);
+    }
+
+    /* 4. cfgmgr32 fallback path (hOpened == INVALID_HANDLE_VALUE && openErr == ERROR_SUCCESS) -> OpenDeviceHandle + QueryCaps */
+    {
+        HANDLE activeHandle = INVALID_HANDLE_VALUE;
+        bool pathCleared = false;
+        int openCalls = 0;
+        int capsCalls = 0;
+
+        const bool ok = EnumerateOpenAndQueryCapsCore(
+            [&](HANDLE& hOut, DWORD& errOut) noexcept {
+                hOut = INVALID_HANDLE_VALUE;
+                errOut = ERROR_SUCCESS;
+                return true;
+            },
+            [&]() noexcept {
+                ++openCalls;
+                activeHandle = kFakeHandle1;
+                return true;
+            },
+            [&](HANDLE hNew, bool clearPath) noexcept {
+                activeHandle = hNew;
+                pathCleared = clearPath;
+            },
+            [&]() noexcept { ++capsCalls; return activeHandle == kFakeHandle1; },
+            [&](DWORD) noexcept {});
+        NUDDC_EXPECT_TRUE(ok);
+        NUDDC_EXPECT_EQ(openCalls, 1);
+        NUDDC_EXPECT_EQ(capsCalls, 1);
+        NUDDC_EXPECT_EQ(activeHandle, kFakeHandle1);
+        NUDDC_EXPECT_FALSE(pathCleared);
+    }
+
+    /* 5. Pre-open CreateFileW failure (openErr != ERROR_SUCCESS) -> reports error, clears handle+path */
+    {
+        HANDLE activeHandle = kFakeHandle1;
+        bool pathCleared = false;
+        DWORD capturedErr = ERROR_SUCCESS;
+        int capsCalls = 0;
+
+        const bool ok = EnumerateOpenAndQueryCapsCore(
+            [&](HANDLE& hOut, DWORD& errOut) noexcept {
+                hOut = INVALID_HANDLE_VALUE;
+                errOut = ERROR_ACCESS_DENIED;
+                return true;
+            },
+            [&]() noexcept { return true; },
+            [&](HANDLE hNew, bool clearPath) noexcept {
+                activeHandle = hNew;
+                pathCleared = clearPath;
+            },
+            [&]() noexcept { ++capsCalls; return true; },
+            [&](DWORD err) noexcept { capturedErr = err; });
+        NUDDC_EXPECT_FALSE(ok);
+        NUDDC_EXPECT_EQ(capturedErr, static_cast<DWORD>(ERROR_ACCESS_DENIED));
+        NUDDC_EXPECT_EQ(activeHandle, INVALID_HANDLE_VALUE);
+        NUDDC_EXPECT_TRUE(pathCleared);
+        NUDDC_EXPECT_EQ(capsCalls, 0);
+    }
+
+    /* 6. Unplug (EnumerateDevicePath fails) -> fails fast, clears handle+path, 0 QueryCaps */
+    {
+        HANDLE activeHandle = kFakeHandle1;
+        bool pathCleared = false;
+        int capsCalls = 0;
+
+        const bool ok = EnumerateOpenAndQueryCapsCore(
+            [&](HANDLE& hOut, DWORD& errOut) noexcept {
+                hOut = INVALID_HANDLE_VALUE;
+                errOut = ERROR_SUCCESS;
+                return false;
+            },
+            [&]() noexcept { return true; },
+            [&](HANDLE hNew, bool clearPath) noexcept {
+                activeHandle = hNew;
+                pathCleared = clearPath;
+            },
+            [&]() noexcept { ++capsCalls; return true; },
+            [&](DWORD) noexcept {});
+        NUDDC_EXPECT_FALSE(ok);
+        NUDDC_EXPECT_EQ(activeHandle, INVALID_HANDLE_VALUE);
+        NUDDC_EXPECT_TRUE(pathCleared);
+        NUDDC_EXPECT_EQ(capsCalls, 0);
+    }
+
+    /* 7. cfgmgr32 fallback where OpenDeviceHandle fails -> clears handle+path, 0 QueryCaps */
+    {
+        HANDLE activeHandle = kFakeHandle1;
+        bool pathCleared = false;
+        int openCalls = 0;
+        int capsCalls = 0;
+
+        const bool ok = EnumerateOpenAndQueryCapsCore(
+            [&](HANDLE& hOut, DWORD& errOut) noexcept {
+                hOut = INVALID_HANDLE_VALUE;
+                errOut = ERROR_SUCCESS;
+                return true;
+            },
+            [&]() noexcept { ++openCalls; return false; },
+            [&](HANDLE hNew, bool clearPath) noexcept {
+                activeHandle = hNew;
+                pathCleared = clearPath;
+            },
+            [&]() noexcept { ++capsCalls; return true; },
+            [&](DWORD) noexcept {});
+        NUDDC_EXPECT_FALSE(ok);
+        NUDDC_EXPECT_EQ(openCalls, 1);
+        NUDDC_EXPECT_EQ(activeHandle, INVALID_HANDLE_VALUE);
+        NUDDC_EXPECT_TRUE(pathCleared);
+        NUDDC_EXPECT_EQ(capsCalls, 0);
+    }
+}
+
 NUDDC_TEST_MAIN("test_asio_core")
