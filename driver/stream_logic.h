@@ -472,6 +472,27 @@ static __inline int32_t NuddcResolveResidualClearedStreamState(
     return (int32_t)NUDDC_STATE_CLOSED;
 }
 
+/*
+ * TA-F1a: Feedback IN error USBD_STATUS latch predicate (matches WDK
+ * USBD_SUCCESS(s) == ((USBD_STATUS)(s) >= 0) / USBD_ERROR(s) == ((USBD_STATUS)(s) < 0)).
+ * Latches non-success FB urbStatus into eng->LastUsbdStatus without clobbering
+ * an existing fault code with USBD_STATUS_SUCCESS (0) or positive/pending codes.
+ */
+static __inline int NuddcShouldLatchFbUsbdStatus(
+    int32_t fbUrbStatus)
+{
+    return (fbUrbStatus < 0) ? 1 : 0;
+}
+
+static __inline uint32_t NuddcLatchFbErrorUsbdStatus(
+    uint32_t prevLastUsbdStatus,
+    int32_t  fbUrbStatus)
+{
+    return (NuddcShouldLatchFbUsbdStatus(fbUrbStatus) != 0)
+        ? (uint32_t)fbUrbStatus
+        : prevLastUsbdStatus;
+}
+
 #ifdef __cplusplus
 }
 #endif

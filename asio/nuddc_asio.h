@@ -269,6 +269,86 @@ inline bool ReopenOrFallbackReenumerate(OpenFn&& openCachedHandle,
     return enumerateOpenAndQueryCaps();
 }
 
+inline constexpr uint32_t ComputeUsbQueueFramesForTuning(uint32_t sampleRateHz,
+                                                         uint32_t urbMs,
+                                                         uint32_t queueCount) noexcept
+{
+    return static_cast<uint32_t>(
+        (static_cast<uint64_t>(urbMs) *
+         static_cast<uint64_t>(queueCount) *
+         static_cast<uint64_t>(sampleRateHz)) / 1000ULL);
+}
+
+struct AsioOutputLatencyInfo {
+    uint32_t outputLatencyFrames  = 0U;
+    uint32_t internalBufferFrames = 0U;
+};
+
+// Computes Steinberg ASIO 2.2/2.3 getLatencies() outputLatency (buffer-start to DAC)
+// and kAsioGetInternalBufferSamples (buffering beyond the host double buffer included
+// in getLatencies()). RunLoop() strictly gates bufferSwitch() on
+// pendingFrames <= wm.targetFill - bufFrames and commits immediately on outputReady()
+// / callback return (zero 1-block latch delay per asio.h:616-625, 1066-1100).
+inline AsioOutputLatencyInfo ComputeAsioOutputLatencyInfo(uint32_t bufFrames,
+                                                          uint32_t urbMs,
+                                                          uint32_t rateHz,
+                                                          uint32_t ringCap,
+                                                          uint32_t queueCount,
+                                                          uint32_t batchMult,
+                                                          uint32_t lockDelaySamples) noexcept
+{
+    const RingWatermarks wm = ComputeRingWatermarks(
+        bufFrames, urbMs, rateHz, ringCap, queueCount, batchMult);
+    const uint32_t ringLatency = (wm.targetFill > bufFrames)
+        ? (wm.targetFill - bufFrames)
+        : 0U;
+    const uint32_t extraRing = (ringLatency > bufFrames)
+        ? (ringLatency - bufFrames)
+        : 0U;
+    const uint32_t usbFrames = ComputeUsbQueueFramesForTuning(rateHz, urbMs, queueCount);
+
+    AsioOutputLatencyInfo out{};
+    out.outputLatencyFrames  = ringLatency + usbFrames + lockDelaySamples;
+    out.internalBufferFrames = extraRing + usbFrames + lockDelaySamples;
+    return out;
+}
+
+// Extracts the parent working directory for IASIO::controlPanel() CreateProcessW,
+// preserving the trailing backslash on drive-root paths (e.g. "C:\NuddcPanel.exe" -> "C:\",
+// "\\?\C:\NuddcPanel.exe" -> "\\?\C:\"). Pure scalar scan (zero UCRT wcsrchr pull-in).
+inline void ExtractControlPanelWorkDir(const wchar_t* panelPath,
+                                       wchar_t* outDir,
+                                       size_t outCap) noexcept
+{
+    if (outDir == nullptr || outCap == 0U) {
+        return;
+    }
+    outDir[0] = L'\0';
+    if (panelPath == nullptr) {
+        return;
+    }
+    const wchar_t* lastSlash = nullptr;
+    for (const wchar_t* p = panelPath; *p != L'\0'; ++p) {
+        if (*p == L'\\') {
+            lastSlash = p;
+        }
+    }
+    if (lastSlash != nullptr) {
+        size_t dirLen = static_cast<size_t>(lastSlash - panelPath);
+        if ((dirLen == 2U && panelPath[1] == L':') ||
+            (dirLen == 6U &&
+             panelPath[0] == L'\\' && panelPath[1] == L'\\' &&
+             panelPath[2] == L'?' && panelPath[3] == L'\\' &&
+             panelPath[5] == L':')) {
+            ++dirLen;
+        }
+        if (dirLen > 0U && dirLen < outCap) {
+            std::wmemcpy(outDir, panelPath, dirLen);
+            outDir[dirLen] = L'\0';
+        }
+    }
+}
+
 // Thin COM implementation of Steinberg IASIO (21 methods + IUnknown 3 methods).
 // Inheriting directly from Steinberg's `IASIO` (common/iasiodrv.h) and building with MSVC
 // guarantees exact vtable layout and calling convention compatibility on both x64 and Win32/x86
@@ -387,7 +467,7 @@ private:
                                               uint32_t& outQueueCount,
                                               uint32_t* outBatchMult = nullptr,
                                               uint32_t* outRingCap = nullptr) const noexcept;
-    uint32_t  ComputeUsbQueueFrames(uint32_t sampleRateHz) const noexcept;
+    AsioOutputLatencyInfo QueryCurrentOutputLatencyInfo() const noexcept;
     void      SetErrorText(const char* msg) noexcept;
     void      SetErrorMessage(const char* fmt, ...) noexcept;
 

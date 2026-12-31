@@ -6007,4 +6007,127 @@ NUDDC_TEST(A4_ReopenOrFallbackReenumerateRecoveryAndZeroLeak) {
     }
 }
 
+NUDDC_TEST(A_R4_1_ControlPanelWorkDirPreservesDriveRoot) {
+    wchar_t dir[64]{};
+
+    /* Drive root MUST keep trailing '\' ("C:\" instead of relative "C:") */
+    ExtractControlPanelWorkDir(L"C:\\NuddcPanel.exe", dir, 64U);
+    NUDDC_EXPECT_EQ(std::wcscmp(dir, L"C:\\"), 0);
+
+    ExtractControlPanelWorkDir(L"D:\\NuddcPanel.exe", dir, 64U);
+    NUDDC_EXPECT_EQ(std::wcscmp(dir, L"D:\\"), 0);
+
+    /* Extended-length drive root MUST also keep trailing '\' ("\\?\C:\") */
+    ExtractControlPanelWorkDir(L"\\\\?\\C:\\NuddcPanel.exe", dir, 64U);
+    NUDDC_EXPECT_EQ(std::wcscmp(dir, L"\\\\?\\C:\\"), 0);
+
+    ExtractControlPanelWorkDir(L"\\\\?\\D:\\NuddcPanel.exe", dir, 64U);
+    NUDDC_EXPECT_EQ(std::wcscmp(dir, L"\\\\?\\D:\\"), 0);
+
+    ExtractControlPanelWorkDir(L"\\\\?\\C:\\Program Files\\NuddcPanel.exe", dir, 64U);
+    NUDDC_EXPECT_EQ(std::wcscmp(dir, L"\\\\?\\C:\\Program Files"), 0);
+
+    ExtractControlPanelWorkDir(L"\\\\?\\C:\\NuddcPanel.exe", dir, 7U); /* needs 8 chars incl. NUL */
+    NUDDC_EXPECT_EQ(dir[0], L'\0');
+
+    /* Nested directory strips filename and trailing slash cleanly */
+    ExtractControlPanelWorkDir(L"C:\\Program Files\\NUDDC_Unofficial\\NuddcPanel.exe", dir, 64U);
+    NUDDC_EXPECT_EQ(std::wcscmp(dir, L"C:\\Program Files\\NUDDC_Unofficial"), 0);
+
+    /* Relative / no-slash / null / insufficient capacity fail safely to empty string */
+    ExtractControlPanelWorkDir(L"NuddcPanel.exe", dir, 64U);
+    NUDDC_EXPECT_EQ(dir[0], L'\0');
+
+    ExtractControlPanelWorkDir(L"C:\\NuddcPanel.exe", dir, 3U); /* needs 4 chars incl. NUL */
+    NUDDC_EXPECT_EQ(dir[0], L'\0');
+
+    ExtractControlPanelWorkDir(nullptr, dir, 64U);
+    NUDDC_EXPECT_EQ(dir[0], L'\0');
+
+    ExtractControlPanelWorkDir(L"C:\\NuddcPanel.exe", nullptr, 0U);
+}
+
+NUDDC_TEST(A_R4_2_GetLatenciesAndInternalBufferSamplesAlignment) {
+    constexpr uint32_t kLockDelay = 8U;
+
+    /* 1. 44.1 kHz / 1 ms / Q2 / 1x / 256f (Low-Latency):
+     *    wm.targetFill=512 -> ringLatency=256 (1 block), extraRing=0, usbFrames=88, lock=8
+     *    outputLatency=352 (~7.98 ms, -256f vs old 608), internalBuffer=96 (usb+lock) */
+    {
+        const AsioOutputLatencyInfo lat = ComputeAsioOutputLatencyInfo(
+            256U, 1U, 44100U, NUDDC_RING_CAPACITY_FRAMES, 2U, 1U, kLockDelay);
+        NUDDC_EXPECT_EQ(lat.outputLatencyFrames, 256U + 88U + kLockDelay);
+        NUDDC_EXPECT_EQ(lat.internalBufferFrames, 0U + 88U + kLockDelay);
+        NUDDC_EXPECT_EQ(lat.outputLatencyFrames - lat.internalBufferFrames, 256U);
+    }
+
+    /* 2. 44.1 kHz / 16 ms / Q3 / 1x / 1024f (Auto):
+     *    wm.targetFill=3160 -> ringLatency=2136, extraRing=1112, usbFrames=2116, lock=8
+     *    outputLatency=4260 (~96.60 ms, -1024f vs old 5284), internalBuffer=3236 */
+    {
+        const AsioOutputLatencyInfo lat = ComputeAsioOutputLatencyInfo(
+            1024U, 16U, 44100U, NUDDC_RING_CAPACITY_FRAMES, 3U, 1U, kLockDelay);
+        NUDDC_EXPECT_EQ(lat.outputLatencyFrames, 2136U + 2116U + kLockDelay);
+        NUDDC_EXPECT_EQ(lat.internalBufferFrames, 1112U + 2116U + kLockDelay);
+        NUDDC_EXPECT_EQ(lat.outputLatencyFrames - lat.internalBufferFrames, 1024U);
+    }
+
+    /* 3. 44.1 kHz / 16 ms / Q3 / 1x / 3528f (Harmonic):
+     *    wm.targetFill=7056 -> ringLatency=3528 (1 block), extraRing=0, usbFrames=2116, lock=8
+     *    outputLatency=5652 (~128.16 ms, -3528f vs old 9180), internalBuffer=2124 */
+    {
+        const AsioOutputLatencyInfo lat = ComputeAsioOutputLatencyInfo(
+            3528U, 16U, 44100U, NUDDC_RING_CAPACITY_FRAMES, 3U, 1U, kLockDelay);
+        NUDDC_EXPECT_EQ(lat.outputLatencyFrames, 3528U + 2116U + kLockDelay);
+        NUDDC_EXPECT_EQ(lat.internalBufferFrames, 0U + 2116U + kLockDelay);
+        NUDDC_EXPECT_EQ(lat.outputLatencyFrames - lat.internalBufferFrames, 3528U);
+    }
+
+    /* 4. 44.1 kHz / 16 ms / Q3 / 2x batch / 1024f:
+     *    wm.targetFill=4184 -> ringLatency=3160, extraRing=2136, usbFrames=2116, lock=8 */
+    {
+        const AsioOutputLatencyInfo lat = ComputeAsioOutputLatencyInfo(
+            1024U, 16U, 44100U, NUDDC_RING_CAPACITY_FRAMES, 3U, 2U, kLockDelay);
+        NUDDC_EXPECT_EQ(lat.outputLatencyFrames, 3160U + 2116U + kLockDelay);
+        NUDDC_EXPECT_EQ(lat.internalBufferFrames, 2136U + 2116U + kLockDelay);
+        NUDDC_EXPECT_EQ(lat.outputLatencyFrames - lat.internalBufferFrames, 1024U);
+    }
+
+    /* 5. High-rate 384 kHz / 8 ms / Q3 / 1x / 4096f & full invariant sweep */
+    {
+        const uint32_t rates[]   = { 44100U, 48000U, 96000U, 192000U, 352800U, 384000U };
+        const uint32_t buffers[] = { 256U, 1024U, 3528U, 4096U };
+        const uint32_t batches[] = { 1U, 2U, 4U };
+        for (uint32_t rate : rates) {
+            const uint32_t urbMs = (rate >= 352800U) ? 8U : 16U;
+            for (uint32_t buf : buffers) {
+                for (uint32_t batch : batches) {
+                    const RingWatermarks wm = ComputeRingWatermarks(
+                        buf, urbMs, rate, NUDDC_RING_CAPACITY_FRAMES, 3U, batch);
+                    const AsioOutputLatencyInfo lat = ComputeAsioOutputLatencyInfo(
+                        buf, urbMs, rate, NUDDC_RING_CAPACITY_FRAMES, 3U, batch, kLockDelay);
+                    const uint32_t usbFrames = ComputeUsbQueueFramesForTuning(rate, urbMs, 3U);
+                    const uint32_t expectedRing = (wm.targetFill > buf) ? (wm.targetFill - buf) : 0U;
+                    NUDDC_EXPECT_EQ(lat.outputLatencyFrames, expectedRing + usbFrames + kLockDelay);
+                    NUDDC_EXPECT_LE(lat.internalBufferFrames, lat.outputLatencyFrames);
+                    if (expectedRing >= buf) {
+                        NUDDC_EXPECT_EQ(lat.outputLatencyFrames - lat.internalBufferFrames, buf);
+                    }
+                }
+            }
+        }
+    }
+
+    /* 6. Edge case: tiny ring capacity / zero bufFrames must never underflow */
+    {
+        const AsioOutputLatencyInfo tiny = ComputeAsioOutputLatencyInfo(256U, 1U, 44100U, 128U, 2U, 1U, 0U);
+        NUDDC_EXPECT_EQ(tiny.outputLatencyFrames, 88U);
+        NUDDC_EXPECT_EQ(tiny.internalBufferFrames, 88U);
+
+        const AsioOutputLatencyInfo zeroBuf = ComputeAsioOutputLatencyInfo(0U, 8U, 48000U, 65536U, 3U, 1U, 8U);
+        NUDDC_EXPECT_EQ(zeroBuf.outputLatencyFrames, ComputeUsbQueueFramesForTuning(48000U, 8U, 3U) + 8U);
+        NUDDC_EXPECT_EQ(zeroBuf.internalBufferFrames, zeroBuf.outputLatencyFrames);
+    }
+}
+
 NUDDC_TEST_MAIN("test_asio_core")

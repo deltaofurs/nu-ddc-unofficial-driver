@@ -1659,6 +1659,93 @@ NUDDC_TEST(C1_HighRateWasapiPrerollClampNoFalseWarn) {
             NUDDC_EXPECT_TRUE(res.isOk);
             NUDDC_EXPECT_FALSE(res.isWarn);
         }
+
+        /* PREROLL_MS-only over-ceiling (201 ms) at 44.1 kHz MUST WARN (200 ms boundary passes) */
+        t44.RateChangePrerollMs = NUDDC_MAX_WASAPI_EXCL_PREROLL_MS;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 44100U, t44);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::ExpectedWaveRtClamp);
+            NUDDC_EXPECT_TRUE(res.isOk);
+        }
+        t44.RateChangePrerollMs = NUDDC_MAX_WASAPI_EXCL_PREROLL_MS + 1U;
+        {
+            const TuningClampsDiagResult res =
+                ClassifyTuningClampsDiag(NUDDC_OWNER_WASAPI, NUDDC_STATE_RUNNING, 44100U, t44);
+            NUDDC_EXPECT_EQ(res.status, TuningClampsDiagStatus::UnexpectedWarn);
+            NUDDC_EXPECT_TRUE(res.isWarn);
+        }
+    }
+}
+
+NUDDC_TEST(C_R4_3_ExtFlagsStatusPriorityAndBoolToggleTable) {
+    /* 1. Status-first formatting prevents FbSparse=OFF / ChainedMdl=OFF contradiction when STAT is set without REQ */
+    {
+        NUDDC_EXPECT_EQ(ExtFlagsToString(static_cast<uint16_t>(NUDDC_EXT_STAT_FB_SPARSE_ACTIVE)),
+                        std::string("FbSparse=ACTIVE, ChainedMdl=OFF, PpmCache=OFF"));
+        NUDDC_EXPECT_EQ(ExtFlagsToString(static_cast<uint16_t>(NUDDC_EXT_STAT_FB_SPARSE_FALLBACK)),
+                        std::string("FbSparse=FALLBACK, ChainedMdl=OFF, PpmCache=OFF"));
+        NUDDC_EXPECT_EQ(ExtFlagsToString(static_cast<uint16_t>(NUDDC_EXT_REQ_FB_SPARSE_1PKT | NUDDC_EXT_STAT_FB_SPARSE_ACTIVE)),
+                        std::string("FbSparse=ON, ChainedMdl=OFF, PpmCache=OFF"));
+        NUDDC_EXPECT_EQ(ExtFlagsToString(static_cast<uint16_t>(NUDDC_EXT_REQ_FB_SPARSE_1PKT)),
+                        std::string("FbSparse=ON(req), ChainedMdl=OFF, PpmCache=OFF"));
+        NUDDC_EXPECT_EQ(ExtFlagsToString(static_cast<uint16_t>(NUDDC_EXT_REQ_FB_SPARSE_1PKT | NUDDC_EXT_STAT_FB_SPARSE_FALLBACK)),
+                        std::string("FbSparse=FALLBACK, ChainedMdl=OFF, PpmCache=OFF"));
+        NUDDC_EXPECT_EQ(ExtFlagsToString(0x0000U), std::string("FbSparse=OFF, ChainedMdl=OFF, PpmCache=OFF"));
+
+        /* Symmetric ChainedMdl status-first formatting */
+        NUDDC_EXPECT_EQ(ExtFlagsToString(static_cast<uint16_t>(NUDDC_EXT_STAT_CHAINED_MDL_ACTIVE)),
+                        std::string("FbSparse=OFF, ChainedMdl=ACTIVE, PpmCache=OFF"));
+        NUDDC_EXPECT_EQ(ExtFlagsToString(static_cast<uint16_t>(NUDDC_EXT_STAT_CHAINED_MDL_FALLBACK)),
+                        std::string("FbSparse=OFF, ChainedMdl=FALLBACK, PpmCache=OFF"));
+    }
+
+    /* 2. C-R4-3: Table-driven boolean toggles in ParseTuneArgs preserve exact semantics, error messages & rollback */
+    {
+        NUDDC_TUNING_PARAMS p{};
+        bool mod = false;
+        bool asioOnly = false;
+        std::string err;
+
+        const char* argsOff[] = {
+            "--zerocopy", "copy",
+            "--fb-align", "asap",
+            "--fb-sparse", "contiguous",
+            "--chained-mdl", "off",
+            "--ppm-cache", "0",
+            "--telem", "silent"
+        };
+        p.ZeroCopyMode = 1U;
+        p.FbPhaseAlign = 1U;
+        p.ExtFlags = NUDDC_EXT_REQ_DEFAULT_MASK;
+        p.TelemetryMode = NUDDC_TELEM_FULL;
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(12, argsOff, p, mod, asioOnly, err));
+        NUDDC_EXPECT_TRUE(mod);
+        NUDDC_EXPECT_FALSE(asioOnly);
+        NUDDC_EXPECT_EQ(p.ZeroCopyMode, 0U);
+        NUDDC_EXPECT_EQ(p.FbPhaseAlign, 0U);
+        NUDDC_EXPECT_EQ(static_cast<uint32_t>(p.ExtFlags), 0U);
+        NUDDC_EXPECT_EQ(p.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_SILENT));
+
+        const char* argsOn[] = {
+            "--zerocopy", "zerocopy",
+            "--fb-align", "explicit",
+            "--fb-sparse", "sparse",
+            "--chained-mdl", "on",
+            "--ppm-cache", "1",
+            "--telem", "full"
+        };
+        NUDDC_EXPECT_TRUE(ParseTuneArgs(12, argsOn, p, mod, asioOnly, err));
+        NUDDC_EXPECT_EQ(p.ZeroCopyMode, 1U);
+        NUDDC_EXPECT_EQ(p.FbPhaseAlign, 1U);
+        NUDDC_EXPECT_EQ(static_cast<uint32_t>(p.ExtFlags), static_cast<uint32_t>(NUDDC_EXT_REQ_DEFAULT_MASK));
+        NUDDC_EXPECT_EQ(p.TelemetryMode, static_cast<uint32_t>(NUDDC_TELEM_FULL));
+
+        /* Transactional rollback on invalid toggle argument */
+        const char* badArgs[] = { "--zerocopy", "0", "--fb-sparse", "invalid" };
+        NUDDC_EXPECT_FALSE(ParseTuneArgs(4, badArgs, p, mod, asioOnly, err));
+        NUDDC_EXPECT_EQ(err, std::string("--fb-sparse must be 0 or 1."));
+        NUDDC_EXPECT_EQ(p.ZeroCopyMode, 1U);
     }
 }
 

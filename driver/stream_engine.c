@@ -3347,6 +3347,10 @@ NuddcFailStreamOnFbLossLockedCold(
 }
 
 /* Outlined cold FB completion error & sparse-fallback classifier under SpinLock (5 args) */
+C_ASSERT(sizeof(USBD_STATUS) == sizeof(int32_t));
+C_ASSERT(!USBD_SUCCESS(USBD_STATUS_BAD_START_FRAME));
+C_ASSERT(USBD_SUCCESS(USBD_STATUS_SUCCESS));
+
 _IRQL_requires_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcHandleFbErrorLockedCold(
@@ -3365,8 +3369,12 @@ NuddcHandleFbErrorLockedCold(
 
     if (ErrOut->StreamState != NUDDC_STATE_RUNNING &&
         (IoStatus == STATUS_CANCELLED || UrbStatus == USBD_STATUS_CANCELED)) {
-        /* Intentional stop-drain URB cancellation after ERROR: do not pollute FeedbackInvalidCount */
+        /* Intentional stop-drain URB cancellation after ERROR: do not pollute FeedbackInvalidCount or LastUsbdStatus */
         return;
+    }
+
+    if (NuddcShouldLatchFbUsbdStatus((int32_t)UrbStatus) != 0) {
+        eng->LastUsbdStatus = (uint32_t)UrbStatus;
     }
 
     if (wasSparse && ErrOut->StreamState == NUDDC_STATE_RUNNING && !isFatalIo) {

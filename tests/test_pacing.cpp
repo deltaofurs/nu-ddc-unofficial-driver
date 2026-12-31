@@ -4910,4 +4910,68 @@ NUDDC_TEST(Ka2ErrorCleanupIdempotencyCrossOwnerIsolationAndResidualStopClear) {
     }
 }
 
+NUDDC_TEST(TaF1aFbErrorUsbdStatusLatch) {
+    /*
+     * TA-F1a: Feedback IN error USBD_STATUS latch into eng->LastUsbdStatus.
+     *   - Non-success (negative signed 32-bit, !USBD_SUCCESS) FB USBD_STATUS codes
+     *     MUST latch into LastUsbdStatus.
+     *   - USBD_STATUS_SUCCESS (0) and positive/pending status codes (e.g.,
+     *     USBD_STATUS_PENDING = 0x40000000) MUST NOT clobber an existing latched fault.
+     */
+    constexpr int32_t kUsbdSuccess          = static_cast<int32_t>(0x00000000U);
+    constexpr int32_t kUsbdPending          = static_cast<int32_t>(0x40000000U);
+    constexpr int32_t kUsbdMaxPositive      = static_cast<int32_t>(0x7FFFFFFFU);
+    constexpr int32_t kUsbdMinNegative      = static_cast<int32_t>(0x80000000U);
+    constexpr int32_t kUsbdStallPid         = static_cast<int32_t>(0xC0000004U);
+    constexpr int32_t kUsbdDevNotResponding = static_cast<int32_t>(0xC0000005U);
+    constexpr int32_t kUsbdXactError        = static_cast<int32_t>(0xC0000011U);
+    constexpr int32_t kUsbdIsochReqFailed   = static_cast<int32_t>(0xC0000020U);
+    constexpr int32_t kUsbdBadStartFrame    = static_cast<int32_t>(0xC0000A00U);
+    constexpr int32_t kUsbdCanceled         = static_cast<int32_t>(0xC0010000U);
+    constexpr int32_t kUsbdAllOnes          = static_cast<int32_t>(0xFFFFFFFFU);
+
+    /* 1. Predicate polarity matches WDK USBD_SUCCESS(s) == ((LONG)(s) >= 0) */
+    NUDDC_EXPECT_EQ(NuddcShouldLatchFbUsbdStatus(kUsbdSuccess), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldLatchFbUsbdStatus(kUsbdPending), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldLatchFbUsbdStatus(kUsbdMaxPositive), 0);
+
+    const int32_t fbErrorStatuses[] = {
+        kUsbdMinNegative,
+        kUsbdStallPid,
+        kUsbdDevNotResponding,
+        kUsbdXactError,
+        kUsbdIsochReqFailed,
+        kUsbdBadStartFrame,
+        kUsbdCanceled,
+        kUsbdAllOnes
+    };
+    for (int32_t st : fbErrorStatuses) {
+        NUDDC_EXPECT_EQ(NuddcShouldLatchFbUsbdStatus(st), 1);
+        NUDDC_EXPECT_EQ(NuddcLatchFbErrorUsbdStatus(0U, st), static_cast<uint32_t>(st));
+    }
+
+    /* 2. Sequence: clean -> FB BAD_START_FRAME -> FB XACT_ERROR -> IRP-only fault (urbStatus==0) */
+    uint32_t lastUsbd = 0U;
+    lastUsbd = NuddcLatchFbErrorUsbdStatus(lastUsbd, kUsbdSuccess);
+    NUDDC_EXPECT_EQ(lastUsbd, 0U);
+
+    lastUsbd = NuddcLatchFbErrorUsbdStatus(lastUsbd, kUsbdBadStartFrame);
+    NUDDC_EXPECT_EQ(lastUsbd, 0xC0000A00U);
+
+    lastUsbd = NuddcLatchFbErrorUsbdStatus(lastUsbd, kUsbdXactError);
+    NUDDC_EXPECT_EQ(lastUsbd, 0xC0000011U);
+
+    /* Subsequent IRP-only error (urb == NULL -> USBD_STATUS_SUCCESS) or PENDING preserves prior fault */
+    lastUsbd = NuddcLatchFbErrorUsbdStatus(lastUsbd, kUsbdSuccess);
+    NUDDC_EXPECT_EQ(lastUsbd, 0xC0000011U);
+    lastUsbd = NuddcLatchFbErrorUsbdStatus(lastUsbd, kUsbdPending);
+    NUDDC_EXPECT_EQ(lastUsbd, 0xC0000011U);
+    lastUsbd = NuddcLatchFbErrorUsbdStatus(lastUsbd, kUsbdMaxPositive);
+    NUDDC_EXPECT_EQ(lastUsbd, 0xC0000011U);
+
+    /* Later real FB fault updates latched status */
+    lastUsbd = NuddcLatchFbErrorUsbdStatus(lastUsbd, kUsbdIsochReqFailed);
+    NUDDC_EXPECT_EQ(lastUsbd, 0xC0000020U);
+}
+
 NUDDC_TEST_MAIN("test_pacing")

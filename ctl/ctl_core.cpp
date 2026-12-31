@@ -68,6 +68,118 @@ bool StartsWithI(const char* s, const char* prefix) noexcept {
     return _strnicmp(s, prefix, std::strlen(prefix)) == 0;
 }
 
+bool ParseToggleVal(const char* val,
+                    const char* extraZero,
+                    const char* extraOne,
+                    uint32_t& outNum) noexcept {
+    if (EqI(val, "0") || EqI(val, "off") || (extraZero != nullptr && EqI(val, extraZero))) {
+        outNum = 0U;
+        return true;
+    }
+    if (EqI(val, "1") || EqI(val, "on") || (extraOne != nullptr && EqI(val, extraOne))) {
+        outNum = 1U;
+        return true;
+    }
+    return false;
+}
+
+class RawHeapBuf {
+public:
+    RawHeapBuf() noexcept = default;
+    ~RawHeapBuf() noexcept { Reset(); }
+    RawHeapBuf(const RawHeapBuf&) = delete;
+    RawHeapBuf& operator=(const RawHeapBuf&) = delete;
+
+    void Reset() noexcept {
+        if (ptr_ != nullptr) {
+            HeapFree(GetProcessHeap(), 0U, ptr_);
+            ptr_ = nullptr;
+            bytes_ = 0U;
+        }
+    }
+
+    __declspec(noinline) bool AllocZero(size_t byteCount) noexcept {
+        Reset();
+        if (byteCount == 0U) {
+            return false;
+        }
+        ptr_ = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, byteCount);
+        if (ptr_ == nullptr) {
+            return false;
+        }
+        bytes_ = byteCount;
+        return true;
+    }
+
+    void*  Data() const noexcept { return ptr_; }
+    size_t SizeBytes() const noexcept { return bytes_; }
+
+private:
+    void*  ptr_   = nullptr;
+    size_t bytes_ = 0U;
+};
+
+template <typename T>
+struct HeapBuf {
+    RawHeapBuf raw;
+
+    void Reset() noexcept { raw.Reset(); }
+    bool AllocZero(size_t count) noexcept {
+        if (count == 0U || count > (static_cast<size_t>(-1) / sizeof(T))) {
+            Reset();
+            return false;
+        }
+        return raw.AllocZero(count * sizeof(T));
+    }
+    T*     Data() const noexcept { return static_cast<T*>(raw.Data()); }
+    size_t Size() const noexcept { return raw.SizeBytes() / sizeof(T); }
+    bool   Empty() const noexcept { return raw.Data() == nullptr; }
+};
+
+bool EnumeratePresentUsbDeviceIdsHeap(HeapBuf<wchar_t>& outMultiSz, ULONG& outChars) noexcept {
+    outMultiSz.Reset();
+    outChars = 0UL;
+
+    for (uint32_t attempt = 0U; attempt < kCmListMaxRetries; ++attempt) {
+        ULONG listChars = 0UL;
+        CONFIGRET cr = CM_Get_Device_ID_List_SizeW(
+            &listChars,
+            L"USB",
+            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
+        if (cr != CR_SUCCESS || !IsCmListSizeValid(listChars)) {
+            return false;
+        }
+        if (listChars <= 1UL) {
+            if (!outMultiSz.AllocZero(2U)) {
+                return false;
+            }
+            outChars = 1UL;
+            return true;
+        }
+
+        if (!outMultiSz.AllocZero(static_cast<size_t>(listChars) + 2U)) {
+            return false;
+        }
+        cr = CM_Get_Device_ID_ListW(
+            L"USB",
+            outMultiSz.Data(),
+            listChars,
+            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
+        if (cr == CR_SUCCESS) {
+            outMultiSz.Data()[static_cast<size_t>(listChars)] = L'\0';
+            outMultiSz.Data()[static_cast<size_t>(listChars) + 1U] = L'\0';
+            outChars = listChars;
+            return true;
+        }
+        if (cr != CR_BUFFER_SMALL) {
+            outMultiSz.Reset();
+            return false;
+        }
+    }
+    outMultiSz.Reset();
+    return false;
+}
+
 void FormatAsioBatchSummaryCoreTo(StrBuf& out,
                                   const NUDDC_TUNING_PARAMS& tuning,
                                   uint32_t sampleRateHz,
@@ -126,18 +238,20 @@ bool TryFindAndOpenDeviceViaQueryDosDevice(uint32_t deviceIndex,
         524288U   /* 1024 KiB */
     };
 
-    std::vector<wchar_t> dosBuf;
+    HeapBuf<wchar_t> dosBuf;
     size_t usedCap      = 0U;
     size_t writtenChars = 0U;
 
     for (size_t tier = 0U; tier < 4U; ++tier) {
         const size_t capChars = kCapTiersChars[tier];
-        dosBuf.assign(capChars, L'\0');
-        const DWORD res = QueryDosDeviceW(nullptr, dosBuf.data(), static_cast<DWORD>(capChars));
+        if (!dosBuf.AllocZero(capChars)) {
+            return false;
+        }
+        const DWORD res = QueryDosDeviceW(nullptr, dosBuf.Data(), static_cast<DWORD>(capChars));
         if (res > 0U) {
             usedCap      = capChars;
             writtenChars = (static_cast<size_t>(res) <= capChars) ? static_cast<size_t>(res) : capChars;
-            dosBuf[usedCap - 1U] = L'\0';
+            dosBuf.Data()[usedCap - 1U] = L'\0';
             break;
         }
         const DWORD err = GetLastError();
@@ -158,11 +272,11 @@ bool TryFindAndOpenDeviceViaQueryDosDevice(uint32_t deviceIndex,
     for (int pass = 0; pass < 2; ++pass) {
         size_t pos = 0U;
         while (pos < limit) {
-            if (dosBuf[pos] == L'\0') {
+            if (dosBuf.Data()[pos] == L'\0') {
                 break;
             }
             size_t end = pos;
-            while (end < limit && dosBuf[end] != L'\0') {
+            while (end < limit && dosBuf.Data()[end] != L'\0') {
                 ++end;
             }
             if (end >= limit) {
@@ -170,7 +284,7 @@ bool TryFindAndOpenDeviceViaQueryDosDevice(uint32_t deviceIndex,
             }
             const size_t   entryPos = pos;
             const size_t   entryLen = end - pos;
-            const wchar_t* entry    = dosBuf.data() + entryPos;
+            const wchar_t* entry    = dosBuf.Data() + entryPos;
             pos = end + 1U;
 
             if (entryLen == 0U ||
@@ -237,11 +351,11 @@ std::string DiagnoseMissingInterface(uint32_t deviceIndex) {
         return FormatMissingInterfaceDiagnosis(deviceIndex, false, std::string());
     }
 
-    std::vector<wchar_t> multiSz;
+    HeapBuf<wchar_t> multiSz;
     ULONG listChars = 0UL;
-    if (EnumeratePresentUsbDeviceIdsW(multiSz, listChars) && !multiSz.empty() && listChars > 1UL) {
+    if (EnumeratePresentUsbDeviceIdsHeap(multiSz, listChars) && !multiSz.Empty() && listChars > 1UL) {
         std::vector<std::wstring> nuIds;
-        if (CollectNuDdcParentUsbDeviceIdsW(multiSz.data(), static_cast<size_t>(listChars), nuIds)) {
+        if (CollectNuDdcParentUsbDeviceIdsW(multiSz.Data(), static_cast<size_t>(listChars), nuIds)) {
             for (const std::wstring& id : nuIds) {
                 DEVINST devInst = 0;
                 if (CM_Locate_DevNodeW(
@@ -650,7 +764,7 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
 
     /* Cold fallback to delay-loaded cfgmgr32.dll only on 0 live QueryDosDeviceW hits. */
     GUID ifaceGuid = kNuddcDevInterfaceGuid;
-    std::vector<wchar_t> ifaceList;
+    HeapBuf<wchar_t> ifaceList;
     ULONG listChars = 0UL;
     CONFIGRET cr = CR_FAILURE;
 
@@ -676,21 +790,24 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
             return false;
         }
         if (listChars <= 1UL) {
-            ifaceList.clear();
+            ifaceList.Reset();
             cr = CR_SUCCESS;
             break;
         }
 
-        ifaceList.assign(static_cast<size_t>(listChars) + 2U, L'\0');
+        if (!ifaceList.AllocZero(static_cast<size_t>(listChars) + 2U)) {
+            cr = CR_OUT_OF_MEMORY;
+            break;
+        }
         cr = CM_Get_Device_Interface_ListW(
             &ifaceGuid,
             nullptr,
-            ifaceList.data(),
+            ifaceList.Data(),
             listChars,
             CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
         if (cr == CR_SUCCESS) {
-            ifaceList[static_cast<size_t>(listChars)] = L'\0';
-            ifaceList[static_cast<size_t>(listChars) + 1U] = L'\0';
+            ifaceList.Data()[static_cast<size_t>(listChars)] = L'\0';
+            ifaceList.Data()[static_cast<size_t>(listChars) + 1U] = L'\0';
             break;
         }
         if (cr != CR_BUFFER_SMALL) {
@@ -709,8 +826,8 @@ bool NuddcClient::Open(uint32_t deviceIndex, bool writeAccess, std::string& outE
     }
 
     std::wstring wPath;
-    if (ifaceList.empty() ||
-        !SelectMultiSzEntryW(ifaceList.data(), static_cast<size_t>(listChars), deviceIndex, wPath)) {
+    if (ifaceList.Empty() ||
+        !SelectMultiSzEntryW(ifaceList.Data(), static_cast<size_t>(listChars), deviceIndex, wPath)) {
         lastWin32Error_ = ERROR_NO_MORE_ITEMS;
         outError = DiagnoseMissingInterface(deviceIndex);
         return false;
@@ -1245,25 +1362,21 @@ std::string ContiguousDmaFlagsToString(uint32_t flags) {
 
 void FormatExtFlagsTo(StrBuf& out, uint16_t extFlags) noexcept {
     const char* fbSparseStr = "OFF";
-    if ((extFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U) {
-        if ((extFlags & NUDDC_EXT_STAT_FB_SPARSE_FALLBACK) != 0U) {
-            fbSparseStr = "FALLBACK";
-        } else if ((extFlags & NUDDC_EXT_STAT_FB_SPARSE_ACTIVE) != 0U) {
-            fbSparseStr = "ON";
-        } else {
-            fbSparseStr = "ON(req)";
-        }
+    if ((extFlags & NUDDC_EXT_STAT_FB_SPARSE_FALLBACK) != 0U) {
+        fbSparseStr = "FALLBACK";
+    } else if ((extFlags & NUDDC_EXT_STAT_FB_SPARSE_ACTIVE) != 0U) {
+        fbSparseStr = ((extFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U) ? "ON" : "ACTIVE";
+    } else if ((extFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U) {
+        fbSparseStr = "ON(req)";
     }
 
     const char* chainedMdlStr = "OFF";
-    if ((extFlags & NUDDC_EXT_REQ_CHAINED_MDL) != 0U) {
-        if ((extFlags & NUDDC_EXT_STAT_CHAINED_MDL_FALLBACK) != 0U) {
-            chainedMdlStr = "FALLBACK";
-        } else if ((extFlags & NUDDC_EXT_STAT_CHAINED_MDL_ACTIVE) != 0U) {
-            chainedMdlStr = "ON";
-        } else {
-            chainedMdlStr = "ON(req)";
-        }
+    if ((extFlags & NUDDC_EXT_STAT_CHAINED_MDL_FALLBACK) != 0U) {
+        chainedMdlStr = "FALLBACK";
+    } else if ((extFlags & NUDDC_EXT_STAT_CHAINED_MDL_ACTIVE) != 0U) {
+        chainedMdlStr = ((extFlags & NUDDC_EXT_REQ_CHAINED_MDL) != 0U) ? "ON" : "ACTIVE";
+    } else if ((extFlags & NUDDC_EXT_REQ_CHAINED_MDL) != 0U) {
+        chainedMdlStr = "ON(req)";
     }
 
     const char* ppmCacheStr = "OFF";
@@ -1376,6 +1489,28 @@ bool ParseTuneArgs(int argc,
     bool modified = false;
     bool touchedAsioOnly = false;
 
+    static_assert(NUDDC_TELEM_SILENT == 0U && NUDDC_TELEM_FULL == 1U,
+                  "TelemetryMode toggle assumes SILENT=0, FULL=1");
+    static_assert(sizeof(working.ZeroCopyMode) == sizeof(uint32_t) &&
+                  sizeof(working.FbPhaseAlign) == sizeof(uint32_t) &&
+                  sizeof(working.TelemetryMode) == sizeof(uint32_t),
+                  "BoolTuneOpt fieldOffset assumes 32-bit unsigned fields");
+    struct BoolTuneOpt {
+        const char* opt;
+        const char* extraZero;
+        const char* extraOne;
+        uint16_t    extBit;
+        uint16_t    fieldOffset;
+    };
+    static constexpr BoolTuneOpt kBoolOpts[] = {
+        { "--zerocopy",    "copy",       "zerocopy", 0U,                           static_cast<uint16_t>(offsetof(NUDDC_TUNING_PARAMS, ZeroCopyMode)) },
+        { "--fb-align",    "asap",       "explicit", 0U,                           static_cast<uint16_t>(offsetof(NUDDC_TUNING_PARAMS, FbPhaseAlign)) },
+        { "--fb-sparse",   "contiguous", "sparse",   NUDDC_EXT_REQ_FB_SPARSE_1PKT, 0U },
+        { "--chained-mdl", nullptr,      nullptr,    NUDDC_EXT_REQ_CHAINED_MDL,    0U },
+        { "--ppm-cache",   nullptr,      nullptr,    NUDDC_EXT_REQ_PPM_CACHE,      0U },
+        { "--telem",       "silent",     "full",     0U,                           static_cast<uint16_t>(offsetof(NUDDC_TUNING_PARAMS, TelemetryMode)) },
+    };
+
     for (int i = 0; i < argc; ++i) {
         const char* opt = argv[i];
         if (opt == nullptr) {
@@ -1394,21 +1529,31 @@ bool ParseTuneArgs(int argc,
         const char* val = nullptr;
         uint32_t num = 0U;
 
-        auto applyExtBoolBit = [&](uint16_t bit,
-                                   const char* altOff,
-                                   const char* altOn,
-                                   const char* errMsg) -> bool {
-            if (EqI(val, "0") || EqI(val, "off") || (altOff != nullptr && EqI(val, altOff))) {
-                working.ExtFlags = static_cast<uint16_t>(working.ExtFlags & ~bit);
-            } else if (EqI(val, "1") || EqI(val, "on") || (altOn != nullptr && EqI(val, altOn))) {
-                working.ExtFlags = static_cast<uint16_t>(working.ExtFlags | bit);
-            } else {
-                outError = errMsg;
-                return false;
+        bool matchedBool = false;
+        for (const auto& b : kBoolOpts) {
+            if (std::strcmp(opt, b.opt) == 0) {
+                if (!needVal(val)) return false;
+                if (!ParseToggleVal(val, b.extraZero, b.extraOne, num)) {
+                    StackBuf<64> msg;
+                    msg.PutStr(b.opt).PutStr(" must be 0 or 1.");
+                    outError = msg.ToString();
+                    return false;
+                }
+                if (b.extBit != 0U) {
+                    working.ExtFlags = (num != 0U)
+                        ? static_cast<uint16_t>(working.ExtFlags | b.extBit)
+                        : static_cast<uint16_t>(working.ExtFlags & ~b.extBit);
+                } else {
+                    std::memcpy(reinterpret_cast<char*>(&working) + b.fieldOffset, &num, sizeof(num));
+                }
+                matchedBool = true;
+                break;
             }
+        }
+        if (matchedBool) {
             modified = true;
-            return true;
-        };
+            continue;
+        }
 
         if (std::strcmp(opt, "--urb") == 0) {
             if (!needVal(val)) return false;
@@ -1428,17 +1573,6 @@ bool ParseTuneArgs(int argc,
             }
             working.UrbQueueCount = num;
             modified = true;
-        } else if (std::strcmp(opt, "--zerocopy") == 0) {
-            if (!needVal(val)) return false;
-            if (EqI(val, "0") || EqI(val, "off") || EqI(val, "copy")) {
-                working.ZeroCopyMode = 0U;
-            } else if (EqI(val, "1") || EqI(val, "on") || EqI(val, "zerocopy")) {
-                working.ZeroCopyMode = 1U;
-            } else {
-                outError = "--zerocopy must be 0 or 1.";
-                return false;
-            }
-            modified = true;
         } else if (std::strcmp(opt, "--fb-urb") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "auto") || std::strcmp(val, "0") == 0) {
@@ -1447,17 +1581,6 @@ bool ParseTuneArgs(int argc,
                 working.FbUrbMs = num;
             } else {
                 outError = "--fb-urb must be 0 (auto), 4, 8, or 16.";
-                return false;
-            }
-            modified = true;
-        } else if (std::strcmp(opt, "--fb-align") == 0) {
-            if (!needVal(val)) return false;
-            if (EqI(val, "0") || EqI(val, "off") || EqI(val, "asap")) {
-                working.FbPhaseAlign = 0U;
-            } else if (EqI(val, "1") || EqI(val, "on") || EqI(val, "explicit")) {
-                working.FbPhaseAlign = 1U;
-            } else {
-                outError = "--fb-align must be 0 or 1.";
                 return false;
             }
             modified = true;
@@ -1473,24 +1596,6 @@ bool ParseTuneArgs(int argc,
                 return false;
             }
             modified = true;
-        } else if (std::strcmp(opt, "--fb-sparse") == 0) {
-            if (!needVal(val)) return false;
-            if (!applyExtBoolBit(NUDDC_EXT_REQ_FB_SPARSE_1PKT, "contiguous", "sparse",
-                                 "--fb-sparse must be 0 or 1.")) {
-                return false;
-            }
-        } else if (std::strcmp(opt, "--chained-mdl") == 0) {
-            if (!needVal(val)) return false;
-            if (!applyExtBoolBit(NUDDC_EXT_REQ_CHAINED_MDL, nullptr, nullptr,
-                                 "--chained-mdl must be 0 or 1.")) {
-                return false;
-            }
-        } else if (std::strcmp(opt, "--ppm-cache") == 0) {
-            if (!needVal(val)) return false;
-            if (!applyExtBoolBit(NUDDC_EXT_REQ_PPM_CACHE, nullptr, nullptr,
-                                 "--ppm-cache must be 0 or 1.")) {
-                return false;
-            }
         } else if (std::strcmp(opt, "--preroll") == 0) {
             if (!needVal(val)) return false;
             if (EqI(val, "off")) {
@@ -1623,17 +1728,6 @@ bool ParseTuneArgs(int argc,
             working.ExtFlags = NUDDC_EXT_SET_BATCH_CODE(working.ExtFlags, batchCode);
             modified = true;
             touchedAsioOnly = true;
-        } else if (std::strcmp(opt, "--telem") == 0) {
-            if (!needVal(val)) return false;
-            if (EqI(val, "0") || EqI(val, "silent") || EqI(val, "off")) {
-                working.TelemetryMode = NUDDC_TELEM_SILENT;
-            } else if (EqI(val, "1") || EqI(val, "full") || EqI(val, "on")) {
-                working.TelemetryMode = NUDDC_TELEM_FULL;
-            } else {
-                outError = "--telem must be 0 or 1.";
-                return false;
-            }
-            modified = true;
         } else {
             outError = std::string("Unknown tune option: ") + opt;
             return false;
@@ -2086,7 +2180,9 @@ TuningClampsDiagResult ClassifyTuningClampsDiag(uint32_t streamOwner,
          ((flags & (NUDDC_CLAMP_WAVERT_BUFFER | NUDDC_CLAMP_PREROLL_MS | NUDDC_CLAMP_ZERO_COPY | NUDDC_CLAMP_PACING_MODE)) != 0U) &&
          (flags & ~waveRtExpectedMask) == 0U &&
          ((flags & NUDDC_CLAMP_WAVERT_BUFFER) != 0U ||
-          (flags & (NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT)) == 0U) &&
+          ((flags & (NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT)) == 0U &&
+           ((flags & NUDDC_CLAMP_PREROLL_MS) == 0U ||
+            tuning.RateChangePrerollMs <= NUDDC_MAX_WASAPI_EXCL_PREROLL_MS))) &&
          isValidHighRateIirClamp());
     if (isExpectedWaveRtClamp) {
         res.status  = TuningClampsDiagStatus::ExpectedWaveRtClamp;
@@ -2430,39 +2526,17 @@ bool EnumeratePresentUsbDeviceIdsW(std::vector<wchar_t>& outMultiSz, ULONG& outC
     outMultiSz.clear();
     outChars = 0UL;
 
-    for (uint32_t attempt = 0U; attempt < kCmListMaxRetries; ++attempt) {
-        ULONG listChars = 0UL;
-        CONFIGRET cr = CM_Get_Device_ID_List_SizeW(
-            &listChars,
-            L"USB",
-            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
-        if (cr != CR_SUCCESS || !IsCmListSizeValid(listChars)) {
-            return false;
-        }
-        if (listChars <= 1UL) {
-            outMultiSz.assign(2U, L'\0');
-            outChars = 1UL;
-            return true;
-        }
-
-        std::vector<wchar_t> buf(static_cast<size_t>(listChars) + 2U, L'\0');
-        cr = CM_Get_Device_ID_ListW(
-            L"USB",
-            buf.data(),
-            listChars,
-            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
-        if (cr == CR_SUCCESS) {
-            buf[static_cast<size_t>(listChars)] = L'\0';
-            buf[static_cast<size_t>(listChars) + 1U] = L'\0';
-            outMultiSz = std::move(buf);
-            outChars = listChars;
-            return true;
-        }
-        if (cr != CR_BUFFER_SMALL) {
-            return false;
-        }
+    HeapBuf<wchar_t> tmp;
+    ULONG chars = 0UL;
+    if (!EnumeratePresentUsbDeviceIdsHeap(tmp, chars) || tmp.Empty()) {
+        return false;
     }
-    return false;
+    const size_t total = static_cast<size_t>(chars) + 2U;
+    outMultiSz.assign(tmp.Data(), tmp.Data() + total);
+    outMultiSz[static_cast<size_t>(chars)] = L'\0';
+    outMultiSz[static_cast<size_t>(chars) + 1U] = L'\0';
+    outChars = chars;
+    return true;
 }
 
 }  // namespace nuddc

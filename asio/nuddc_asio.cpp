@@ -1968,17 +1968,28 @@ NUDDC_NOINLINE void NuddcAsioDriver::ResolveEffectiveAsioUrbAndQueue(uint32_t sa
     }
 }
 
-uint32_t NuddcAsioDriver::ComputeUsbQueueFrames(uint32_t sampleRateHz) const noexcept
+AsioOutputLatencyInfo NuddcAsioDriver::QueryCurrentOutputLatencyInfo() const noexcept
 {
+    const uint32_t rateHz    = m_sampleRateHz.load(std::memory_order_acquire);
+    const uint32_t activeBuf = m_bufferSize.load(std::memory_order_acquire);
+    const uint32_t bufFrames = (activeBuf > 0U)
+        ? activeBuf
+        : GetPreferredBufferSizeForRate(rateHz);
+
     uint32_t urbMs      = 8U;
     uint32_t queueCount = 3U;
-    ResolveEffectiveAsioUrbAndQueue(sampleRateHz, urbMs, queueCount);
+    uint32_t batchMult  = 1U;
+    uint32_t ringCap    = NUDDC_RING_CAPACITY_FRAMES;
+    ResolveEffectiveAsioUrbAndQueue(rateHz, urbMs, queueCount, &batchMult, &ringCap);
 
-    const uint64_t usbFrames =
-        (static_cast<uint64_t>(urbMs) *
-         static_cast<uint64_t>(queueCount) *
-         static_cast<uint64_t>(sampleRateHz)) / 1000ULL;
-    return static_cast<uint32_t>(usbFrames);
+    return ComputeAsioOutputLatencyInfo(
+        bufFrames,
+        urbMs,
+        rateHz,
+        ringCap,
+        queueCount,
+        batchMult,
+        m_lockDelaySamples.load(std::memory_order_acquire));
 }
 
 // =========================================================================
@@ -2417,31 +2428,13 @@ ASIOError NuddcAsioDriver::getLatencies(ASIOInt32* inputLatency, ASIOInt32* outp
         return ASE_NotPresent;
     }
 
-    const uint32_t rateHz    = m_sampleRateHz.load(std::memory_order_acquire);
-    const uint32_t activeBuf = m_bufferSize.load(std::memory_order_acquire);
-    const uint32_t bufFrames = (activeBuf > 0U)
-        ? activeBuf
-        : GetPreferredBufferSizeForRate(rateHz);
-
-    uint32_t urbMs      = 8U;
-    uint32_t queueCount = 3U;
-    uint32_t batchMult  = 1U;
-    uint32_t ringCap    = NUDDC_RING_CAPACITY_FRAMES;
-    ResolveEffectiveAsioUrbAndQueue(rateHz, urbMs, queueCount, &batchMult, &ringCap);
-
-    const RingWatermarks wm = ComputeRingWatermarks(bufFrames, urbMs, rateHz, ringCap, queueCount, batchMult);
-    const uint32_t ringLatency = (std::max)(wm.targetFill, bufFrames + wm.lowWaterMark);
-    const uint32_t usbFrames   = static_cast<uint32_t>(
-        (static_cast<uint64_t>(urbMs) *
-         static_cast<uint64_t>(queueCount) *
-         static_cast<uint64_t>(rateHz)) / 1000ULL);
+    const AsioOutputLatencyInfo lat = QueryCurrentOutputLatencyInfo();
 
     if (inputLatency != nullptr) {
         *inputLatency = 0;
     }
     if (outputLatency != nullptr) {
-        *outputLatency = static_cast<ASIOInt32>(
-            ringLatency + usbFrames + m_lockDelaySamples.load(std::memory_order_acquire));
+        *outputLatency = static_cast<ASIOInt32>(lat.outputLatencyFrames);
     }
     return ASE_OK;
 }
@@ -3018,16 +3011,7 @@ ASIOError NuddcAsioDriver::controlPanel()
     }
 
     wchar_t workDir[MAX_PATH * 2];
-    workDir[0] = L'\0';
-    const size_t workDirCap = sizeof(workDir) / sizeof(workDir[0]);
-    const wchar_t* lastSlash = FindLastBackslashW(panelPath);
-    if (lastSlash != nullptr) {
-        const size_t dirLen = static_cast<size_t>(lastSlash - panelPath);
-        if (dirLen > 0U && dirLen < workDirCap) {
-            std::memcpy(workDir, panelPath, dirLen * sizeof(wchar_t));
-            workDir[dirLen] = L'\0';
-        }
-    }
+    ExtractControlPanelWorkDir(panelPath, workDir, sizeof(workDir) / sizeof(workDir[0]));
 
     wchar_t cmdLine[MAX_PATH * 2 + 4];
     const size_t panelLen = WideLength(panelPath);
@@ -3040,6 +3024,15 @@ ASIOError NuddcAsioDriver::controlPanel()
     cmdLine[1U + panelLen] = L'"';
     cmdLine[2U + panelLen] = L'\0';
 
+    // A-R4-1: If the audio host process is pinned to a subset of CPUs (e.g. isolated audio
+    // core / NO-MMCSS setup), launch NuddcPanel.exe suspended and restore full system affinity
+    // before resuming so .NET CLR JIT/GC/WPF never collides with the isolated audio core.
+    DWORD_PTR procMask = 0;
+    DWORD_PTR sysMask  = 0;
+    const bool needUnpin =
+        (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != FALSE &&
+         sysMask != 0 && procMask != sysMask);
+
     STARTUPINFOW        si{};
     PROCESS_INFORMATION pi{};
     si.cb = static_cast<DWORD>(sizeof(si));
@@ -3049,13 +3042,25 @@ ASIOError NuddcAsioDriver::controlPanel()
                        nullptr,
                        nullptr,
                        FALSE,
-                       NORMAL_PRIORITY_CLASS,
+                       NORMAL_PRIORITY_CLASS | (needUnpin ? CREATE_SUSPENDED : 0UL),
                        nullptr,
                        (workDir[0] != L'\0') ? workDir : nullptr,
                        &si,
                        &pi) == FALSE) {
         SetErrorMessage("Failed to launch NuddcPanel.exe (err=%lu)", GetLastError());
         return ASE_NotPresent;
+    }
+
+    if (needUnpin) {
+        (void)SetProcessAffinityMask(pi.hProcess, sysMask);
+        if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+            const DWORD resumeErr = GetLastError();
+            TerminateProcess(pi.hProcess, 1U);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            SetErrorMessage("Failed to launch NuddcPanel.exe (err=%lu)", resumeErr);
+            return ASE_NotPresent;
+        }
     }
 
     CloseHandle(pi.hThread);
@@ -3091,11 +3096,9 @@ ASIOError NuddcAsioDriver::future(ASIOInt32 selector, void* opt)
             return ASE_InvalidParameter;
         } else {
             auto* info = static_cast<ASIOInternalBufferInfo*>(opt);
-            const uint32_t rateHz = m_sampleRateHz.load(std::memory_order_acquire);
+            const AsioOutputLatencyInfo lat = QueryCurrentOutputLatencyInfo();
             info->inputSamples  = 0;
-            info->outputSamples =
-                static_cast<ASIOInt32>(
-                    ComputeUsbQueueFrames(rateHz) + m_lockDelaySamples.load(std::memory_order_acquire));
+            info->outputSamples = static_cast<ASIOInt32>(lat.internalBufferFrames);
             return ASE_SUCCESS;
         }
 

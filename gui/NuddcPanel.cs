@@ -63,6 +63,8 @@ namespace NuddcPanel
 
         public const int ATTACH_PARENT_PROCESS = -1;
         public static readonly IntPtr HWND_BROADCAST = new IntPtr(0xffff);
+        public const uint ASFW_ANY = 0xFFFFFFFFU;
+        public const uint MSGFLT_ALLOW = 1U;
 
         public const int PROCESS_SYSTEM_DPI_AWARE = 1;
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
@@ -90,6 +92,31 @@ namespace NuddcPanel
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ChangeWindowMessageFilterEx(
+            IntPtr hWnd,
+            uint msg,
+            uint action,
+            IntPtr pChangeFilterStruct);
+
+        internal static bool AllowWindowMessageAcrossUipi(IntPtr hwnd, uint msg)
+        {
+            if (hwnd == IntPtr.Zero || msg == 0U) { return false; }
+            try
+            {
+                return ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, IntPtr.Zero);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return false;
+            }
+        }
 
         [DllImport("user32.dll")]
         public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
@@ -4499,6 +4526,7 @@ namespace NuddcPanel
         private bool _warningActive;
         private bool _hovered;
         private bool _pressed;
+        private bool _focused;
         private bool _interactive = true;
         private string _badgeText = string.Empty;
         private int _visualState = -1;
@@ -4519,6 +4547,7 @@ namespace NuddcPanel
             Cursor = Cursors.Hand;
             SnapsToDevicePixels = true;
             Focusable = true;
+            FocusVisualStyle = null;
 
             Grid g = new Grid();
             g.VerticalAlignment = VerticalAlignment.Center;
@@ -4598,16 +4627,34 @@ namespace NuddcPanel
                 }
             };
             LostMouseCapture += delegate { _pressed = false; UpdateVisuals(); };
+            GotKeyboardFocus += delegate { if (!_focused) { _focused = true; UpdateVisuals(); } };
+            LostKeyboardFocus += delegate { if (_focused) { _focused = false; UpdateVisuals(); } };
             KeyDown += delegate(object s, KeyEventArgs e)
             {
-                if (_interactive && (e.Key == Key.Enter || e.Key == Key.Space) && Clicked != null)
+                if (HandleKeyAction(e.Key, e.IsRepeat))
                 {
                     e.Handled = true;
-                    Clicked(this);
                 }
             };
 
             UpdateVisuals();
+        }
+
+        internal Brush BorderBrushForTest { get { return BorderBrush; } }
+
+        internal void SetKeyboardFocusVisualForTest(bool focused)
+        {
+            if (_focused == focused) { return; }
+            _focused = focused;
+            UpdateVisuals();
+        }
+
+        internal bool HandleKeyAction(Key key, bool isRepeat)
+        {
+            if (!_interactive || (key != Key.Enter && key != Key.Space)) { return false; }
+            if (isRepeat) { return true; }
+            if (Clicked != null) { Clicked(this); }
+            return true;
         }
 
         public void SetText(string title, string subtitle)
@@ -4656,6 +4703,7 @@ namespace NuddcPanel
             {
                 _hovered = false;
                 _pressed = false;
+                _focused = false;
                 if (IsMouseCaptured) { ReleaseMouseCapture(); }
             }
             Cursor = enabled ? Cursors.Hand : Cursors.Arrow;
@@ -4699,7 +4747,7 @@ namespace NuddcPanel
 
         private void UpdateVisuals()
         {
-            int nextState = (_interactive ? 1 : 0) | (_active ? 2 : 0) | (_warningActive ? 4 : 0) | (_hovered ? 8 : 0);
+            int nextState = (_interactive ? 1 : 0) | (_active ? 2 : 0) | (_warningActive ? 4 : 0) | (_hovered ? 8 : 0) | (_focused ? 16 : 0);
             if (nextState == _visualState) { return; }
             _visualState = nextState;
 
@@ -4716,7 +4764,7 @@ namespace NuddcPanel
             if (_active && _warningActive)
             {
                 Background = UiTheme.AmberBg;
-                BorderBrush = UiTheme.AmberActiveBorder;
+                BorderBrush = _focused ? UiTheme.AccentBlue : UiTheme.AmberActiveBorder;
                 BorderThickness = UiTheme.Thickness2;
                 _txtTitle.Foreground = UiTheme.AmberText;
                 _txtSub.Foreground = UiTheme.AmberText;
@@ -4724,15 +4772,15 @@ namespace NuddcPanel
             else if (_active)
             {
                 Background = UiTheme.AccentSoftBg;
-                BorderBrush = UiTheme.AccentBlue;
+                BorderBrush = _focused ? UiTheme.AccentBlueDark : UiTheme.AccentBlue;
                 BorderThickness = UiTheme.Thickness2;
                 _txtTitle.Foreground = UiTheme.AccentBlueDark;
                 _txtSub.Foreground = UiTheme.TitleDark;
             }
-            else if (_hovered)
+            else if (_hovered || _focused)
             {
-                Background = UiTheme.RowHoverBg;
-                BorderBrush = UiTheme.AccentSoftBorder;
+                Background = _hovered ? UiTheme.RowHoverBg : UiTheme.CardBg;
+                BorderBrush = _focused ? UiTheme.AccentBlue : UiTheme.AccentSoftBorder;
                 BorderThickness = UiTheme.Thickness1;
                 _txtTitle.Foreground = UiTheme.TextPrimary;
                 _txtSub.Foreground = UiTheme.TextSecondary;
@@ -4883,6 +4931,8 @@ namespace NuddcPanel
         internal void MarkClosingForTest() { _isClosing = true; }
         internal void SimulateStateChangedForTest() { OnStateChanged(EventArgs.Empty); }
         public FrameworkElement RootContent { get { return _rootContent; } }
+        internal string DiagViewerTextForTest { get { return (_txtViewer != null) ? (_txtViewer.Text ?? string.Empty) : string.Empty; } }
+        internal Action CloseActionForTest;
 
         public DiagnosticsWindow(MainWindow ownerMain)
         {
@@ -4893,6 +4943,13 @@ namespace NuddcPanel
             _rootContent = BuildUi();
             Content = _rootContent;
 
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (HandleWindowKeyAction(e.Key, e.IsRepeat, Keyboard.Modifiers))
+                {
+                    e.Handled = true;
+                }
+            };
             Closing += delegate(object s, CancelEventArgs e)
             {
                 _isClosing = true;
@@ -4908,6 +4965,20 @@ namespace NuddcPanel
                     _ownerMain.OnMonitorWindowStateChanged();
                 }
             };
+        }
+
+        internal bool HandleWindowKeyAction(Key key, bool isRepeat, ModifierKeys modifiers)
+        {
+            if (key == Key.Escape && modifiers == ModifierKeys.None)
+            {
+                if (!isRepeat)
+                {
+                    if (CloseActionForTest != null) { CloseActionForTest(); }
+                    else if (IsVisible) { Close(); }
+                }
+                return true;
+            }
+            return false;
         }
 
         private Grid BuildUi()
@@ -5218,6 +5289,7 @@ namespace NuddcPanel
         public FrameworkElement RootContent { get { return _rootContent; } }
         internal IList<string> CardOrderKeysForTest { get { return _cardKeys; } }
         internal string HeadingTextForTest { get { return WindowHeadingText; } }
+        internal Action CloseActionForTest;
 
         public HelpReferenceWindow()
         {
@@ -5226,6 +5298,28 @@ namespace NuddcPanel
 
             _rootContent = BuildUi();
             Content = _rootContent;
+
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (HandleWindowKeyAction(e.Key, e.IsRepeat, Keyboard.Modifiers))
+                {
+                    e.Handled = true;
+                }
+            };
+        }
+
+        internal bool HandleWindowKeyAction(Key key, bool isRepeat, ModifierKeys modifiers)
+        {
+            if (key == Key.Escape && modifiers == ModifierKeys.None)
+            {
+                if (!isRepeat)
+                {
+                    if (CloseActionForTest != null) { CloseActionForTest(); }
+                    else if (IsVisible) { Close(); }
+                }
+                return true;
+            }
+            return false;
         }
 
         private Grid BuildUi()
@@ -5612,8 +5706,17 @@ namespace NuddcPanel
         private string _liveMonitorReadout = DefaultLiveMonitorOffReadout;
 
         // Logs & State
+        internal enum DiagReportKind
+        {
+            Diag = 0,
+            Stats = 1,
+            Caps = 2,
+            Cleared = 3
+        }
+
         private readonly List<string> _opLogLines = new List<string>(256);
         private string _diagReportText = "「詳細診断を実行」「統計」「機能一覧」のいずれかを押すと、ドライバの詳細情報をここに表示します。";
+        private DiagReportKind _activeDiagReportKind = DiagReportKind.Diag;
         private DriverStatusSnapshot _lastStatus = new DriverStatusSnapshot();
         private int? _lastUnclampedPrerollMs;
         private long _statusEpoch;
@@ -5622,6 +5725,12 @@ namespace NuddcPanel
         private bool _switchConfirmOpen;
         private bool _sessionEndingHooked;
         private bool _closing;
+        internal Action RefreshActionForTest;
+        internal Func<DriverStatusSnapshot> ReadFullStatusForTest;
+
+        internal DiagReportKind ActiveDiagReportKindForTest { get { return _activeDiagReportKind; } }
+        internal DriverStatusSnapshot LastStatusForTest { get { return _lastStatus; } }
+        internal void BumpStatusEpochForTest() { ++_statusEpoch; }
 
         public bool IsBusy { get { return _busyCount > 0; } }
         public int BusyCount { get { return _busyCount; } }
@@ -5762,6 +5871,14 @@ namespace NuddcPanel
             ShowGuide(GuideCatalog.DefaultWelcome);
             UpdateAllInteractiveStates();
 
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (HandleMainKeyAction(e.Key, e.IsRepeat, Keyboard.Modifiers))
+                {
+                    e.Handled = true;
+                }
+            };
+
             if (!_headlessMode)
             {
                 Loaded += OnMainLoaded;
@@ -5788,13 +5905,31 @@ namespace NuddcPanel
             UpdatePresetHighlight(_lastStatus);
         }
 
+        internal bool HandleMainKeyAction(Key key, bool isRepeat, ModifierKeys modifiers)
+        {
+            if (key == Key.F5 && modifiers == ModifierKeys.None)
+            {
+                if (!isRepeat)
+                {
+                    if (RefreshActionForTest != null) { RefreshActionForTest(); }
+                    else { StartRefreshStatus(false); }
+                }
+                return true;
+            }
+            return false;
+        }
+
         protected override void OnSourceInitialized(EventArgs e)
         {
             base.OnSourceInitialized(e);
             if (_showMeMessageId != 0U)
             {
                 _hwndSource = HwndSource.FromVisual(this) as HwndSource;
-                if (_hwndSource != null) { _hwndSource.AddHook(WndProcHook); }
+                if (_hwndSource != null)
+                {
+                    _hwndSource.AddHook(WndProcHook);
+                    NativeMethods.AllowWindowMessageAcrossUipi(_hwndSource.Handle, _showMeMessageId);
+                }
             }
         }
 
@@ -6352,7 +6487,7 @@ namespace NuddcPanel
                 Padding = new Thickness(7, 2, 7, 2),
                 Margin = new Thickness(0, 0, 0, 2),
                 Cursor = Cursors.Hand,
-                Focusable = true,
+                Focusable = false,
                 SnapsToDevicePixels = true
             };
             DockPanel nmDock = new DockPanel { LastChildFill = true };
@@ -6911,7 +7046,11 @@ namespace NuddcPanel
 
         public string GetDiagReportText() { return _diagReportText ?? string.Empty; }
         public void ClearOperationLog() { _opLogLines.Clear(); }
-        public void ClearDiagReport() { _diagReportText = string.Empty; }
+        public void ClearDiagReport()
+        {
+            _activeDiagReportKind = DiagReportKind.Cleared;
+            _diagReportText = string.Empty;
+        }
 
         private string GetCtlExePath()
         {
@@ -7020,28 +7159,31 @@ namespace NuddcPanel
         public void StartRefreshStatus(bool silentIfClean, string overrideStatusMessage, SolidColorBrush overrideStatusBrush)
         {
             if (IsBusy || _closing || _switchConfirmOpen) { return; }
-            ++_statusEpoch;
+            long epoch = ++_statusEpoch;
 
-            bool ifacePresent = DriverService.IsCustomDriverInterfacePresent();
+            string pkgVer = _packagedDriverVersion;
             string cachedCtl = _cachedCtlExePath;
-            if (!ifacePresent)
-            {
-                DriverStatusSnapshot quickSnap = DriverService.ReadFullStatus(_repoRoot, _packagedDriverVersion, cachedCtl, true, false);
-                FinishRefreshStatus(quickSnap, silentIfClean, overrideStatusMessage, overrideStatusBrush, true);
-                return;
-            }
+            Func<DriverStatusSnapshot> testReader = ReadFullStatusForTest;
 
             SetBusy(true);
             RunBackground<DriverStatusSnapshot>(
-                delegate { return DriverService.ReadFullStatus(_repoRoot, _packagedDriverVersion, cachedCtl, true, true); },
+                delegate
+                {
+                    if (testReader != null) { return testReader(); }
+                    return DriverService.ReadFullStatus(_repoRoot, pkgVer, cachedCtl, false, false);
+                },
                 delegate(DriverStatusSnapshot snap)
                 {
-                    FinishRefreshStatus(snap, silentIfClean, overrideStatusMessage, overrideStatusBrush, false);
+                    bool stale = _closing || (epoch != _statusEpoch);
                     SetBusy(false);
+                    if (stale || _closing) { return; }
+                    FinishRefreshStatus(snap, silentIfClean, overrideStatusMessage, overrideStatusBrush, true);
                 },
                 delegate(Exception ex)
                 {
+                    bool stale = _closing || (epoch != _statusEpoch);
                     SetBusy(false);
+                    if (stale || _closing) { return; }
                     AppendOpLog("[ERR] 状態取得エラー: " + ex.Message);
                     SetStatusBarMessage("状態取得エラー（診断・ログを確認してください）", UiTheme.RedText);
                 });
@@ -7066,6 +7208,10 @@ namespace NuddcPanel
             if (snap != null && !string.IsNullOrEmpty(snap.CtlExePath))
             {
                 _cachedCtlExePath = snap.CtlExePath;
+            }
+            if (snap != null && !string.IsNullOrEmpty(snap.DiagRaw))
+            {
+                _activeDiagReportKind = DiagReportKind.Diag;
             }
             if (snap != null && snap.CustomDriverResponding && !IsLiveMonitoringActive &&
                 !_liveMonitorAutoStoppedByMinimize &&
@@ -7336,6 +7482,7 @@ namespace NuddcPanel
 
             if (!snap.CustomDriverResponding)
             {
+                _activeDiagReportKind = DiagReportKind.Diag;
                 _diagReportText =
                     "=== カスタムドライバ未接続 ===" + Environment.NewLine +
                     "[INFO] 現在のドライバ状態: " + snap.ResolvedBindingLabel + Environment.NewLine +
@@ -7351,7 +7498,7 @@ namespace NuddcPanel
                             : string.Empty)) +
                     "[INFO] 「詳細診断を実行」「統計」「機能一覧」は Hybrid版 または Direct版 の稼働中に取得できます。";
             }
-            else if (!string.IsNullOrEmpty(snap.DiagRaw))
+            else if (_activeDiagReportKind == DiagReportKind.Diag && !string.IsNullOrEmpty(snap.DiagRaw))
             {
                 _diagReportText = snap.DiagRaw;
             }
@@ -8460,6 +8607,7 @@ namespace NuddcPanel
             if (IsBusy || _closing || _switchConfirmOpen) { return; }
             if (!_lastStatus.CustomDriverResponding)
             {
+                _activeDiagReportKind = DiagReportKind.Diag;
                 _diagReportText =
                     "=== カスタムドライバ未接続 ===" + Environment.NewLine +
                     "[INFO] 現在のドライバ状態: " + _lastStatus.ResolvedBindingLabel + Environment.NewLine +
@@ -8471,37 +8619,70 @@ namespace NuddcPanel
             string ctl = GetCtlExePath();
             if (string.IsNullOrEmpty(ctl)) { AppendOpLog("[ERR] nuddc-ctl.exe が見つかりません。"); return; }
 
-            ++_statusEpoch;
+            long epoch = ++_statusEpoch;
             SetBusy(true);
             AppendOpLog("[CMD] nuddc-ctl " + subCmd);
             RunCtlAsync(ctl, subCmd, 4000,
                 delegate(CtlRunResult res)
                 {
-                    _diagReportText = !string.IsNullOrEmpty(res.CombinedOutput)
-                        ? res.CombinedOutput
-                        : ("(出力なし / exit code " + res.ExitCode + ")");
-                    if (_diagWindow != null) { _diagWindow.SelectView(false); }
-                    if (res.ExitCode == 0)
-                    {
-                        AppendOpLog("[OK] " + title + " を取得しました。");
-                        if (string.Equals(subCmd, "diag", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _lastStatus.LiveAsioScheduler = string.Empty;
-                            DriverService.ParseDiagOutput(res.StdOut, _lastStatus);
-                            ApplyStatusToUiCore(_lastStatus, false);
-                        }
-                    }
-                    else
-                    {
-                        AppendOpLog("[WARN] " + title + " 終了コード " + res.ExitCode);
-                    }
+                    bool stale = _closing || (epoch != _statusEpoch);
                     SetBusy(false);
+                    if (stale || _closing) { return; }
+                    CompleteDiagnosticReport(subCmd, title, res);
                 },
                 delegate(Exception ex)
                 {
+                    bool stale = _closing || (epoch != _statusEpoch);
                     SetBusy(false);
+                    if (stale || _closing) { return; }
                     AppendOpLog("[ERR] 診断取得例外: " + ex.Message);
                 });
+        }
+
+        internal void CompleteDiagnosticReport(string subCmd, string title, CtlRunResult res)
+        {
+            if (string.Equals(subCmd, "stats", StringComparison.OrdinalIgnoreCase))
+            {
+                _activeDiagReportKind = DiagReportKind.Stats;
+            }
+            else if (string.Equals(subCmd, "caps", StringComparison.OrdinalIgnoreCase))
+            {
+                _activeDiagReportKind = DiagReportKind.Caps;
+            }
+            else
+            {
+                _activeDiagReportKind = DiagReportKind.Diag;
+            }
+
+            int exitCode = (res != null) ? res.ExitCode : -1;
+            _diagReportText = (res == null || string.IsNullOrEmpty(res.CombinedOutput))
+                ? ("(出力なし / exit code " + exitCode + ")")
+                : res.CombinedOutput;
+
+            if (exitCode == 0)
+            {
+                AppendOpLog("[OK] " + title + " を取得しました。");
+                if (string.Equals(subCmd, "diag", StringComparison.OrdinalIgnoreCase))
+                {
+                    _lastStatus.LiveAsioScheduler = string.Empty;
+                    DriverService.ParseDiagOutput(res.StdOut, _lastStatus);
+                    ApplyStatusToUi(_lastStatus);
+                }
+                else if (string.Equals(subCmd, "stats", StringComparison.OrdinalIgnoreCase))
+                {
+                    DriverStatusSnapshot fresh = new DriverStatusSnapshot();
+                    fresh.CustomDriverResponding = true;
+                    DriverService.ParseStatsOutput(res.StdOut, fresh);
+                    DriverService.CarryForwardLiveTickContext(_lastStatus, fresh);
+                    ApplyStatusToUi(fresh);
+                }
+            }
+            else
+            {
+                AppendOpLog("[WARN] " + title + " 終了コード " + exitCode);
+            }
+
+            if (_diagWindow != null) { _diagWindow.SelectView(false); }
         }
 
         internal bool IsLiveMonitorVisibilityMinimized()
@@ -12207,6 +12388,340 @@ namespace NuddcPanel
                     failures.Add("preset-compat guide must document TelemetryMode=1 parity behavior.");
                 }
 
+                // 3c. Round 4 G-R4-1..G-R4-4 coverage (Live Monitor viewer preservation, UIPI/ASFW interop, keyboard A11y, async StartRefreshStatus)
+                {
+                    // G-R4-1: Viewing stats/caps/cleared in DiagnosticsWindow MUST NOT be overwritten by 1 s Live Monitor ticks;
+                    //         CompleteDiagnosticReport("stats") MUST also sync _lastStatus via ParseStatsOutput.
+                    mw.AttachSubWindowsForTest(dw);
+                    DriverStatusSnapshot g1Base = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                    g1Base.DiagRaw = "=== DIAG BASELINE REPORT ===\nOverall: HEALTHY (0 errors, 0 warnings)\n";
+                    mw.ApplyStatusToUi(g1Base);
+                    dw.SelectView(false);
+                    if (dw.DiagViewerTextForTest != g1Base.DiagRaw)
+                    {
+                        failures.Add("G-R4-1: Initial diag viewer text mismatch.");
+                    }
+
+                    string statsReportOut =
+                        "=== WATERFALL NU-DDC Live Stats ===\n" +
+                        "Stream:\n" +
+                        "  State          : RUNNING | Owner: ASIO | Rate: 192000 Hz | Format: PCM_S32LE\n" +
+                        "  Frames / Pkts  : 960000 frames / 40000 packets\n" +
+                        "DMA & Zero-Copy:\n" +
+                        "  Zero-Copy URBs : 100 | Copy Fallback: 0 (100.00% ZC)\n" +
+                        "  Contiguous DMA : 0x5B (ShmContig|OutDmaBufContig|Shm<4GB|Out<4GB|Fb<4GB)\n" +
+                        "Errors:\n" +
+                        "  Ring Underrun  : 0 | Dropped Pkts: 0 | BadStartFrame: 0\n" +
+                        "  Last USBD Stat : 0x00000000\n" +
+                        "DPC:\n" +
+                        "  DPC Count      : 55\n" +
+                        "  DPC Time (us)  : last=9 avg=10.50 max=19\n" +
+                        "  Effective Core : CPU #1 | Migrations: 0\n" +
+                        "Tuning (Gen #12):\n" +
+                        "  URB Length     : req 16 ms -> eff 16 ms\n" +
+                        "  URB Queue      : req 3 -> eff 3\n" +
+                        "  Zero-Copy DMA  : 1 (Partial-MDL)\n" +
+                        "  FB URB Length  : req auto -> eff 16 ms\n" +
+                        "  FB Phase Align : 1 (Explicit aligned)\n" +
+                        "  FB Filter Mode : ultra-pure\n" +
+                        "  Pacing Mode    : ds\n" +
+                        "  FB Capture     : 4 valid packets\n" +
+                        "  FB IIR Shift k : req 6 -> eff 6\n" +
+                        "  Start Mode     : explicit (margin 6 ms)\n" +
+                        "  Target ASIO CPU: CPU #2\n" +
+                        "  ASIO SIMD Mode : sse2-nt\n" +
+                        "  ASIO Batch     : req 1x -> eff 1x\n" +
+                        "  Telemetry Mode : 0\n" +
+                        "  Rate Preroll   : 40 ms\n" +
+                        "  Ext Flags      : 0x0507 (FbSparse=ON, ChainedMdl=ON, PpmCache=ON)\n" +
+                        "  Clamped Flags  : none\n";
+                    mw.CompleteDiagnosticReport("stats", "統計スナップショット", new CtlRunResult { ExitCode = 0, StdOut = statsReportOut });
+                    if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Stats ||
+                        mw.LastStatusForTest.SampleRateHz != 192000 ||
+                        mw.LastStatusForTest.DpcCount != 55L ||
+                        dw.DiagViewerTextForTest != statsReportOut)
+                    {
+                        failures.Add("G-R4-1: CompleteDiagnosticReport('stats') failed to sync _lastStatus or preserve stats viewer text.");
+                    }
+
+                    // Simulate 1 s Live Monitor tick carrying forward stale DiagRaw -> MUST NOT overwrite stats view!
+                    DriverStatusSnapshot liveTick = new DriverStatusSnapshot { CustomDriverResponding = true };
+                    DriverService.ParseStatsOutput(statsReportOut.Replace("DPC Count      : 55", "DPC Count      : 77"), liveTick);
+                    DriverService.CarryForwardLiveTickContext(mw.LastStatusForTest, liveTick);
+                    mw.ApplyStatusToUi(liveTick);
+                    if (mw.LastStatusForTest.DpcCount != 77L || dw.DiagViewerTextForTest != statsReportOut)
+                    {
+                        failures.Add("G-R4-1: 1 s live monitor tick overwrote stats viewer with stale DiagRaw.");
+                    }
+
+                    // Caps view also preserved across 1 s Live Monitor ticks
+                    string capsReportOut = "=== WATERFALL NU-DDC Device Capabilities ===\nPath : mock\n";
+                    mw.CompleteDiagnosticReport("caps", "機能一覧", new CtlRunResult { ExitCode = 0, StdOut = capsReportOut });
+                    DriverStatusSnapshot liveTick2 = new DriverStatusSnapshot { CustomDriverResponding = true };
+                    DriverService.ParseStatsOutput(statsReportOut.Replace("DPC Count      : 55", "DPC Count      : 88"), liveTick2);
+                    DriverService.CarryForwardLiveTickContext(mw.LastStatusForTest, liveTick2);
+                    mw.ApplyStatusToUi(liveTick2);
+                    if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Caps || dw.DiagViewerTextForTest != capsReportOut)
+                    {
+                        failures.Add("G-R4-1: 1 s live monitor tick overwrote caps viewer with stale DiagRaw.");
+                    }
+
+                    // Cleared view also preserved across 1 s Live Monitor ticks
+                    mw.ClearDiagReport();
+                    dw.RefreshText();
+                    mw.ApplyStatusToUi(liveTick2);
+                    if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Cleared || dw.DiagViewerTextForTest.Length != 0)
+                    {
+                        failures.Add("G-R4-1: 1 s live monitor tick resurrected stale DiagRaw after ClearDiagReport.");
+                    }
+
+                    // Explicit FinishRefreshStatus (via StartRefreshStatus) MUST restore fresh DiagRaw from Cleared / Stats / Caps
+                    try
+                    {
+                        DriverStatusSnapshot refreshFromCleared = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                        refreshFromCleared.DiagRaw = "=== EXPLICIT REFRESH DIAG (CLEARED) ===\nOverall: HEALTHY\n";
+                        mw.ReadFullStatusForTest = delegate { return refreshFromCleared; };
+                        mw.StartRefreshStatus(true);
+                        PumpDispatcherUntil(delegate { return !mw.IsBusy; }, 3000);
+                        if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Diag ||
+                            dw.DiagViewerTextForTest != refreshFromCleared.DiagRaw)
+                        {
+                            failures.Add("G-R4-1: Explicit StartRefreshStatus/FinishRefreshStatus failed to restore DiagRaw from Cleared.");
+                        }
+
+                        // Stats -> LiveMonitorTick preserves Stats -> explicit StartRefreshStatus restores DiagRaw
+                        mw.CompleteDiagnosticReport("stats", "統計スナップショット", new CtlRunResult { ExitCode = 0, StdOut = statsReportOut });
+                        mw.ApplyStatusToUi(liveTick2);
+                        if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Stats || dw.DiagViewerTextForTest != statsReportOut)
+                        {
+                            failures.Add("G-R4-1: LiveMonitorTick failed to preserve Stats before explicit refresh check.");
+                        }
+                        DriverStatusSnapshot refreshFromStats = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                        refreshFromStats.DiagRaw = "=== EXPLICIT REFRESH DIAG (STATS) ===\nOverall: HEALTHY\n";
+                        mw.ReadFullStatusForTest = delegate { return refreshFromStats; };
+                        mw.StartRefreshStatus(true);
+                        PumpDispatcherUntil(delegate { return !mw.IsBusy; }, 3000);
+                        if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Diag ||
+                            dw.DiagViewerTextForTest != refreshFromStats.DiagRaw)
+                        {
+                            failures.Add("G-R4-1: Explicit StartRefreshStatus/FinishRefreshStatus failed to restore DiagRaw from Stats.");
+                        }
+
+                        // Caps -> LiveMonitorTick preserves Caps -> explicit StartRefreshStatus restores DiagRaw
+                        mw.CompleteDiagnosticReport("caps", "機能一覧", new CtlRunResult { ExitCode = 0, StdOut = capsReportOut });
+                        mw.ApplyStatusToUi(liveTick2);
+                        if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Caps || dw.DiagViewerTextForTest != capsReportOut)
+                        {
+                            failures.Add("G-R4-1: LiveMonitorTick failed to preserve Caps before explicit refresh check.");
+                        }
+                        DriverStatusSnapshot refreshFromCaps = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                        refreshFromCaps.DiagRaw = "=== EXPLICIT REFRESH DIAG (CAPS) ===\nOverall: HEALTHY\n";
+                        mw.ReadFullStatusForTest = delegate { return refreshFromCaps; };
+                        mw.StartRefreshStatus(true);
+                        PumpDispatcherUntil(delegate { return !mw.IsBusy; }, 3000);
+                        if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Diag ||
+                            dw.DiagViewerTextForTest != refreshFromCaps.DiagRaw)
+                        {
+                            failures.Add("G-R4-1: Explicit StartRefreshStatus/FinishRefreshStatus failed to restore DiagRaw from Caps.");
+                        }
+                    }
+                    finally
+                    {
+                        mw.ReadFullStatusForTest = null;
+                    }
+
+                    // Returning to explicit diag restores Diag tracking
+                    mw.CompleteDiagnosticReport("diag", "詳細診断", new CtlRunResult { ExitCode = 0, StdOut = g1Base.DiagRaw });
+                    if (mw.ActiveDiagReportKindForTest != MainWindow.DiagReportKind.Diag || dw.DiagViewerTextForTest != g1Base.DiagRaw)
+                    {
+                        failures.Add("G-R4-1: Returning to diag did not restore DiagReportKind.Diag.");
+                    }
+
+                    // G-R4-2: AllowSetForegroundWindow & ChangeWindowMessageFilterEx P/Invoke bindings & null guards
+                    try
+                    {
+                        NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
+                        bool nullUipi = NativeMethods.AllowWindowMessageAcrossUipi(IntPtr.Zero, 0xC000U);
+                        bool invalidHwndUipi = NativeMethods.ChangeWindowMessageFilterEx(IntPtr.Zero, 0xC000U, NativeMethods.MSGFLT_ALLOW, IntPtr.Zero);
+                        if (nullUipi || invalidHwndUipi)
+                        {
+                            failures.Add("G-R4-2: ChangeWindowMessageFilterEx unexpectedly succeeded on IntPtr.Zero.");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failures.Add("G-R4-2: Win32 foreground/UIPI P/Invoke binding failed: " + ex.Message);
+                    }
+
+                    // G-R4-3: SelectableCard e.IsRepeat guard + 0 px layout-shift focus border, _rowNoMmcss.Focusable==false, Esc close, F5 refresh
+                    SelectableCard scKey = new SelectableCard("CardA", "SubA", false);
+                    int cardClicks = 0;
+                    scKey.Clicked += delegate { cardClicks++; };
+                    if (!scKey.HandleKeyAction(Key.Space, false) || cardClicks != 1 ||
+                        !scKey.HandleKeyAction(Key.Space, true) || cardClicks != 1 ||
+                        !scKey.HandleKeyAction(Key.Enter, true) || cardClicks != 1 ||
+                        !scKey.HandleKeyAction(Key.Enter, false) || cardClicks != 2 ||
+                        scKey.HandleKeyAction(Key.A, false))
+                    {
+                        failures.Add("G-R4-3: SelectableCard e.IsRepeat guard or key activation mismatch (clicks=" + cardClicks + ").");
+                    }
+                    Thickness thickInactive = scKey.BorderThickness;
+                    scKey.SetKeyboardFocusVisualForTest(true);
+                    if (!ReferenceEquals(scKey.BorderBrushForTest, UiTheme.AccentBlue) || scKey.BorderThickness != thickInactive)
+                    {
+                        failures.Add("G-R4-3: SelectableCard inactive focus border shifted thickness or missed AccentBlue.");
+                    }
+                    scKey.SetActiveState(true, false, "使用中");
+                    Thickness thickActive = scKey.BorderThickness;
+                    if (!ReferenceEquals(scKey.BorderBrushForTest, UiTheme.AccentBlueDark) || scKey.BorderThickness != thickActive)
+                    {
+                        failures.Add("G-R4-3: SelectableCard active focus border shifted thickness or missed AccentBlueDark.");
+                    }
+                    scKey.SetKeyboardFocusVisualForTest(false);
+                    if (!ReferenceEquals(scKey.BorderBrushForTest, UiTheme.AccentBlue) || scKey.BorderThickness != thickActive)
+                    {
+                        failures.Add("G-R4-3: SelectableCard active blur border shifted thickness.");
+                    }
+                    if (mw.NoMmcssRowBorder == null || mw.NoMmcssRowBorder.Focusable)
+                    {
+                        failures.Add("G-R4-3: _rowNoMmcss.Focusable must be false to avoid duplicate Tab stop next to _togNoMmcss.");
+                    }
+
+                    int diagEscCloses = 0;
+                    dw.CloseActionForTest = delegate { diagEscCloses++; };
+                    if (!dw.HandleWindowKeyAction(Key.Escape, false, ModifierKeys.None) || diagEscCloses != 1 ||
+                        !dw.HandleWindowKeyAction(Key.Escape, true, ModifierKeys.None) || diagEscCloses != 1 ||
+                        dw.HandleWindowKeyAction(Key.Escape, false, ModifierKeys.Control))
+                    {
+                        failures.Add("G-R4-3: DiagnosticsWindow Esc close handler mismatch.");
+                    }
+                    dw.CloseActionForTest = null;
+
+                    HelpReferenceWindow hwKey = new HelpReferenceWindow();
+                    int helpEscCloses = 0;
+                    hwKey.CloseActionForTest = delegate { helpEscCloses++; };
+                    if (!hwKey.HandleWindowKeyAction(Key.Escape, false, ModifierKeys.None) || helpEscCloses != 1 ||
+                        !hwKey.HandleWindowKeyAction(Key.Escape, true, ModifierKeys.None) || helpEscCloses != 1)
+                    {
+                        failures.Add("G-R4-3: HelpReferenceWindow Esc close handler mismatch.");
+                    }
+                    hwKey.CloseActionForTest = null;
+
+                    int f5Refreshes = 0;
+                    mw.RefreshActionForTest = delegate { f5Refreshes++; };
+                    if (!mw.HandleMainKeyAction(Key.F5, false, ModifierKeys.None) || f5Refreshes != 1 ||
+                        !mw.HandleMainKeyAction(Key.F5, true, ModifierKeys.None) || f5Refreshes != 1 ||
+                        mw.HandleMainKeyAction(Key.F5, false, ModifierKeys.Control))
+                    {
+                        failures.Add("G-R4-3: MainWindow F5 refresh handler mismatch.");
+                    }
+                    mw.RefreshActionForTest = null;
+
+                    // G-R4-4: StartRefreshStatus runs strictly off UI thread via RunBackground and honors _statusEpoch guard
+                    int uiTid = Thread.CurrentThread.ManagedThreadId;
+                    int workerTid = 0;
+                    using (ManualResetEvent gate = new ManualResetEvent(false))
+                    using (ManualResetEvent workDone = new ManualResetEvent(false))
+                    {
+                        DriverStatusSnapshot asyncSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                        asyncSnap.SampleRateHz = 384000;
+                        mw.ReadFullStatusForTest = delegate
+                        {
+                            gate.WaitOne(2000);
+                            workerTid = Thread.CurrentThread.ManagedThreadId;
+                            workDone.Set();
+                            return asyncSnap;
+                        };
+                        mw.StartRefreshStatus(true);
+                        if (!mw.IsBusy || workerTid != 0)
+                        {
+                            failures.Add("G-R4-4: StartRefreshStatus blocked UI thread or failed to set busy before background execution.");
+                        }
+                        gate.Set();
+                        if (!workDone.WaitOne(3000) || workerTid == 0 || workerTid == uiTid)
+                        {
+                            failures.Add("G-R4-4: StartRefreshStatus worker did not execute off UI thread.");
+                        }
+                        PumpDispatcherUntil(delegate { return !mw.IsBusy; }, 3000);
+                        if (mw.IsBusy || mw.LastStatusForTest.SampleRateHz != 384000)
+                        {
+                            failures.Add("G-R4-4: StartRefreshStatus failed to apply async snapshot or clear busy state.");
+                        }
+
+                        // Verify _statusEpoch drops stale completion without leaking IsBusy
+                        gate.Reset();
+                        workDone.Reset();
+                        DriverStatusSnapshot staleSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                        staleSnap.SampleRateHz = 44100;
+                        mw.ReadFullStatusForTest = delegate
+                        {
+                            gate.WaitOne(2000);
+                            workDone.Set();
+                            return staleSnap;
+                        };
+                        mw.StartRefreshStatus(true);
+                        mw.BumpStatusEpochForTest();
+                        gate.Set();
+                        workDone.WaitOne(3000);
+                        PumpDispatcherUntil(delegate { return !mw.IsBusy; }, 3000);
+                        if (mw.IsBusy || mw.LastStatusForTest.SampleRateHz != 384000)
+                        {
+                            failures.Add("G-R4-4: Stale StartRefreshStatus completion was not dropped by _statusEpoch guard or leaked IsBusy.");
+                        }
+
+                        // Verify flushing _pendingTelemetryStopAfterBusy (++_statusEpoch inside SetBusy(false)) does NOT self-cancel completed StartRefreshStatus
+                        int deferredStopCalls = 0;
+                        Action<bool> deferredStopCb = null;
+                        mw.StopTelemetryRunnerForTest = delegate(Action<bool> finishCb)
+                        {
+                            deferredStopCalls++;
+                            deferredStopCb = finishCb;
+                        };
+                        try
+                        {
+                            gate.Reset();
+                            workDone.Reset();
+                            DriverStatusSnapshot deferredSnap = BuildSyntheticHybridSnapshot(ctlExe, "ASIO", true);
+                            deferredSnap.SampleRateHz = 192000;
+                            deferredSnap.DiagRaw = "=== G-R4-4 DEFERRED STOP REFRESH ===\n";
+                            mw.ReadFullStatusForTest = delegate
+                            {
+                                gate.WaitOne(2000);
+                                workDone.Set();
+                                return deferredSnap;
+                            };
+                            mw.SetTelemetryEnabledByUserForTest(true);
+                            mw.StartRefreshStatus(true, "G-R4-4 deferred ok", UiTheme.GreenText);
+                            mw.OnDiagnosticsWindowClosing();
+                            if (!mw.IsPendingTelemetryStopAfterBusy || deferredStopCalls != 0)
+                            {
+                                failures.Add("G-R4-4: Expected deferred telemetry stop during StartRefreshStatus.");
+                            }
+                            gate.Set();
+                            workDone.WaitOne(3000);
+                            PumpDispatcherUntil(delegate { return deferredStopCalls == 1; }, 3000);
+                            if (deferredStopCalls != 1 || !mw.IsStopLiveMonitorInFlight ||
+                                mw.LastStatusForTest.SampleRateHz != 192000 ||
+                                dw.DiagViewerTextForTest != deferredSnap.DiagRaw)
+                            {
+                                failures.Add("G-R4-4: Flushing _pendingTelemetryStopAfterBusy self-canceled StartRefreshStatus completion.");
+                            }
+                            if (deferredStopCb != null) { deferredStopCb(true); }
+                            if (mw.IsBusy || mw.IsStopLiveMonitorInFlight || mw.IsTelemetryEnabledByUser)
+                            {
+                                failures.Add("G-R4-4: Deferred telemetry stop cleanup leaked busy or telemetry state.");
+                            }
+                        }
+                        finally
+                        {
+                            mw.SetTelemetryEnabledByUserForTest(false);
+                            mw.StopTelemetryRunnerForTest = null;
+                            mw.ReadFullStatusForTest = null;
+                        }
+                    }
+                    mw.ApplyStatusToUi(snap);
+                }
+
                 // 4. SessionEnding / Sync exit cleanup stops timer and marks closing cleanly
                 mw.PerformSyncExitCleanup();
                 if (!mw.IsClosing || mw.IsLiveMonitoringActive)
@@ -12226,7 +12741,26 @@ namespace NuddcPanel
 
             if (failures.Count == before)
             {
-                Console.WriteLine("[PASS] 8192 buffer UI, modal re-entrancy guards, DiagnosticsWindow live-monitor race, & SessionEnding exit cleanup OK");
+                Console.WriteLine("[PASS] 8192 buffer UI, modal re-entrancy guards, DiagnosticsWindow live-monitor race, G-R4-1..4, & SessionEnding exit cleanup OK");
+            }
+        }
+
+        private static void PumpDispatcherUntil(Func<bool> predicate, int timeoutMs)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (!predicate() && sw.ElapsedMilliseconds < timeoutMs)
+            {
+                DispatcherFrame frame = new DispatcherFrame();
+                Dispatcher.CurrentDispatcher.BeginInvoke(
+                    DispatcherPriority.Background,
+                    new DispatcherOperationCallback(delegate(object arg)
+                    {
+                        ((DispatcherFrame)arg).Continue = false;
+                        return null;
+                    }),
+                    frame);
+                Dispatcher.PushFrame(frame);
+                if (!predicate()) { Thread.Sleep(5); }
             }
         }
 
@@ -12724,7 +13258,11 @@ namespace NuddcPanel
             {
                 if (!createdNew)
                 {
-                    if (showMeMsg != 0U) { NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, showMeMsg, IntPtr.Zero, IntPtr.Zero); }
+                    if (showMeMsg != 0U)
+                    {
+                        NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
+                        NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, showMeMsg, IntPtr.Zero, IntPtr.Zero);
+                    }
                     return 0;
                 }
 
