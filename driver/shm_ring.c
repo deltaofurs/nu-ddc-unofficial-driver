@@ -571,16 +571,29 @@ NuddcShmResetRingIndices(
         return;
     }
 
-    /* Reset consumer counters while preserving any producer preroll written prior to START */
-    WriteRelease64((volatile LONG64*)&hdr->Consumer.ReadFrameIndex, 0LL);
-    WriteRelease64((volatile LONG64*)&hdr->Consumer.SubmittedFrameIndex, 0LL);
-
-    /* Kernel-private PresentedFrames & TimingSeq seqlock reset (write-only into Page 0) */
+    /* Reset consumer counters atomically under a single S-2 TimingSeq seqlock bracket
+     * while preserving any producer preroll written prior to START. */
     eng->PresentedFrames = 0ULL;
     eng->ShmUrbMetaDirty = 1U;
-    NuddcPublishTimingSeq4Store(hdr, &eng->TimingSeq, 0ULL, 0ULL);
+    {
+        uint32_t tSeq = eng->TimingSeq;
+        uint32_t oddSeq;
+        uint32_t evenSeq;
 
-    WriteRelease((volatile LONG*)&hdr->Consumer.XrunCount, 0L);
+        tSeq   += (tSeq & 1U);
+        oddSeq  = tSeq + 1U;
+        evenSeq = tSeq + 2U;
+
+        WriteNoFence((volatile LONG*)&hdr->Consumer.TimingSeq, (LONG)oddSeq);
+        _ReadWriteBarrier();
+        WriteNoFence64((volatile LONG64*)&hdr->Consumer.ReadFrameIndex, 0LL);
+        WriteNoFence64((volatile LONG64*)&hdr->Consumer.SubmittedFrameIndex, 0LL);
+        WriteNoFence64((volatile LONG64*)&hdr->Consumer.PresentedFrames, 0LL);
+        WriteNoFence64((volatile LONG64*)&hdr->Consumer.LastDpcQpcTicks, 0LL);
+        WriteNoFence((volatile LONG*)&hdr->Consumer.XrunCount, 0L);
+        WriteRelease((volatile LONG*)&hdr->Consumer.TimingSeq, (LONG)evenSeq);
+        eng->TimingSeq = evenSeq;
+    }
 
     hdr->LiveTelem.FbLast16_16     = 0U;
     hdr->LiveTelem.FbInCapture     = 1U;

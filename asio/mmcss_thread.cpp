@@ -418,6 +418,9 @@ NUDDC_NOINLINE uint64_t QueryProcessDefaultCpuSetMaskGroup0() noexcept
                        0) == FALSE) {
         return 0ULL;
     }
+    if (returnedLen > static_cast<ULONG>(sizeof(stackBuf))) {
+        returnedLen = static_cast<ULONG>(sizeof(stackBuf));
+    }
 
     uint64_t mask = 0ULL;
     ULONG offset = 0U;
@@ -426,7 +429,8 @@ NUDDC_NOINLINE uint64_t QueryProcessDefaultCpuSetMaskGroup0() noexcept
         if (info->Size == 0U || info->Size > returnedLen - offset) {
             break;
         }
-        if (info->Type == CpuSetInformation &&
+        if (info->Size >= sizeof(SYSTEM_CPU_SET_INFORMATION) &&
+            info->Type == CpuSetInformation &&
             info->CpuSet.Group == 0 &&
             info->CpuSet.LogicalProcessorIndex < 64) {
             const ULONG id = info->CpuSet.Id;

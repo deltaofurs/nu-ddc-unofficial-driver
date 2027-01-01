@@ -2183,9 +2183,6 @@ NuddcPrepareCopyFallbackLockedCold(
         );
         if (!muteAll && !suppressUnderrun) {
             eng->RingUnderrunCount++;
-            if (Hdr != NULL) {
-                WriteNoFence((volatile LONG*)&Hdr->Consumer.XrunCount, (LONG)eng->RingUnderrunCount);
-            }
         }
         eng->LastOutEndedWithSilence = 1U;
     } else {
@@ -2761,6 +2758,7 @@ NuddcPrepareOutSlotLocked(
             WriteNoFence((volatile LONG*)&Hdr->Consumer.TimingSeq, (LONG)oddSeq);
             _ReadWriteBarrier();
             WriteNoFence64((volatile LONG64*)&Hdr->Consumer.SubmittedFrameIndex, (LONG64)eng->SubmittedFrameIndex);
+            WriteNoFence((volatile LONG*)&Hdr->Consumer.XrunCount, (LONG)eng->RingUnderrunCount);
             NuddcUpdateSafeReadLocked(hot, Hdr);
             if (completedFrames != 0U) {
                 /* Hoist volatile stack load cleanly (0 C28112) */
@@ -3918,10 +3916,10 @@ NuddcOutUrbCompletion(
                 USBD_SUCCESS(urbStatus) &&
                 !isBadStart) {
                 /*
-                 * Defer PresentedFrames add + 4-store TimingSeq seqlock publish into
+                 * Defer PresentedFrames add + TimingSeq seqlock publish into
                  * NuddcPrepareOutSlotLocked via PrepFlags[15:0] (single SHM->Consumer CL 2 burst
                  * immediately before KeMemoryBarrier); retire / prep-fail cold branches flush
-                 * via NuddcPublishAsioTimingSeqLockedCold.
+                 * via NuddcPublishAsioSafeReadAndTimingSeqLockedCold.
                  */
                 completedPresentedFrames = (uint32_t)slot->SubmittedFrames;
             }
@@ -4790,7 +4788,7 @@ NuddcStreamStartPrepOutBatchLocked(
         }
         refsToRelease = planCount;
         planCount     = 0U;
-        NuddcUpdateSafeReadLocked(hot, Hdr);
+        NuddcPublishAsioSafeReadAndTimingSeqLockedCold(hot, Hdr, NUDDC_PUB_FLAG_SAFE_READ, 0ULL);
     } else if (Owner == NUDDC_OWNER_WASAPI) {
         /* Publish PosSnap with IsRunning=1 and initial SubmitRingCursorFrames */
         NuddcKsPublishPosSnapLocked(DevCtx, TRUE);
@@ -4827,7 +4825,7 @@ NuddcStreamStartRollbackOutBatchLocked(
     for (k = StartIndex; k < PlanCount; ++k) {
         NuddcResetOutSlotLocked(hot, Plans[k].Slot);
     }
-    NuddcUpdateSafeReadLocked(hot, Hdr);
+    NuddcPublishAsioSafeReadAndTimingSeqLockedCold(hot, Hdr, NUDDC_PUB_FLAG_SAFE_READ, 0ULL);
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
