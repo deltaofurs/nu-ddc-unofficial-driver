@@ -12,9 +12,17 @@
 #include "trace.h"
 #include "uac2_ctrl.h"
 #include "stream_engine.h"
+#include "stream_logic.h"
 
 #define NUDDC_EP0_TIMEOUT_MS         500
+#define NUDDC_EP0_MAX_RETRIES        1U
+#define NUDDC_EP0_RETRY_WAIT_MS      10U
 #define NUDDC_CLOCK_LOCK_MAX_POLLS   20U
+
+C_ASSERT((uint32_t)STATUS_DEVICE_REMOVED       == 0xC00002B6U);
+C_ASSERT((uint32_t)STATUS_DEVICE_NOT_CONNECTED == 0xC000009DU);
+C_ASSERT((uint32_t)STATUS_NO_SUCH_DEVICE       == 0xC000000EU);
+C_ASSERT((uint32_t)STATUS_PORT_DISCONNECTED    == 0xC0000037U);
 
 /*
  * Record any physical EP0 transfer that occurs while StreamState == RUNNING.
@@ -44,13 +52,13 @@ NuddcCtrlSendClassIf(
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static BOOLEAN
+static __declspec(noinline) BOOLEAN
 NuddcIsFatalDisconnectStatus(
     _In_ NTSTATUS Status
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static NTSTATUS
+static __declspec(noinline) NTSTATUS
 NuddcCheckFatalDisconnect(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_ NTSTATUS Status
@@ -65,6 +73,7 @@ NuddcCtrlQuerySupportedRates(
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, NuddcIsFatalDisconnectStatus)
 #pragma alloc_text(PAGE, NuddcCheckFatalDisconnect)
+#pragma alloc_text(PAGE, NuddcWaitHwAbortableMs)
 #pragma alloc_text(PAGE, NuddcCtrlClearActivePipes)
 #pragma alloc_text(PAGE, NuddcCtrlSendClassIf)
 #pragma alloc_text(PAGE, NuddcCtrlQuerySupportedRates)
@@ -76,26 +85,17 @@ NuddcCtrlQuerySupportedRates(
 #endif
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static BOOLEAN
+static __declspec(noinline) BOOLEAN
 NuddcIsFatalDisconnectStatus(
     _In_ NTSTATUS Status
 )
 {
     PAGED_CODE();
-
-    switch (Status) {
-    case STATUS_DEVICE_REMOVED:
-    case STATUS_DEVICE_NOT_CONNECTED:
-    case STATUS_NO_SUCH_DEVICE:
-    case STATUS_PORT_DISCONNECTED:
-        return TRUE;
-    default:
-        return FALSE;
-    }
+    return (NuddcIsFatalDisconnectNtStatus((int32_t)Status) != 0) ? TRUE : FALSE;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static NTSTATUS
+static __declspec(noinline) NTSTATUS
 NuddcCheckFatalDisconnect(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_ NTSTATUS Status
@@ -110,6 +110,30 @@ NuddcCheckFatalDisconnect(
         return STATUS_DEVICE_REMOVED;
     }
     return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+__declspec(noinline)
+BOOLEAN
+NuddcWaitHwAbortableMs(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ uint32_t WaitMs
+)
+{
+    LARGE_INTEGER waitInterval;
+    NTSTATUS      waitStatus;
+
+    PAGED_CODE();
+
+    waitInterval.QuadPart = -((LONGLONG)WaitMs) * 10000LL; /* Relative wait in 100 ns units */
+    waitStatus = KeWaitForSingleObject(
+        &DevCtx->HwAbortEvent,
+        Executive,
+        KernelMode,
+        FALSE,
+        &waitInterval
+    );
+    return (waitStatus == STATUS_SUCCESS) ? TRUE : FALSE;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -147,7 +171,8 @@ NuddcCtrlSendClassIf(
     WDF_MEMORY_DESCRIPTOR        memDesc;
     uint16_t                     wIndex;
     ULONG                        transferred = 0;
-    NTSTATUS                     status;
+    NTSTATUS                     status = STATUS_DEVICE_REMOVED;
+    uint32_t                     attempt;
 
     PAGED_CODE();
 
@@ -175,15 +200,42 @@ NuddcCtrlSendClassIf(
 
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memDesc, Buffer, BufferLength);
 
-    NuddcCtrlNoteEp0TransferIfRunning(DevCtx);
-    status = WdfUsbTargetDeviceSendControlTransferSynchronously(
-        DevCtx->UsbDevice,
-        WDF_NO_HANDLE,
-        &sendOpts,
-        &setupPacket,
-        &memDesc,
-        &transferred
-    );
+    /*
+     * R5-K1: Centralized bounded 1x retry (10 ms HwAbortEvent-interruptible wait)
+     * on transient non-disconnect EP0 errors while hardware remains present.
+     */
+    for (attempt = 0U; attempt <= NUDDC_EP0_MAX_RETRIES; ++attempt) {
+        if (ReadAcquire(&DevCtx->HardwarePresent) == 0) {
+            status      = STATUS_DEVICE_REMOVED;
+            transferred = 0;
+            break;
+        }
+
+        transferred = 0;
+        NuddcCtrlNoteEp0TransferIfRunning(DevCtx);
+        status = WdfUsbTargetDeviceSendControlTransferSynchronously(
+            DevCtx->UsbDevice,
+            WDF_NO_HANDLE,
+            &sendOpts,
+            &setupPacket,
+            &memDesc,
+            &transferred
+        );
+
+        if (NuddcShouldRetryTransientEp0(
+                (int32_t)status,
+                (ReadAcquire(&DevCtx->HardwarePresent) != 0) ? 1U : 0U,
+                attempt,
+                NUDDC_EP0_MAX_RETRIES) == 0) {
+            break;
+        }
+
+        if (NuddcWaitHwAbortableMs(DevCtx, NUDDC_EP0_RETRY_WAIT_MS)) {
+            status      = STATUS_DEVICE_REMOVED;
+            transferred = 0;
+            break;
+        }
+    }
 
     if (BytesTransferred != NULL) {
         *BytesTransferred = transferred;
@@ -706,9 +758,6 @@ NuddcCtrlSetSampleRateAndSelectAlt(
         }
 
         status = NuddcCtrlVerifyClockValid(DevCtx, 0U, &valid);
-        if (NuddcIsFatalDisconnectStatus(status)) {
-            return status;
-        }
         if (NT_SUCCESS(status) && valid) {
             status = NuddcCtrlSendClassIf(
                 DevCtx,
@@ -720,12 +769,24 @@ NuddcCtrlSetSampleRateAndSelectAlt(
                 (ULONG)sizeof(readBackRate),
                 &xfer
             );
-            if (NuddcIsFatalDisconnectStatus(status)) {
-                return status;
-            }
             if (NT_SUCCESS(status) && xfer == sizeof(readBackRate) && readBackRate == SampleRateHz) {
                 locked = TRUE;
                 break;
+            }
+        }
+
+        /*
+         * R5-K3: Fast disconnect abort on CS_CLOCK_VALID / CS_SAM_FREQ readback
+         * so surprise unplug aborts immediately without stalling up to 200 ms.
+         */
+        {
+            NTSTATUS abortStatus = (NTSTATUS)NuddcResolveClockLockPollAbortStatus(
+                (int32_t)status,
+                (ReadAcquire(&DevCtx->HardwarePresent) != 0) ? 1U : 0U,
+                (ReadAcquire(&DevCtx->DeviceInD0) != 0) ? 1U : 0U);
+            if (!NT_SUCCESS(abortStatus)) {
+                NUDDC_LOG_WARN("Clock lock poll aborted on disconnect (0x%08X)", abortStatus);
+                return abortStatus;
             }
         }
 
@@ -734,22 +795,12 @@ NuddcCtrlSetSampleRateAndSelectAlt(
         }
 
         {
-            uint32_t      waitMs = stepMs;
-            LARGE_INTEGER waitInterval;
-            NTSTATUS      waitStatus;
+            uint32_t waitMs = stepMs;
 
             if (elapsedMs + waitMs > 200U) {
                 waitMs = 200U - elapsedMs;
             }
-            waitInterval.QuadPart = -((LONGLONG)waitMs) * 10000LL; /* Relative wait in 100 ns units */
-            waitStatus = KeWaitForSingleObject(
-                &DevCtx->HwAbortEvent,
-                Executive,
-                KernelMode,
-                FALSE,
-                &waitInterval
-            );
-            if (waitStatus == STATUS_SUCCESS) {
+            if (NuddcWaitHwAbortableMs(DevCtx, waitMs)) {
                 NUDDC_LOG_WARN("Clock lock wait aborted immediately by D0Exit/unplug");
                 return STATUS_DEVICE_REMOVED;
             }

@@ -2905,9 +2905,9 @@ struct MtaStartStopHarness {
             return ASE_OK;
         }
 
-        running.store(false, std::memory_order_release);
         stoppingWorker.store(true, std::memory_order_release);
         worker.Stop();
+        running.store(false, std::memory_order_release);
         stoppingWorker.store(false, std::memory_order_release);
         worker.ResetPositionTracking();
 
@@ -6128,6 +6128,374 @@ NUDDC_TEST(A_R4_2_GetLatenciesAndInternalBufferSamplesAlignment) {
         NUDDC_EXPECT_EQ(zeroBuf.outputLatencyFrames, ComputeUsbQueueFramesForTuning(48000U, 8U, 3U) + 8U);
         NUDDC_EXPECT_EQ(zeroBuf.internalBufferFrames, zeroBuf.outputLatencyFrames);
     }
+}
+
+namespace {
+
+uint64_t UnpackAsioSamplesU64(const ASIOSamples& s) noexcept {
+#if NATIVE_INT64
+    return static_cast<uint64_t>(s);
+#else
+    return (static_cast<uint64_t>(s.hi) << 32) | static_cast<uint64_t>(s.lo);
+#endif
+}
+
+struct R5A1StopPositionHarness {
+    CRITICAL_SECTION      lifecycleLock{};
+    SRWLOCK               shmLock = SRWLOCK_INIT;
+    MmcssAudioThread      worker;
+    NUDDC_SHM_HEADER*     shmHeader = nullptr;
+    std::atomic<uint32_t> sampleRateHz{48000U};
+    std::atomic<bool>     initialized{true};
+    std::atomic<bool>     running{false};
+    std::atomic<bool>     stoppingWorker{false};
+    std::atomic<uint64_t> resetGen{0ULL};
+    HANDLE                hNotify               = nullptr;
+    HANDLE                hInCallback           = nullptr;
+    HANDLE                hInCallbackVerified   = nullptr;
+    HANDLE                hAllowCallbackExit    = nullptr;
+    std::atomic<bool>     trapNextCallback{false};
+    std::atomic<bool>     reentrantStopInTrap{false};
+    std::atomic<uint64_t> minExpectedPos{0ULL};
+    std::atomic<uint64_t> inCallbackObservedPos{0ULL};
+    std::atomic<uint32_t> inCallbackPollsDuringStop{0U};
+    std::atomic<bool>     inCallbackSawNotAdvancing{false};
+    std::atomic<bool>     inCallbackSawUnexpectedRc{false};
+    std::atomic<bool>     inCallbackSawBackwardOrZero{false};
+    std::atomic<ASIOError> inCallbackReentrantRc{ASE_InvalidMode};
+
+    R5A1StopPositionHarness() {
+        InitializeCriticalSection(&lifecycleLock);
+        InitializeSRWLock(&shmLock);
+        hNotify             = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        hInCallback         = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        hInCallbackVerified = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        hAllowCallbackExit  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+
+    ~R5A1StopPositionHarness() {
+        if (hAllowCallbackExit != nullptr) { SetEvent(hAllowCallbackExit); }
+        (void)Stop();
+        if (hAllowCallbackExit != nullptr)  { CloseHandle(hAllowCallbackExit); }
+        if (hInCallbackVerified != nullptr) { CloseHandle(hInCallbackVerified); }
+        if (hInCallback != nullptr)         { CloseHandle(hInCallback); }
+        if (hNotify != nullptr)             { CloseHandle(hNotify); }
+        DeleteCriticalSection(&lifecycleLock);
+    }
+
+    /* Mirrors NuddcAsioDriver::getSamplePosition() (`asio/nuddc_asio.cpp`). */
+    ASIOError GetSamplePosition(ASIOSamples* sPos, ASIOTimeStamp* tStamp) noexcept {
+        if (!initialized.load(std::memory_order_acquire)) {
+            return ASE_NotPresent;
+        }
+        if (sPos == nullptr || tStamp == nullptr) {
+            return ASE_InvalidParameter;
+        }
+
+        AcquireSRWLockShared(&shmLock);
+        if (running.load(std::memory_order_acquire) && shmHeader != nullptr) {
+            const uint32_t streamState = ShmLoadAcquire32(&shmHeader->Consumer.StreamState);
+            const bool streamAborted =
+                (streamState != NUDDC_STATE_RUNNING || !worker.IsRunning());
+            const uint32_t rateHz = sampleRateHz.load(std::memory_order_acquire);
+            TimingSnapshot timing;
+            worker.ReadInterpolatedPositionInto(shmHeader, rateHz, timing);
+            ReleaseSRWLockShared(&shmLock);
+            AssignAsioSamples(*sPos, timing.samplePosition);
+            AssignAsioTimeStamp(*tStamp, timing.systemTimeNs);
+            return streamAborted ? ASE_SPNotAdvancing : ASE_OK;
+        }
+        ReleaseSRWLockShared(&shmLock);
+
+        AssignAsioSamples(*sPos, 0ULL);
+        AssignAsioTimeStamp(*tStamp, 1ULL);
+        return ASE_OK;
+    }
+
+    /* Mirrors NuddcAsioDriver::stop() (`asio/nuddc_asio.cpp`) with R5-A1 ordering. */
+    ASIOError Stop() noexcept {
+        const bool onWorkerThread = worker.IsOnWorkerThread();
+        resetGen.fetch_add(1ULL, std::memory_order_acq_rel);
+
+        if (onWorkerThread) {
+            running.store(false, std::memory_order_release);
+            worker.RequestAsyncStop();
+            worker.ResetPositionTracking();
+
+            bool gotLock = false;
+            while (!stoppingWorker.load(std::memory_order_acquire)) {
+                if (TryEnterCriticalSection(&lifecycleLock) != FALSE) {
+                    gotLock = true;
+                    break;
+                }
+                SwitchToThread();
+            }
+            if (!gotLock) {
+                return ASE_OK;
+            }
+            if (!initialized.load(std::memory_order_acquire)) {
+                LeaveCriticalSection(&lifecycleLock);
+                return ASE_NotPresent;
+            }
+            running.store(false, std::memory_order_release);
+            LeaveCriticalSection(&lifecycleLock);
+            return ASE_OK;
+        }
+
+        EnterCriticalSection(&lifecycleLock);
+        if (!initialized.load(std::memory_order_acquire)) {
+            LeaveCriticalSection(&lifecycleLock);
+            return ASE_NotPresent;
+        }
+        if (!running.load(std::memory_order_acquire) &&
+            !worker.IsRunning() &&
+            !worker.HasThreadHandle()) {
+            LeaveCriticalSection(&lifecycleLock);
+            return ASE_OK;
+        }
+
+        stoppingWorker.store(true, std::memory_order_release);
+        worker.Stop();
+        running.store(false, std::memory_order_release);
+        stoppingWorker.store(false, std::memory_order_release);
+        worker.ResetPositionTracking();
+
+        LeaveCriticalSection(&lifecycleLock);
+        return ASE_OK;
+    }
+};
+
+R5A1StopPositionHarness* g_r5a1Harness = nullptr;
+
+void MockR5A1BufferSwitch(ASIOInt32 /*doubleBufferIndex*/, ASIOBool /*directProcess*/) {
+    R5A1StopPositionHarness* h = g_r5a1Harness;
+    if (h == nullptr || !h->trapNextCallback.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    SetEvent(h->hInCallback);
+
+    if (h->reentrantStopInTrap.load(std::memory_order_acquire)) {
+        (void)WaitForSingleObject(h->hAllowCallbackExit, 3000U);
+        const ASIOError rc = h->Stop();
+        h->inCallbackReentrantRc.store(rc, std::memory_order_release);
+        return;
+    }
+
+    /* Wait until external Stop() enters worker.Stop() and clears worker.m_running. */
+    const uint64_t t0 = GetTickCount64();
+    while (h->worker.IsRunning() && (GetTickCount64() - t0) < 3000ULL) {
+        SwitchToThread();
+    }
+
+    uint64_t floorPos = h->minExpectedPos.load(std::memory_order_acquire);
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        ASIOSamples sPos{};
+        ASIOTimeStamp tStamp{};
+        const ASIOError rc = h->GetSamplePosition(&sPos, &tStamp);
+        const uint64_t pos = UnpackAsioSamplesU64(sPos);
+        if (rc == ASE_SPNotAdvancing) {
+            h->inCallbackSawNotAdvancing.store(true, std::memory_order_release);
+        } else {
+            h->inCallbackSawUnexpectedRc.store(true, std::memory_order_release);
+        }
+        if (pos == 0ULL || pos < floorPos) {
+            h->inCallbackSawBackwardOrZero.store(true, std::memory_order_release);
+        } else {
+            floorPos = pos;
+            h->inCallbackObservedPos.store(pos, std::memory_order_release);
+        }
+        h->inCallbackPollsDuringStop.fetch_add(1U, std::memory_order_acq_rel);
+    }
+
+    SetEvent(h->hInCallbackVerified);
+    (void)WaitForSingleObject(h->hAllowCallbackExit, 3000U);
+}
+
+}  // namespace
+
+NUDDC_TEST(R5_A1_GetSamplePositionMonotonicDuringStopWorkerJoin) {
+    /*
+     * R5-A1 regression:
+     *   Verify that while external stop() is joining an active bufferSwitch() callback
+     *   (m_workerThread.Stop() waiting on the worker thread), getSamplePosition() called
+     *   from BOTH inside the active bufferSwitch() AND a concurrent external host meter
+     *   thread stays strictly monotonic (>= N) and returns ASE_SPNotAdvancing instead of
+     *   jumping backward N -> 0; returns (0, ASE_OK) only AFTER stop() has joined the
+     *   worker; and preserves m_stoppingWorker re-entrant stop() non-deadlock.
+     */
+    TestShm shm;
+    NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+    constexpr uint32_t kBlock = 256U;
+    std::vector<int32_t> b0L(kBlock, 0), b1L(kBlock, 0), b0R(kBlock, 0), b1R(kBlock, 0);
+
+    R5A1StopPositionHarness harness;
+    NUDDC_ASSERT_TRUE(harness.hNotify != nullptr);
+    NUDDC_ASSERT_TRUE(harness.hInCallback != nullptr);
+    NUDDC_ASSERT_TRUE(harness.hInCallbackVerified != nullptr);
+    NUDDC_ASSERT_TRUE(harness.hAllowCallbackExit != nullptr);
+    harness.shmHeader = shm.hdr;
+
+    MmcssThreadConfig cfg{};
+    cfg.shmHeader              = shm.hdr;
+    cfg.ringBase               = shm.ring;
+    cfg.ringCapacityFrames     = NUDDC_RING_CAPACITY_FRAMES;
+    cfg.asioBufferFrames       = kBlock;
+    cfg.sampleRateHz           = 48000U;
+    cfg.initialUrbMs           = 4U;
+    cfg.initialQueueCount      = 3U;
+    cfg.hNotifyEvent           = harness.hNotify;
+    cfg.interleaveFn           = &InterleavePcmS32_Sse2;
+    cfg.channelBuffers[0][0]   = b0L.data();
+    cfg.channelBuffers[0][1]   = b1L.data();
+    cfg.channelBuffers[1][0]   = b0R.data();
+    cfg.channelBuffers[1][1]   = b1R.data();
+    cfg.callbacks.bufferSwitch = &MockR5A1BufferSwitch;
+    g_r5a1Harness = &harness;
+
+    auto wakeWorker = [&]() {
+        const uint64_t w = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
+        ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, w);
+        ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, w);
+        SetEvent(harness.hNotify);
+    };
+
+    /* Part 1: In-callback & concurrent external getSamplePosition() during stop() join */
+    {
+        constexpr uint64_t kInitialPresented = 96000ULL;
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        ShmStoreRelease32(&shm.hdr->Consumer.StreamState, NUDDC_STATE_RUNNING);
+        ShmStoreRelease32(&shm.hdr->Consumer.TimingSeq, 2U);
+        ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, kInitialPresented);
+        ShmStoreRelease64(&shm.hdr->Consumer.LastDpcQpcTicks, static_cast<uint64_t>(nowQpc.QuadPart));
+
+        harness.worker.ResetPositionTracking();
+        NUDDC_ASSERT_TRUE(harness.worker.Start(cfg));
+        harness.running.store(true, std::memory_order_release);
+
+        ASIOSamples sBefore{};
+        ASIOTimeStamp tBefore{};
+        NUDDC_EXPECT_EQ(harness.GetSamplePosition(&sBefore, &tBefore), ASE_OK);
+        const uint64_t posBefore = UnpackAsioSamplesU64(sBefore);
+        NUDDC_EXPECT_GE(posBefore, kInitialPresented);
+        harness.minExpectedPos.store(posBefore, std::memory_order_release);
+
+        ResetEvent(harness.hInCallback);
+        ResetEvent(harness.hInCallbackVerified);
+        ResetEvent(harness.hAllowCallbackExit);
+        harness.reentrantStopInTrap.store(false, std::memory_order_release);
+        harness.trapNextCallback.store(true, std::memory_order_release);
+
+        const uint64_t tWake0 = GetTickCount64();
+        DWORD waitCb = WAIT_TIMEOUT;
+        while (waitCb != WAIT_OBJECT_0 && (GetTickCount64() - tWake0) < 3000ULL) {
+            wakeWorker();
+            waitCb = WaitForSingleObject(harness.hInCallback, 25U);
+        }
+        NUDDC_ASSERT_TRUE(waitCb == WAIT_OBJECT_0);
+
+        std::atomic<ASIOError> stopRc{ASE_InvalidMode};
+        std::thread stopThread([&]() {
+            stopRc.store(harness.Stop(), std::memory_order_release);
+        });
+
+        /* Wait until stopThread is blocked inside worker.Stop() joining the active callback. */
+        const uint64_t tStop0 = GetTickCount64();
+        while ((harness.worker.IsRunning() || !harness.stoppingWorker.load(std::memory_order_acquire)) &&
+               (GetTickCount64() - tStop0) < 3000ULL) {
+            SwitchToThread();
+        }
+        NUDDC_EXPECT_FALSE(harness.worker.IsRunning());
+        NUDDC_EXPECT_TRUE(harness.stoppingWorker.load(std::memory_order_acquire));
+        NUDDC_EXPECT_TRUE(harness.running.load(std::memory_order_acquire));
+
+        /* External host meter thread polls while stop() is actively joining bufferSwitch(). */
+        uint64_t prevMeterPos = posBefore;
+        for (uint32_t i = 0U; i < 32U; ++i) {
+            ASIOSamples sMid{};
+            ASIOTimeStamp tMid{};
+            const ASIOError rcMid = harness.GetSamplePosition(&sMid, &tMid);
+            const uint64_t posMid = UnpackAsioSamplesU64(sMid);
+            NUDDC_EXPECT_EQ(rcMid, ASE_SPNotAdvancing);
+            NUDDC_EXPECT_GE(posMid, prevMeterPos);
+            NUDDC_EXPECT_NE(posMid, 0ULL);
+            prevMeterPos = posMid;
+        }
+
+        const DWORD waitCbVerified = WaitForSingleObject(harness.hInCallbackVerified, 3000U);
+        SetEvent(harness.hAllowCallbackExit);
+        stopThread.join();
+
+        NUDDC_EXPECT_EQ(waitCbVerified, static_cast<DWORD>(WAIT_OBJECT_0));
+        NUDDC_EXPECT_EQ(stopRc.load(std::memory_order_acquire), ASE_OK);
+        NUDDC_EXPECT_TRUE(harness.inCallbackSawNotAdvancing.load(std::memory_order_acquire));
+        NUDDC_EXPECT_FALSE(harness.inCallbackSawUnexpectedRc.load(std::memory_order_acquire));
+        NUDDC_EXPECT_FALSE(harness.inCallbackSawBackwardOrZero.load(std::memory_order_acquire));
+        NUDDC_EXPECT_GE(harness.inCallbackObservedPos.load(std::memory_order_acquire), posBefore);
+        NUDDC_EXPECT_EQ(harness.inCallbackPollsDuringStop.load(std::memory_order_acquire), 16U);
+
+        /* Post-stop invariants: m_running cleared, m_stoppingWorker cleared, sPos resets to 0. */
+        NUDDC_EXPECT_FALSE(harness.running.load(std::memory_order_acquire));
+        NUDDC_EXPECT_FALSE(harness.stoppingWorker.load(std::memory_order_acquire));
+        NUDDC_EXPECT_FALSE(harness.worker.IsRunning());
+        NUDDC_EXPECT_FALSE(harness.worker.HasThreadHandle());
+        NUDDC_EXPECT_GE(harness.resetGen.load(std::memory_order_acquire), 1ULL);
+
+        ASIOSamples sAfter{};
+        ASIOTimeStamp tAfter{};
+        NUDDC_EXPECT_EQ(harness.GetSamplePosition(&sAfter, &tAfter), ASE_OK);
+        NUDDC_EXPECT_EQ(UnpackAsioSamplesU64(sAfter), 0ULL);
+    }
+
+    /* Part 2: Re-entrant stop() inside bufferSwitch() while peer stop() is joining must not deadlock */
+    {
+        ShmStoreRelease64(&shm.hdr->Producer.WriteFrameIndex, 0ULL);
+        ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, 0ULL);
+        ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, 0ULL);
+        ShmStoreRelease64(&shm.hdr->Consumer.PresentedFrames, 144000ULL);
+
+        harness.worker.ResetPositionTracking();
+        NUDDC_ASSERT_TRUE(harness.worker.Start(cfg));
+        harness.running.store(true, std::memory_order_release);
+
+        ResetEvent(harness.hInCallback);
+        ResetEvent(harness.hAllowCallbackExit);
+        harness.inCallbackReentrantRc.store(ASE_InvalidMode, std::memory_order_release);
+        harness.reentrantStopInTrap.store(true, std::memory_order_release);
+        harness.trapNextCallback.store(true, std::memory_order_release);
+
+        const uint64_t tWake0 = GetTickCount64();
+        DWORD waitCb = WAIT_TIMEOUT;
+        while (waitCb != WAIT_OBJECT_0 && (GetTickCount64() - tWake0) < 3000ULL) {
+            wakeWorker();
+            waitCb = WaitForSingleObject(harness.hInCallback, 25U);
+        }
+        NUDDC_ASSERT_TRUE(waitCb == WAIT_OBJECT_0);
+
+        std::atomic<ASIOError> peerStopRc{ASE_InvalidMode};
+        std::thread peerStopThread([&]() {
+            peerStopRc.store(harness.Stop(), std::memory_order_release);
+        });
+
+        const uint64_t tStop0 = GetTickCount64();
+        while ((harness.worker.IsRunning() || !harness.stoppingWorker.load(std::memory_order_acquire)) &&
+               (GetTickCount64() - tStop0) < 3000ULL) {
+            SwitchToThread();
+        }
+        NUDDC_EXPECT_TRUE(harness.stoppingWorker.load(std::memory_order_acquire));
+
+        SetEvent(harness.hAllowCallbackExit);
+        peerStopThread.join();
+
+        NUDDC_EXPECT_EQ(peerStopRc.load(std::memory_order_acquire), ASE_OK);
+        NUDDC_EXPECT_EQ(harness.inCallbackReentrantRc.load(std::memory_order_acquire), ASE_OK);
+        NUDDC_EXPECT_FALSE(harness.running.load(std::memory_order_acquire));
+        NUDDC_EXPECT_FALSE(harness.stoppingWorker.load(std::memory_order_acquire));
+        NUDDC_EXPECT_FALSE(harness.worker.HasThreadHandle());
+    }
+
+    g_r5a1Harness = nullptr;
 }
 
 NUDDC_TEST_MAIN("test_asio_core")

@@ -540,6 +540,9 @@ NuddcEvtDevicePrepareHardware(
     return STATUS_SUCCESS;
 }
 
+#define NUDDC_D0_RESUME_INIT_MAX_RETRIES 2U
+#define NUDDC_D0_RESUME_RETRY_WAIT_MS    25U
+
 _Use_decl_annotations_
 NTSTATUS
 NuddcEvtDeviceD0Entry(
@@ -547,7 +550,9 @@ NuddcEvtDeviceD0Entry(
     WDF_POWER_DEVICE_STATE PreviousState
 )
 {
-    PNUDDC_DEVICE_CONTEXT devCtx = NuddcGetDeviceContext(Device);
+    PNUDDC_DEVICE_CONTEXT devCtx         = NuddcGetDeviceContext(Device);
+    NTSTATUS              initStatus     = STATUS_SUCCESS;
+    BOOLEAN               requestRestart = FALSE;
 
     PAGED_CODE();
 
@@ -560,16 +565,40 @@ NuddcEvtDeviceD0Entry(
     KeClearEvent(&devCtx->HwAbortEvent);
 
     {
-        NTSTATUS initStatus = STATUS_SUCCESS;
-        BOOLEAN  isResume   = (devCtx->HasEnteredD0Once && PreviousState != WdfPowerDeviceD3Final)
-                            ? TRUE : FALSE;
+        BOOLEAN isResume = (devCtx->HasEnteredD0Once && PreviousState != WdfPowerDeviceD3Final)
+                         ? TRUE : FALSE;
+        BOOLEAN aborted  = FALSE;
 
         if (isResume) {
             NuddcInvalidatePpmCacheLocked(devCtx);
             if (ReadAcquire(&devCtx->HardwarePresent) != 0) {
+                uint32_t attempt;
+
                 NUDDC_LOG_INFO("D0Entry resume from state %d: re-normalizing UAC2 controls",
                     (int)PreviousState);
-                initStatus = NuddcCtrlInitDevice(devCtx);
+                /*
+                 * R5-K1: Bounded 2x retry (25 ms HwAbortEvent-interruptible wait) on
+                 * post-S3/S4 resume port settle lag while HardwarePresent != 0.
+                 */
+                for (attempt = 0U; attempt <= NUDDC_D0_RESUME_INIT_MAX_RETRIES; ++attempt) {
+                    if (ReadAcquire(&devCtx->HardwarePresent) == 0) {
+                        initStatus = STATUS_DEVICE_REMOVED;
+                        break;
+                    }
+                    initStatus = NuddcCtrlInitDevice(devCtx);
+                    if (NuddcShouldRetryD0ResumeInit(
+                            (int32_t)initStatus,
+                            (ReadAcquire(&devCtx->HardwarePresent) != 0) ? 1U : 0U,
+                            attempt,
+                            NUDDC_D0_RESUME_INIT_MAX_RETRIES) == 0) {
+                        break;
+                    }
+                    if (NuddcWaitHwAbortableMs(devCtx, NUDDC_D0_RESUME_RETRY_WAIT_MS)) {
+                        initStatus = STATUS_DEVICE_REMOVED;
+                        aborted    = TRUE;
+                        break;
+                    }
+                }
                 NuddcCtrlClearActivePipes(devCtx);
                 devCtx->HardwareClockRateHz            = 0U;
                 devCtx->LastClockVerifiedQpc           = 0ULL;
@@ -624,9 +653,28 @@ NuddcEvtDeviceD0Entry(
                 NT_SUCCESS(initStatus) ? 1 : 0) != 0) {
             NuddcKsSignalAllNotifyEvents(devCtx);
         }
+
+        requestRestart = (NuddcShouldRequestRestartOnD0ResumeFail(
+                              isResume ? 1U : 0U,
+                              (ReadAcquire(&devCtx->HardwarePresent) != 0) ? 1U : 0U,
+                              (int32_t)initStatus,
+                              aborted ? 1U : 0U) != 0) ? TRUE : FALSE;
     }
 
     NuddcReleaseControlLock(devCtx);
+
+    /*
+     * R5-K1: Never return initStatus failure from D0Entry (causes KMDF Code 43/10
+     * NoRestart and breaks Path B WaveRT wakeup). If all resume retries still failed
+     * while hardware remains attached, request asynchronous KMDF restart outside
+     * ControlLock and return STATUS_SUCCESS.
+     */
+    if (requestRestart && ReadAcquire(&devCtx->HardwarePresent) != 0) {
+        NUDDC_LOG_ERR("D0Entry resume UAC2 re-init failed after retries (0x%08X); requesting restart",
+            initStatus);
+        WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+    }
+
     return STATUS_SUCCESS;
 }
 

@@ -4974,4 +4974,277 @@ NUDDC_TEST(TaF1aFbErrorUsbdStatusLatch) {
     NUDDC_EXPECT_EQ(lastUsbd, 0xC0000020U);
 }
 
+NUDDC_TEST(R5K2PostrollUrbMsLatchAndConcurrentLiveTuningIsolation) {
+    /*
+     * R5-K2: StopFade PostrollUrbMs latch immunity to concurrent SET_TUNING_LIVE --urb
+     * during STOPPING.
+     *   - Latched non-zero PostrollUrbMs overrides mutated ActiveTuning.EffectiveUrbMs.
+     *   - Unlatched (0, e.g. cleared on stop cleanup) falls back to ActiveTuning.EffectiveUrbMs.
+     *   - Both shrink (16 -> 1 ms, preventing 25% AC fade truncation click) and grow
+     *     (1 -> 16 ms, preventing 256 ms timeout overrun / WdfIoTargetPurge) keep exact
+     *     16 ms total postroll budget matching postrollUrbs = 16 >> poolIdx.
+     */
+    const uint32_t kUrbChoices[] = { 1U, 2U, 4U, 8U, 16U };
+
+    /* 1. Unlatched (0) falls back to activeEffectiveUrbMs */
+    for (uint32_t activeUrb : kUrbChoices) {
+        NUDDC_EXPECT_EQ(NuddcResolvePostrollUrbMs(0U, activeUrb), activeUrb);
+    }
+
+    /* 2. Exhaustive 5x5 matrix: latched URB ms wins regardless of concurrent live tuning change */
+    for (uint32_t idx = 0U; idx < 5U; ++idx) {
+        const uint8_t  latchedUrb   = static_cast<uint8_t>(kUrbChoices[idx]);
+        const uint32_t postrollUrbs = 16U >> idx;
+
+        for (uint32_t liveUrb : kUrbChoices) {
+            const uint32_t resolved = NuddcResolvePostrollUrbMs(latchedUrb, liveUrb);
+            NUDDC_EXPECT_EQ(resolved, static_cast<uint32_t>(latchedUrb));
+            /* Total postroll duration stays strictly locked at 16 ms (fade + silence) */
+            NUDDC_EXPECT_EQ(postrollUrbs * resolved, 16U);
+        }
+    }
+
+    /* 3. Explicit reproduction of both R5-K2 failure modes */
+    /* Shrink 16 -> 1 ms mid-stop: without latch would emit 1 x 1 ms (truncates 4 ms fade at 25%) */
+    NUDDC_EXPECT_EQ(NuddcResolvePostrollUrbMs(16U, 1U), 16U);
+    /* Grow 1 -> 16 ms mid-stop: without latch would emit 16 x 16 ms = 256 ms (> 200 ms purge cap) */
+    NUDDC_EXPECT_EQ(NuddcResolvePostrollUrbMs(1U, 16U), 1U);
+    /* After stop cleanup clears PostrollUrbMs to 0, fallback observes live EffectiveUrbMs again */
+    NUDDC_EXPECT_EQ(NuddcResolvePostrollUrbMs(0U, 4U), 4U);
+}
+
+NUDDC_TEST(R5K1TransientEp0RetryAndD0ResumeRestartPredicates) {
+    /*
+     * R5-K1: Pure-C predicates for centralized transient EP0 retry (NuddcCtrlSendClassIf)
+     * and S3/S4 D0Entry bounded 2x retry + safe WdfDeviceFailedAttemptRestart trigger.
+     */
+    constexpr int32_t kStSuccess          = static_cast<int32_t>(0x00000000U);
+    constexpr int32_t kStPending          = static_cast<int32_t>(0x00000103U);
+    constexpr int32_t kStUnsuccessful     = static_cast<int32_t>(0xC0000001U);
+    constexpr int32_t kStIoTimeout        = static_cast<int32_t>(0xC00000B5U);
+    constexpr int32_t kStIoDeviceError    = static_cast<int32_t>(0xC0000185U);
+    constexpr int32_t kStNoSuchDevice     = static_cast<int32_t>(0xC000000EU);
+    constexpr int32_t kStPortDisconnected = static_cast<int32_t>(0xC0000037U);
+    constexpr int32_t kStDevNotConnected  = static_cast<int32_t>(0xC000009DU);
+    constexpr int32_t kStDeviceRemoved    = static_cast<int32_t>(0xC00002B6U);
+
+    /* 1. Fatal disconnect NTSTATUS classifier */
+    const int32_t fatalDisconnects[] = {
+        kStNoSuchDevice,
+        kStPortDisconnected,
+        kStDevNotConnected,
+        kStDeviceRemoved
+    };
+    const int32_t transientErrors[] = {
+        kStUnsuccessful,
+        kStIoTimeout,
+        kStIoDeviceError
+    };
+    for (int32_t st : fatalDisconnects) {
+        NUDDC_EXPECT_EQ(NuddcIsFatalDisconnectNtStatus(st), 1);
+    }
+    for (int32_t st : transientErrors) {
+        NUDDC_EXPECT_EQ(NuddcIsFatalDisconnectNtStatus(st), 0);
+    }
+    NUDDC_EXPECT_EQ(NuddcIsFatalDisconnectNtStatus(kStSuccess), 0);
+    NUDDC_EXPECT_EQ(NuddcIsFatalDisconnectNtStatus(kStPending), 0);
+
+    /* 2. Centralized EP0 1x retry predicate (NuddcCtrlSendClassIf, maxRetries=1) */
+    for (int32_t st : transientErrors) {
+        /* Attempt 0 with HW present retries once */
+        NUDDC_EXPECT_EQ(NuddcShouldRetryTransientEp0(st, 1U, 0U, 1U), 1);
+        /* Attempt 1 (retry exhausted) MUST NOT retry again */
+        NUDDC_EXPECT_EQ(NuddcShouldRetryTransientEp0(st, 1U, 1U, 1U), 0);
+        /* HW gone MUST NOT retry (0 ms unplug fast-fail) */
+        NUDDC_EXPECT_EQ(NuddcShouldRetryTransientEp0(st, 0U, 0U, 1U), 0);
+    }
+    for (int32_t st : fatalDisconnects) {
+        /* Fatal disconnect statuses MUST NEVER retry inside NuddcCtrlSendClassIf */
+        NUDDC_EXPECT_EQ(NuddcShouldRetryTransientEp0(st, 1U, 0U, 1U), 0);
+        NUDDC_EXPECT_EQ(NuddcShouldRetryTransientEp0(st, 0U, 0U, 1U), 0);
+    }
+    /* Success / non-negative status MUST NEVER retry */
+    NUDDC_EXPECT_EQ(NuddcShouldRetryTransientEp0(kStSuccess, 1U, 0U, 1U), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldRetryTransientEp0(kStPending, 1U, 0U, 1U), 0);
+
+    /* 3. S3/S4 D0Entry bounded 2x retry predicate (retries even transient NOT_CONNECTED while HW present) */
+    const int32_t resumeFailStatuses[] = {
+        kStDevNotConnected,
+        kStDeviceRemoved,
+        kStUnsuccessful,
+        kStIoTimeout
+    };
+    for (int32_t st : resumeFailStatuses) {
+        NUDDC_EXPECT_EQ(NuddcShouldRetryD0ResumeInit(st, 1U, 0U, 2U), 1); /* Retry #1 */
+        NUDDC_EXPECT_EQ(NuddcShouldRetryD0ResumeInit(st, 1U, 1U, 2U), 1); /* Retry #2 */
+        NUDDC_EXPECT_EQ(NuddcShouldRetryD0ResumeInit(st, 1U, 2U, 2U), 0); /* Exhausted after 2 retries */
+        NUDDC_EXPECT_EQ(NuddcShouldRetryD0ResumeInit(st, 0U, 0U, 2U), 0); /* Unplugged -> 0 retries */
+    }
+    NUDDC_EXPECT_EQ(NuddcShouldRetryD0ResumeInit(kStSuccess, 1U, 0U, 2U), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldRetryD0ResumeInit(kStPending, 1U, 0U, 2U), 0);
+
+    /* 4. Exhaustive truth table for WdfDeviceFailedAttemptRestart trigger in D0Entry */
+    const int32_t probeStatuses[] = { kStSuccess, kStPending, kStDevNotConnected, kStUnsuccessful };
+    for (uint8_t isResume = 0U; isResume <= 1U; ++isResume) {
+        for (uint8_t hwPresent = 0U; hwPresent <= 1U; ++hwPresent) {
+            for (int32_t st : probeStatuses) {
+                for (uint8_t aborted = 0U; aborted <= 1U; ++aborted) {
+                    const int expected =
+                        (isResume != 0U && hwPresent != 0U && st < 0 && aborted == 0U) ? 1 : 0;
+                    NUDDC_EXPECT_EQ(
+                        NuddcShouldRequestRestartOnD0ResumeFail(isResume, hwPresent, st, aborted),
+                        expected);
+                }
+            }
+        }
+    }
+    /* Path B invariant remains preserved when D0Entry resume fails with HW present */
+    NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnD0Resume(1U, 1U, 1U, 0), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldRequestRestartOnD0ResumeFail(1U, 1U, kStDevNotConnected, 0U), 1);
+}
+
+NUDDC_TEST(R5K3ClockLockPollFastDisconnectAbort) {
+    /*
+     * R5-K3: Fast disconnect abort in NuddcCtrlSetSampleRateAndSelectAlt
+     * 200 ms clock-lock poll loop (CS_CLOCK_VALID + CS_SAM_FREQ readback).
+     */
+    constexpr int32_t kStSuccess          = static_cast<int32_t>(0x00000000U);
+    constexpr int32_t kStPending          = static_cast<int32_t>(0x00000103U);
+    constexpr int32_t kStUnsuccessful     = static_cast<int32_t>(0xC0000001U);
+    constexpr int32_t kStIoTimeout        = static_cast<int32_t>(0xC00000B5U);
+    constexpr int32_t kStIoDeviceError    = static_cast<int32_t>(0xC0000185U);
+    constexpr int32_t kStNoSuchDevice     = static_cast<int32_t>(0xC000000EU);
+    constexpr int32_t kStPortDisconnected = static_cast<int32_t>(0xC0000037U);
+    constexpr int32_t kStDevNotConnected  = static_cast<int32_t>(0xC000009DU);
+    constexpr int32_t kStDeviceRemoved    = static_cast<int32_t>(0xC00002B6U);
+
+    const int32_t fatalDisconnects[] = {
+        kStNoSuchDevice,
+        kStPortDisconnected,
+        kStDevNotConnected,
+        kStDeviceRemoved
+    };
+    const int32_t nonFatalStatuses[] = {
+        kStSuccess,
+        kStPending,
+        kStUnsuccessful,
+        kStIoTimeout,
+        kStIoDeviceError
+    };
+
+    /* 1. Fatal disconnect NTSTATUS ALWAYS aborts immediately with exact status,
+     *    even while HardwarePresent == 1 && DeviceInD0 == 1 (pre-SurpriseRemoval race). */
+    for (int32_t st : fatalDisconnects) {
+        for (uint8_t hw = 0U; hw <= 1U; ++hw) {
+            for (uint8_t d0 = 0U; d0 <= 1U; ++d0) {
+                NUDDC_EXPECT_EQ(NuddcResolveClockLockPollAbortStatus(st, hw, d0), st);
+            }
+        }
+    }
+
+    /* 2. Non-fatal / transient statuses continue polling iff hwPresent == 1 && deviceInD0 == 1;
+     *    otherwise abort immediately with STATUS_DEVICE_REMOVED. */
+    for (int32_t st : nonFatalStatuses) {
+        NUDDC_EXPECT_EQ(NuddcResolveClockLockPollAbortStatus(st, 1U, 1U), kStSuccess);
+        NUDDC_EXPECT_EQ(NuddcResolveClockLockPollAbortStatus(st, 0U, 1U), kStDeviceRemoved);
+        NUDDC_EXPECT_EQ(NuddcResolveClockLockPollAbortStatus(st, 1U, 0U), kStDeviceRemoved);
+        NUDDC_EXPECT_EQ(NuddcResolveClockLockPollAbortStatus(st, 0U, 0U), kStDeviceRemoved);
+    }
+
+    /* 3. Simulated 200 ms poll loop scenarios matching NuddcCtrlSetSampleRateAndSelectAlt */
+    struct PollStep {
+        int32_t  verifyStatus;
+        bool     clockValid;
+        int32_t  readbackStatus;
+        uint32_t readbackRate;
+        uint8_t  hwPresent;
+        uint8_t  deviceInD0;
+    };
+    auto runPollLoop = [](const PollStep* steps, uint32_t numSteps, uint32_t targetRate,
+                          uint32_t* outPolls, uint32_t* outSleptMs) -> int32_t {
+        uint32_t elapsedMs = 0U;
+        uint32_t stepMs    = 2U;
+        uint32_t polls     = 0U;
+        for (uint32_t attempt = 0U; attempt < 20U; ++attempt) {
+            const PollStep& s = steps[(attempt < numSteps) ? attempt : (numSteps - 1U)];
+            ++polls;
+            int32_t status = s.verifyStatus;
+            if (status >= 0 && s.clockValid) {
+                status = s.readbackStatus;
+                if (status >= 0 && s.readbackRate == targetRate) {
+                    *outPolls   = polls;
+                    *outSleptMs = elapsedMs;
+                    return kStSuccess;
+                }
+            }
+            const int32_t abortSt = NuddcResolveClockLockPollAbortStatus(status, s.hwPresent, s.deviceInD0);
+            if (abortSt < 0) {
+                *outPolls   = polls;
+                *outSleptMs = elapsedMs;
+                return abortSt;
+            }
+            if (elapsedMs >= 200U || (attempt + 1U) >= 20U) {
+                break;
+            }
+            uint32_t waitMs = stepMs;
+            if (elapsedMs + waitMs > 200U) {
+                waitMs = 200U - elapsedMs;
+            }
+            elapsedMs += waitMs;
+            if (stepMs < 16U) {
+                stepMs <<= 1;
+            }
+        }
+        *outPolls   = polls;
+        *outSleptMs = elapsedMs;
+        return static_cast<int32_t>(0xC00000A3U); /* STATUS_DEVICE_NOT_READY */
+    };
+
+    /* Case A: Unplug on CS_CLOCK_VALID before SurpriseRemoval -> 1 poll, 0 ms sleep */
+    {
+        const PollStep steps[] = {
+            { kStDevNotConnected, false, kStSuccess, 0U, 1U, 1U }
+        };
+        uint32_t polls = 0U, sleptMs = 999U;
+        NUDDC_EXPECT_EQ(runPollLoop(steps, 1U, 192000U, &polls, &sleptMs), kStDevNotConnected);
+        NUDDC_EXPECT_EQ(polls, 1U);
+        NUDDC_EXPECT_EQ(sleptMs, 0U);
+    }
+
+    /* Case B: Unplug during CS_SAM_FREQ readback (valid==TRUE) -> 1 poll, 0 ms sleep */
+    {
+        const PollStep steps[] = {
+            { kStSuccess, true, kStPortDisconnected, 0U, 1U, 1U }
+        };
+        uint32_t polls = 0U, sleptMs = 999U;
+        NUDDC_EXPECT_EQ(runPollLoop(steps, 1U, 384000U, &polls, &sleptMs), kStPortDisconnected);
+        NUDDC_EXPECT_EQ(polls, 1U);
+        NUDDC_EXPECT_EQ(sleptMs, 0U);
+    }
+
+    /* Case C: Transient EP0 timeout then not-yet-valid then lock success -> recovers in 6 ms */
+    {
+        const PollStep steps[] = {
+            { kStIoTimeout, false, kStSuccess, 0U,      1U, 1U },
+            { kStSuccess,   true,  kStSuccess, 44100U,  1U, 1U },
+            { kStSuccess,   true,  kStSuccess, 192000U, 1U, 1U }
+        };
+        uint32_t polls = 0U, sleptMs = 999U;
+        NUDDC_EXPECT_EQ(runPollLoop(steps, 3U, 192000U, &polls, &sleptMs), kStSuccess);
+        NUDDC_EXPECT_EQ(polls, 3U);
+        NUDDC_EXPECT_EQ(sleptMs, 6U); /* 2 ms + 4 ms backoff */
+    }
+
+    /* Case D: D0Exit clears DeviceInD0 after poll 0 (valid==false) -> immediate STATUS_DEVICE_REMOVED */
+    {
+        const PollStep steps[] = {
+            { kStSuccess, false, kStSuccess, 0U, 1U, 0U }
+        };
+        uint32_t polls = 0U, sleptMs = 999U;
+        NUDDC_EXPECT_EQ(runPollLoop(steps, 1U, 48000U, &polls, &sleptMs), kStDeviceRemoved);
+        NUDDC_EXPECT_EQ(polls, 1U);
+        NUDDC_EXPECT_EQ(sleptMs, 0U);
+    }
+}
+
 NUDDC_TEST_MAIN("test_pacing")

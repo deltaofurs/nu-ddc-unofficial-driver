@@ -274,7 +274,7 @@ typedef struct _NUDDC_STREAM_ENGINE {
     uint8_t             FbContigConsecEmptyWin;  /* 420: Consecutive empty 16 ms windows in Contiguous FB */
     uint8_t             DrainingPostroll;        /* 421: 1 while clean STOP/PAUSE zero-tail post-roll runs */
     uint8_t             PostrollUrbsRemaining;   /* 422: Remaining post-roll URBs to submit (16-24 ms) */
-    uint8_t             ReservedSessionPad;      /* 423 */
+    uint8_t             PostrollUrbMs;           /* 423: R5-K2: Latched stop-fade URB ms */
     uint32_t            ActiveOutCount;          /* 424..427 */
     uint32_t            FbWindowMsAccum;         /* 428..431: Contiguous FB 16ms deduplication accumulator */
     uint32_t            FbWindowLastValid16_16;  /* 432..435: Last valid 4B FB pkt in current 16ms window */

@@ -493,6 +493,114 @@ static __inline uint32_t NuddcLatchFbErrorUsbdStatus(
         : prevLastUsbdStatus;
 }
 
+/*
+ * R5-K2: Resolve stop-fade postroll URB duration from latched StopBegin value,
+ * immune to concurrent SET_TUNING_LIVE --urb mutations during STOPPING.
+ * Falls back to activeEffectiveUrbMs only when unlatched (0).
+ */
+static __inline uint32_t NuddcResolvePostrollUrbMs(
+    uint8_t  latchedPostrollUrbMs,
+    uint32_t activeEffectiveUrbMs)
+{
+    return (latchedPostrollUrbMs != 0U)
+        ? (uint32_t)latchedPostrollUrbMs
+        : activeEffectiveUrbMs;
+}
+
+/*
+ * R5-K1: Fatal USB disconnect NTSTATUS classifier (pure-C mirror of WDK
+ * STATUS_NO_SUCH_DEVICE / STATUS_PORT_DISCONNECTED /
+ * STATUS_DEVICE_NOT_CONNECTED / STATUS_DEVICE_REMOVED).
+ */
+static __inline int NuddcIsFatalDisconnectNtStatus(
+    int32_t ntStatus)
+{
+    switch ((uint32_t)ntStatus) {
+    case 0xC00002B6U: /* STATUS_DEVICE_REMOVED */
+    case 0xC000009DU: /* STATUS_DEVICE_NOT_CONNECTED */
+    case 0xC000000EU: /* STATUS_NO_SUCH_DEVICE */
+    case 0xC0000037U: /* STATUS_PORT_DISCONNECTED */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/*
+ * R5-K1: Centralized transient EP0 retry predicate for NuddcCtrlSendClassIf.
+ * Retries ONLY on transient non-disconnect errors (ntStatus < 0 && !fatalDisconnect)
+ * while HardwarePresent != 0 and retry budget (attempt < maxRetries) remains.
+ */
+static __inline int NuddcShouldRetryTransientEp0(
+    int32_t  ntStatus,
+    uint8_t  hwPresent,
+    uint32_t attempt,
+    uint32_t maxRetries)
+{
+    return (ntStatus < 0 &&
+            attempt < maxRetries &&
+            hwPresent != 0U &&
+            NuddcIsFatalDisconnectNtStatus(ntStatus) == 0) ? 1 : 0;
+}
+
+/*
+ * R5-K1: S3/S4 D0Entry resume UAC2 re-init retry predicate.
+ * Post-sleep USB port settle lag can transiently surface STATUS_DEVICE_NOT_CONNECTED
+ * while HardwarePresent == 1; retry failing initStatus up to maxRetries while present.
+ */
+static __inline int NuddcShouldRetryD0ResumeInit(
+    int32_t  initStatus,
+    uint8_t  hwPresent,
+    uint32_t attempt,
+    uint32_t maxRetries)
+{
+    return (initStatus < 0 &&
+            attempt < maxRetries &&
+            hwPresent != 0U) ? 1 : 0;
+}
+
+/*
+ * R5-K1: S3/S4 D0Entry failure recovery predicate.
+ * Never return initStatus failure from EvtDeviceD0Entry (triggers KMDF
+ * WdfDeviceFailedNoRestart / Code 43 and breaks Path B WaveRT wakeup).
+ * Request asynchronous KMDF restart (WdfDeviceFailedAttemptRestart) outside
+ * ControlLock ONLY when resume re-init still fails after all retries while
+ * HardwarePresent != 0 and the retry wait was not aborted by HwAbortEvent.
+ */
+static __inline int NuddcShouldRequestRestartOnD0ResumeFail(
+    uint8_t isResume,
+    uint8_t hwPresent,
+    int32_t initStatus,
+    uint8_t aborted)
+{
+    return (isResume != 0U &&
+            hwPresent != 0U &&
+            initStatus < 0 &&
+            aborted == 0U) ? 1 : 0;
+}
+
+/*
+ * R5-K3: Clock-lock poll fast-disconnect abort resolver for
+ * NuddcCtrlSetSampleRateAndSelectAlt (200 ms poll loop).
+ * Returns the exact fatal disconnect NTSTATUS when CS_CLOCK_VALID or
+ * CS_SAM_FREQ readback reports disconnect (even before SurpriseRemoval clears
+ * HardwarePresent), STATUS_DEVICE_REMOVED (0xC00002B6) if HardwarePresent == 0
+ * or DeviceInD0 == 0, or STATUS_SUCCESS (0) to continue polling within budget.
+ */
+static __inline int32_t NuddcResolveClockLockPollAbortStatus(
+    int32_t ntStatus,
+    uint8_t hwPresent,
+    uint8_t deviceInD0)
+{
+    if (NuddcIsFatalDisconnectNtStatus(ntStatus) != 0) {
+        return ntStatus;
+    }
+    if (hwPresent == 0U || deviceInD0 == 0U) {
+        return (int32_t)0xC00002B6U; /* STATUS_DEVICE_REMOVED */
+    }
+    return 0; /* STATUS_SUCCESS */
+}
+
 #ifdef __cplusplus
 }
 #endif

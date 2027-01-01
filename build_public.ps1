@@ -410,15 +410,20 @@ try {
         throw ("Unexpected binary/SDK file in source archive: {0}" -f (($badSrc.FullName) -join ', '))
     }
 
-    # Create ZIP archives using .NET Compression (UTF-8 safe for Japanese filenames)
+    # Create ZIP archives and SHA256SUMS.txt in isolated staging first, then atomically
+    # swap into $ReleaseDir with backup + rollback-on-catch (R5-S1: zero half-written state).
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $binZipPath = Join-Path $ReleaseDir ("NU-DDC_Unofficial_Driver_v{0}_win64.zip" -f $ReleaseVersion)
-    $srcZipPath = Join-Path $ReleaseDir ("NU-DDC_Unofficial_Driver_v{0}_source.zip" -f $ReleaseVersion)
-    foreach ($z in @($binZipPath, $srcZipPath)) {
+    $binZipLeaf = "NU-DDC_Unofficial_Driver_v{0}_win64.zip" -f $ReleaseVersion
+    $srcZipLeaf = "NU-DDC_Unofficial_Driver_v{0}_source.zip" -f $ReleaseVersion
+    $sumLeaf    = 'SHA256SUMS.txt'
+    $stagedBinZip = Join-Path $stageRoot $binZipLeaf
+    $stagedSrcZip = Join-Path $stageRoot $srcZipLeaf
+    $stagedSum    = Join-Path $stageRoot $sumLeaf
+    foreach ($z in @($stagedBinZip, $stagedSrcZip, $stagedSum)) {
         if (Test-Path -LiteralPath $z) { Remove-Item -LiteralPath $z -Force }
     }
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($distRoot, $binZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $true)
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($srcStage, $srcZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($distRoot, $stagedBinZip, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($srcStage, $stagedSrcZip, [System.IO.Compression.CompressionLevel]::Optimal, $true)
 
     # Generate SHA256SUMS.txt
     $sumLines = New-Object System.Collections.Generic.List[string]
@@ -426,7 +431,7 @@ try {
     $sumLines.Add("# Public Test Certificate Subject   : $certSubject")
     $sumLines.Add("# Public Test Certificate Thumbprint: $createdThumb (private key permanently destroyed)")
     $sumLines.Add("")
-    foreach ($item in @($binZipPath, $srcZipPath)) {
+    foreach ($item in @($stagedBinZip, $stagedSrcZip)) {
         $h = (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash.ToLowerInvariant()
         $sumLines.Add(("{0}  {1}" -f $h, (Split-Path -Leaf $item)))
     }
@@ -449,7 +454,58 @@ try {
         $sumLines.Add(("{0}  {1}" -f $h, ($relBin -replace '\\', '/')))
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText((Join-Path $ReleaseDir 'SHA256SUMS.txt'), ($sumLines -join "`r`n") + "`r`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText($stagedSum, ($sumLines -join "`r`n") + "`r`n", $utf8NoBom)
+
+    # Atomic backup + replace into $ReleaseDir with rollback-on-catch
+    $releaseBackupDir = "{0}._rel_bak_{1}_{2}" -f $ReleaseDir.TrimEnd('\'), $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+    $releaseTargets   = @($binZipLeaf, $srcZipLeaf, $sumLeaf)
+    $releaseModified  = $false
+    $releaseSucceeded = $false
+    $releaseRollbackOk = $false
+    try {
+        [void][System.IO.Directory]::CreateDirectory($releaseBackupDir)
+        foreach ($leaf in $releaseTargets) {
+            $dstPath = Join-Path $ReleaseDir $leaf
+            if (Test-Path -LiteralPath $dstPath) {
+                Copy-Item -LiteralPath $dstPath -Destination (Join-Path $releaseBackupDir $leaf) -Force -ErrorAction Stop
+            }
+        }
+        $releaseModified = $true
+        foreach ($leaf in $releaseTargets) {
+            $srcPath = Join-Path $stageRoot $leaf
+            $dstPath = Join-Path $ReleaseDir $leaf
+            Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force -ErrorAction Stop
+        }
+        $releaseSucceeded = $true
+    } catch {
+        if ($releaseModified) {
+            Write-Warning ("Release artifact install failed ({0}); rolling back target files in {1}..." -f $_.Exception.Message, $ReleaseDir)
+            $rbErrors = New-Object System.Collections.Generic.List[string]
+            foreach ($leaf in $releaseTargets) {
+                $dstPath = Join-Path $ReleaseDir $leaf
+                $bakPath = Join-Path $releaseBackupDir $leaf
+                try {
+                    if (Test-Path -LiteralPath $bakPath) {
+                        Copy-Item -LiteralPath $bakPath -Destination $dstPath -Force -ErrorAction Stop
+                    } elseif (Test-Path -LiteralPath $dstPath) {
+                        Remove-Item -LiteralPath $dstPath -Force -ErrorAction Stop
+                    }
+                } catch {
+                    $rbErrors.Add(("{0}: {1}" -f $leaf, $_.Exception.Message))
+                }
+            }
+            if ($rbErrors.Count -eq 0) {
+                $releaseRollbackOk = $true
+            } else {
+                Write-Warning ("Rollback encountered errors (preserving backup dir {0}): {1}" -f $releaseBackupDir, ($rbErrors -join '; '))
+            }
+        }
+        throw
+    } finally {
+        if (($releaseSucceeded -or (-not $releaseModified) -or $releaseRollbackOk) -and (Test-Path -LiteralPath $releaseBackupDir)) {
+            Remove-Item -LiteralPath $releaseBackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     Write-Host "`n=== RELEASE ARTIFACTS GENERATED ===" -ForegroundColor Green
     Get-ChildItem -LiteralPath $ReleaseDir -File | Select-Object Name, @{N='SizeKB';E={[math]::Round($_.Length/1KB,1)}} | Format-Table -AutoSize
@@ -474,3 +530,5 @@ try {
     }
     Write-Host '[SECURITY] Disposable private key shredded & temporary signing artifacts removed.' -ForegroundColor Green
 }
+
+exit 0

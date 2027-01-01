@@ -2386,10 +2386,12 @@ NUDDC_NOINLINE ASIOError NuddcAsioDriver::stop()
         return ASE_OK;
     }
 
-    // Join worker thread BEFORE returning so no bufferSwitch callback can fire after stop().
-    m_running.store(false, std::memory_order_release);
+    // Join worker thread BEFORE clearing m_running and resetting position tracking so
+    // any concurrent getSamplePosition() (in an active bufferSwitch() or host meter
+    // thread) stays monotonic (ASE_SPNotAdvancing) instead of jumping backward N -> 0.
     m_stoppingWorker.store(true, std::memory_order_release);
     m_workerThread.Stop();
+    m_running.store(false, std::memory_order_release);
     m_stoppingWorker.store(false, std::memory_order_release);
     m_workerThread.ResetPositionTracking();
 

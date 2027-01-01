@@ -2210,7 +2210,7 @@ NuddcStepOutPostrollLockedCold(
             goto Abort;
         }
 
-        urbMs   = eng->ActiveTuning.EffectiveUrbMs;
+        urbMs   = NuddcResolvePostrollUrbMs(eng->PostrollUrbMs, eng->ActiveTuning.EffectiveUrbMs);
         poolIdx = NuddcUrbMsToPoolIndex(urbMs);
         if (poolIdx >= (uint32_t)eng->PoolOutVariants) {
             poolIdx = (uint32_t)eng->PoolOutVariants - 1U;
@@ -2292,6 +2292,7 @@ NuddcStepOutPostrollLockedCold(
 
     Abort:
         eng->PostrollUrbsRemaining = 0U;
+        eng->PostrollUrbMs         = 0U;
         eng->DrainingPostroll      = 0U;
         NuddcResetOutSlotLocked(hot, Slot);
         return NUDDC_POSTROLL_ABORTED;
@@ -4208,6 +4209,7 @@ NuddcRecoverOutDispatchFailCold(
         /* Abort remaining post-roll cleanly without touching stream cursors or waking clients */
         eng->DrainingPostroll      = 0U;
         eng->PostrollUrbsRemaining = 0U;
+        eng->PostrollUrbMs         = 0U;
         KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
         return resFlags;
     }
@@ -4809,6 +4811,7 @@ NuddcStreamStopBeginLocked(
     eng->PostrollFadeStepQ30         = 0U;
     eng->PostrollFadeUQ30            = 0U;
     eng->PostrollFadeRemainingFrames = 0U;
+    eng->PostrollUrbMs               = 0U;
 
     if (doGraceful) {
         uint32_t effUrbMs     = eng->ActiveTuning.EffectiveUrbMs;
@@ -4825,7 +4828,8 @@ NuddcStreamStopBeginLocked(
             effUrbMs = (uint32_t)eng->PoolMaxUrbMs;
         }
         /* effUrbMs is strictly power-of-two in {1,2,4,8,16} -> 16 >> poolIdx gives {16,8,4,2,1} with 0 DIVs */
-        postrollUrbs = 16U >> NuddcUrbMsToPoolIndex(effUrbMs);
+        postrollUrbs       = 16U >> NuddcUrbMsToPoolIndex(effUrbMs);
+        eng->PostrollUrbMs = (uint8_t)effUrbMs;
         {
             uint32_t inFlightMs = 0U;
             uint32_t slotIdx;
@@ -4928,6 +4932,7 @@ NuddcStreamStopActionLocked(
     if (Action == NUDDC_STOP_ACTION_CLEAR_POSTROLL) {
         eng->DrainingPostroll            = 0U;
         eng->PostrollUrbsRemaining       = 0U;
+        eng->PostrollUrbMs               = 0U;
         eng->PostrollFadeRemainingFrames = 0U;
     } else {
         eng->SubmittedFrameIndex          = DevCtx->Ks.CompletedFrames;

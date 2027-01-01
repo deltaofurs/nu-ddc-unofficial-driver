@@ -24,6 +24,14 @@
 #define NUDDC_UAC2_FU_VOLUME_CTRL          0x02U
 
 _IRQL_requires_(PASSIVE_LEVEL)
+__declspec(noinline)
+BOOLEAN
+NuddcWaitHwAbortableMs(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ uint32_t WaitMs
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
 void
 NuddcCtrlClearActivePipes(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx

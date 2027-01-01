@@ -7,12 +7,16 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
 
 ---
 
-## `[Unreleased]`（次期アップデート予定 — Round-4 移植反映済）
+## `[Unreleased]`（次期アップデート予定 — Round-4 / Round-5 移植反映済）
 
 ### 音質・静粛性への寄与
 - **再生ソフトの専用コア隔離汚染を防止（ASIO 64-bit / 32-bit 両対応）**：音楽再生ソフトを専用 CPU コアへ固定している環境（隔離コア＋`NO-MMCSS` や Process Lasso 等）でアプリ内から「ASIO コントロールパネル」を開いた際、親プロセスのコア固定設定がそのまま `.NET WPF` 製コントロールパネルへ引き継がれてオーディオ専用コアを汚染してしまう問題を解消しました（コア固定時は一時停止起動で全コア親和性へ復元してから再開、未固定の通常環境では追加負荷ゼロ）。あわせて `C:\` / `\\?\C:\` 直下配置時の作業フォルダ指定も修正しています。
+- **再生停止フェード中のライブ URB 長変更による停止クリック／ポップを防止**：再生停止の 16 ms フェードアウト中（`STOPPING`）に外部から `--urb` 長を同時変更しても、停止開始時の URB 長をラッチ固定してフェード打ち切りやタイムアウト強制パージを起こさないよう保護しました（定常再生コード・構造体サイズともに増分 0 B）。
 
 ### バグ修正 ＆ 安定性・使いやすさの改善
+- **スリープ復帰後のビットパーフェクト保護 ＆ 永久固着を防止**：UAC2 制御転送（EP0）の一時エラーへ 1 回自動リトライ（抜線時は即中断）を集約し、S3/S4 スリープ復帰（`D0Entry`）のポート安定待ちでも最大 2 回リトライ＆全滅時は安全な非同期デバイス再起動（`WdfDeviceFailedAttemptRestart`）を要求するよう強化しました。
+- **クロックロック待機中の USB 抜線レスポンスを即時化（最大 200 ms → 0 ms）**：サンプルレート切替のクロックロック待機ループ中に抜線やスリープ移行が起きた際、待機を続けず即座に中断するよう改善しました。
+- **ASIO 停止中の再生位置（`getSamplePosition()`）後退バグを修正**：`stop()` がワーカースレッド終了を待つわずかな間に `getSamplePosition()` が一瞬 `0` へ巻き戻る ASIO 2.2 仕様違反を修正し、停止完了まで単調増加（`ASE_SPNotAdvancing`）を維持するようにしました。
 - **ASIO のレイテンシ報告精度を修正**：DAW・再生ソフトへ返す出力レイテンシ（`getLatencies()`）の 1 ブロック分過大報告と、`kAsioGetInternalBufferSamples` の報告値を実測リング挙動と厳密一致するよう修正しました。
 - **フィードバック異常時の USB エラーコード記録を補完**：フィードバック受信エラー時に発生した `USBD_STATUS` エラーコードを `LastUsbdStatus` へ記録するよう修正しました（通常停止キャンセルや正常コードで直前エラーを上書きしない保護付き）。
 - **CLI（`nuddc-ctl.exe`）の軽量化 ＆ 表示精度改善**：内部バッファの軽量 RAII 化とブール設定の表駆動化で実行コードサイズを **-832 B** 削減し、`ExtFlags` のステータス優先表示および 44.1 kHz WASAPI `PREROLL_MS` 上限超過の誤判定を修正しました。
@@ -21,24 +25,32 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
   - 二重起動時の既存ウィンドウ最前面化（`AllowSetForegroundWindow`＋UIPI 許可）を改善。
   - モード／プリセットカードのキーボード長押し連打防止・0 px フォーカス枠・重複 Tab 停止の解消、サブウィンドウ `Esc` 閉じ・メイン画面 `F5` 更新に対応。
   - 起動時・状態更新時の PnP／状態確認処理を完全にバックグラウンド化し、UI フリーズ防止と遅延停止時の自己キャンセル防止ガードを強化しました（常駐タイマー 0 厳守）。
+- **公開ビルド／署名スクリプト（`build_public.ps1`）の安全化**：配布 ZIP・`SHA256SUMS.txt` の差し替えを一時ステージング＋バックアップ・失敗時ロールバック付き原子的置換へ強化し、末尾に明示的 `exit 0` を追加しました。
 
 <details>
 <summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
 
-個人用開発版コミット `8f80831`（Round-4）から公開汎用環境版（WDF/USBDI）へ安全に移植可能な項目のみを選別移植（Direct-xHCI / Track C 専用コード・`isTrackC`・`ExpectedTrackCClamp`・`VEN_1B21&DEV_2142` は一切非混入、凍結 `driver/pacing_core.h` 差分 0 行、`5_状態確認と診断.cmd` は公開版で既にゼロ WMI 実装済みを確認）。
+個人用開発版コミット `8f80831`（Round-4）および `d6555b9`（Round-5）から公開汎用環境版（WDF/USBDI）へ安全に移植可能な項目のみを選別移植（Direct-xHCI / Track C 専用コード・`isTrackC`・`ExpectedTrackCClamp`・`VEN_1B21&DEV_2142`・`54dcfe3` は一切非混入、凍結 `driver/pacing_core.h` 差分 0 行）。
 
-- **`A-R4-1`（音質直結 — `asio/nuddc_asio.{h,cpp}`, `tests/test_asio_core.cpp`）**：`controlPanel()` 起動前に `GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask)` で `needUnpin = (sysMask != 0 && procMask != sysMask)` を判定。通常環境は `CREATE_SUSPENDED` 無し（追加コスト 0）、固定環境のみ `NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED` → `(void)SetProcessAffinityMask(pi.hProcess, sysMask)` → `ResumeThread(pi.hThread)` を実行し、`ResumeThread == (DWORD)-1` 時は `TerminateProcess`＋両ハンドル閉鎖でリーク／ゾンビ 0 を保証。`ExtractControlPanelWorkDir` で `C:\`・`\\?\C:\` 末尾 `\` を保持（純スカラー走査で UCRT `wcsrchr` 非引き込み、`A_R4_1_ControlPanelWorkDirPreservesDriveRoot` PASS）。
-- **`A-R4-2`（`asio/nuddc_asio.{h,cpp}`, `tests/test_asio_core.cpp`）**：`ComputeAsioOutputLatencyInfo` / `QueryCurrentOutputLatencyInfo` を導入し、`getLatencies()`（`wm.targetFill - bufFrames + usbFrames + lockDelay`）と `kAsioGetInternalBufferSamples`（`extraRing + usbFrames + lockDelay`）を統一（`A_R4_2_GetLatenciesAndInternalBufferSamplesAlignment` PASS）。
-- **`TA-F1a`（`driver/stream_logic.h`, `driver/stream_engine.c`, `tests/test_pacing.cpp`）**：`NuddcShouldLatchFbUsbdStatus` / `NuddcLatchFbErrorUsbdStatus` を追加し、コールド `NuddcHandleFbErrorLockedCold` 内の停止キャンセル早期リターン直後へ `eng->LastUsbdStatus = (uint32_t)UrbStatus` ラッチを追加（`TaF1aFbErrorUsbdStatusLatch` PASS）。
-- **`C-R4-3`＋汎用修正（`ctl/ctl_core.cpp`, `tests/test_ctl_core.cpp`）**：`RawHeapBuf` / `HeapBuf<T>` 導入、`ParseTuneArgs` 6 トグル表駆動化（`kBoolOpts[]`・トランザクション維持）、`FormatExtFlagsTo` ステータス優先表示、44.1 kHz WASAPI `PREROLL_MS > 200 ms` 超過 `[WARN]` ガードを追加（`C_R4_3_ExtFlagsStatusPriorityAndBoolToggleTable` PASS）。
-- **`G-R4-1〜4`（`gui/NuddcPanel.cs`）**：`DiagReportKind`（`Diag/Stats/Caps/Cleared`）＋`CompleteDiagnosticReport`、`AllowSetForegroundWindow(ASFW_ANY)`＋`ChangeWindowMessageFilterEx`、`SelectableCard` 長押しガード・0 px フォーカス枠・`_rowNoMmcss.Focusable=false`・`Esc`/`F5`、`StartRefreshStatus` 完全バックグラウンド化＋`_statusEpoch` 遅延停止安全ガードを実装（常駐タイマー 0、自己テスト G-R4-1..4 全 PASS）。
+- **Round-5 移植（`d6555b9` 汎用部）**：
+  - **`R5-K2`（`driver/driver.h`, `driver/stream_logic.h`, `driver/stream_engine.c`, `tests/test_pacing.cpp`）**：`NUDDC_STREAM_ENGINE` バイト 423 の既存パディング `ReservedSessionPad` を `PostrollUrbMs` へ転用（構造体・Hot-6 とも **`+0 B`**）。`NuddcStreamStopBeginLocked` で `effUrbMs` をラッチし、`NuddcStepOutPostrollLockedCold` は `NuddcResolvePostrollUrbMs` を参照、全停止／異常クリア経路で `0U` 復帰（`R5K2PostrollUrbMsLatchAndConcurrentLiveTuningIsolation` PASS）。
+  - **`R5-A1`（`asio/nuddc_asio.cpp`, `tests/test_asio_core.cpp`）**：`NuddcAsioDriver::stop()` の `m_running.store(false, release)` を `m_workerThread.Stop()` の直後（`m_stoppingWorker.store(false)`・`ResetPositionTracking()` の直前）へ移動（バイナリ **`+0 B`**、Page 0 完全無変化、`R5_A1_GetSamplePositionMonotonicDuringStopWorkerJoin` PASS）。
+  - **`R5-K1`（`driver/stream_logic.h`, `driver/uac2_ctrl.{h,c}`, `driver/driver.c`, `tests/test_pacing.cpp`）**：`NuddcCtrlSendClassIf` へ一時非抜線 EP0 エラー 1 回リトライ（10 ms `NuddcWaitHwAbortableMs`）を集約、`NuddcEvtDeviceD0Entry` で S3/S4 復帰時最大 2 回リトライ（25 ms 割込可能待機）＋全滅かつ未抜線時は `ControlLock` 解放後に `WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart)` を呼び出しつつ **常に `STATUS_SUCCESS` 返却**（`R5K1TransientEp0RetryAndD0ResumeRestartPredicates` PASS）。
+  - **`R5-K3`（`driver/stream_logic.h`, `driver/uac2_ctrl.c`, `tests/test_pacing.cpp`）**：`NuddcCtrlSetSampleRateAndSelectAlt` の 200 ms クロックロック待機ループへ `NuddcResolveClockLockPollAbortStatus`＋`NuddcWaitHwAbortableMs` を適用し、抜線／D0Exit を 0 ms 即時中断（`R5K3ClockLockPollFastDisconnectAbort` PASS）。
+  - **`R5-S1/S2`（`build_public.ps1` 公開版適合）**：`release/` への配布 ZIP・`SHA256SUMS.txt` 配置をステージング生成＋バックアップ／失敗時ロールバック付き原子的置換へ改善し、末尾に明示的 `exit 0` を追加（公開版は毎回 10 年有効の使い捨て証明書を生成・即破棄するため恒久ストア期限判定は非該当）。
+- **Round-4 移植（`8f80831` 汎用部）**：
+  - **`A-R4-1`（音質直結 — `asio/nuddc_asio.{h,cpp}`, `tests/test_asio_core.cpp`）**：`controlPanel()` で `procMask != sysMask` 検知時のみ `CREATE_SUSPENDED` → `SetProcessAffinityMask(pi.hProcess, sysMask)` → `ResumeThread`（失敗時 `TerminateProcess`＋両ハンドル閉鎖）を実行し、`ExtractControlPanelWorkDir` で `C:\`・`\\?\C:\` 末尾 `\` を保持（`A_R4_1_ControlPanelWorkDirPreservesDriveRoot` PASS）。
+  - **`A-R4-2`（`asio/nuddc_asio.{h,cpp}`, `tests/test_asio_core.cpp`）**：`ComputeAsioOutputLatencyInfo` / `QueryCurrentOutputLatencyInfo` で `getLatencies()` と `kAsioGetInternalBufferSamples` を統一（`A_R4_2_GetLatenciesAndInternalBufferSamplesAlignment` PASS）。
+  - **`TA-F1a`（`driver/stream_logic.h`, `driver/stream_engine.c`, `tests/test_pacing.cpp`）**：コールド `NuddcHandleFbErrorLockedCold` の停止キャンセル早期リターン直後へ `eng->LastUsbdStatus` ラッチを追加（`TaF1aFbErrorUsbdStatusLatch` PASS）。
+  - **`C-R4-3`＋汎用修正（`ctl/ctl_core.cpp`, `tests/test_ctl_core.cpp`）**：`HeapBuf<T>` RAII 化、`ParseTuneArgs` 6 トグル表駆動化、`FormatExtFlagsTo` `STAT` 優先順修正、44.1 kHz WASAPI `PREROLL_MS > 200 ms` 超過 `[WARN]` ガードを追加（`C_R4_3_ExtFlagsStatusPriorityAndBoolToggleTable` PASS）。
+  - **`G-R4-1〜4`（`gui/NuddcPanel.cs`）**：`DiagReportKind`＋`CompleteDiagnosticReport`、`AllowSetForegroundWindow`＋UIPI、`SelectableCard` 長押しガード・0 px フォーカス枠・`_rowNoMmcss.Focusable=false`・`Esc`/`F5`、`StartRefreshStatus` 完全バックグラウンド化＋`_statusEpoch` 遅延停止安全ガードを実装（常駐タイマー 0、自己テスト全 PASS）。
 - **実バイナリ `dumpbin` A/B 実測（`v1.2.7` 公開版 `/MT` 対比）**：
-  - `nuddc_drv.sys`：`.text = 0x07300`（8 pg, `+0 B`, 全域 0 XMM / 0 CRT `memcpy`・`memset`）、`PAGE = 0x08C70`（9 pg, `+0 B`）、Hot-6 終端 `0x2C42`（`< 0x3000`, 2 pg, `NuddcOutUrbCompletion` スタック `0x160`）。
+  - `nuddc_drv.sys`：`.text = 0x07340`（8 pg ≤ `0x8000`, 余白 `3,264 B`, 全域 **0 XMM/YMM/ZMM**・**0 CRT `memcpy`/`memset`**・**0 `FNODOBFM`** [`.sys`/`.pdb`]）、**`PAGE = 0x08DF0`（9 pg ≤ `0x9000`, 余白 `528 B`）**、**Hot-6 終端 `0x2C42`（`< 0x3000`, 2 pg, `+0 B` 完全不変, `NuddcOutUrbCompletion` スタック `0x160`）**。
   - `nuddc_ks.sys`：`.text = 0x007BE`（1 pg, `+0 B`, 0 XMM / 0 `memset`）、`.rdata = 0x00F34`（1 pg, `+0 B`）。
-  - `nuddc_asio64.dll`（静的 CRT `/MT`）：`.text = 0x17C00`（24 pg, `+128 B`, Locked PE `41 → 41 pg` [`+0 pg`]）、**Page 0（`0x1000..0x1FFF`）1,119 命令中 0 命令変化**（外部アドレス参照シフト 25 箇所のみ）、`lfence = 0`、`_Atomic_* = 0`、非 SSE2 ホット関数 0 XMM / 0 STLF。
-  - `nuddc_asio32.dll`（静的 CRT `/MT`）：`.text = 0x16C0C`（23 pg, `+272 B`, Locked PE `34 → 34 pg` [`+0 pg`]）。
-  - `nuddc-ctl.exe`（静的 CRT `/MT`）：`.text = 0x20060`（33 pg, **`-832 B`**）、`.rdata = 0x10308`（`-16 B`）。
-- **QA ゲート**：Release/Debug x64・x86 全ターゲット 0E/0W、CTest x64/x86 Release & Debug 計 24 スイート 100% PASS（`test_pacing` 44/44・`test_asio_core` 48/48・`test_ctl_core` 18/18）、WDK PREfast 12/12 TU 欠陥 0、ユーザー空間 MSVC `/analyze` 欠陥 0、`InfVerif` 6/6 VALID、`ApiValidator` 2/2 Universal、`Inf2Cat` 3/3 VALID、`NuddcPanel.exe` `/warnaserror+` ＆ `--self-test` 全 PASS（100/125/150% DPI）。
+  - `nuddc_asio64.dll`（静的 CRT `/MT`）：`.text = 0x17C00`（24 pg, R4 比 **`+0 B`**, Locked PE `41 → 41 pg` [`+0 pg`]）、**Page 0（`0x1000..0x1FFF`）1,119 命令中 0 命令変化**、`lfence = 0`、`_Atomic_* = 0`、非 SSE2 ホット関数 0 XMM / 0 STLF。
+  - `nuddc_asio32.dll`（静的 CRT `/MT`）：`.text = 0x16C0C`（23 pg, R4 比 **`+0 B`**, Locked PE `34 → 34 pg` [`+0 pg`]）。
+  - `nuddc-ctl.exe`（静的 CRT `/MT`）：`.text = 0x20060`（33 pg, `v1.2.7` 比 **`-832 B`**, R4 比 `+0 B`）、`.rdata = 0x10308`（`-16 B`）。
+- **QA ゲート**：Release/Debug x64・x86 全ターゲット 0E/0W、CTest x64/x86 Release & Debug 計 24 スイート 100% PASS（`test_pacing` 47/47・`test_asio_core` 49/49・`test_ctl_core` 18/18）、WDK PREfast 12/12 TU 欠陥 0、ユーザー空間 MSVC `/analyze` 欠陥 0、`InfVerif` 6/6 VALID、`ApiValidator` 2/2 Universal、`Inf2Cat` 3/3 VALID、`NuddcPanel.exe` `/warnaserror+` ＆ `--self-test` 全 PASS（100/125/150% DPI）。
 
 </details>
 
