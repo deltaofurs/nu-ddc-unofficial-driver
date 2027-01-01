@@ -601,6 +601,42 @@ static __inline int32_t NuddcResolveClockLockPollAbortStatus(
     return 0; /* STATUS_SUCCESS */
 }
 
+/*
+ * B-2: Resolve effective WaveRT packet mode (0=Exclusive/Push, 1=Packet/Shared)
+ * across all three NuddcKsIsPacketModeLocked return values:
+ *   - 1U: confirmed SetWritePacket in current epoch -> 1U
+ *   - 2U: conservative auto-packet (NotificationCount >= 2 before first SetWritePacket)
+ *         -> 1U iff rounded periodMs < 20 ms (exact parity with NuddcTuningApplyClampForWasapiEx),
+ *            0U for >= 20 ms Exclusive Event-Driven streams (preserves rate-change preroll)
+ *   - 0U: Push / single-notification -> 0U (legacy 10 ms guard preserved if notif >= 2)
+ */
+static __inline uint32_t NuddcResolveWasapiEffPacketModeV2(
+    uint32_t sampleRateHz,
+    uint32_t bufferFrames,
+    uint32_t notificationCount,
+    uint32_t isPacketMode)
+{
+    if (isPacketMode == 1U) {
+        return 1U;
+    }
+    if (notificationCount >= 2U && sampleRateHz > 0U && bufferFrames > 0U) {
+        uint32_t periodFrames = bufferFrames / notificationCount;
+        if (periodFrames > 0U) {
+            uint32_t periodMsRound = (uint32_t)(
+                (((uint64_t)periodFrames * 1000ULL) + (uint64_t)(sampleRateHz / 2U)) /
+                (uint64_t)sampleRateHz
+            );
+            if (isPacketMode >= 2U) {
+                return (periodMsRound < 20U) ? 1U : 0U;
+            }
+            if (periodMsRound == 10U) {
+                return 1U;
+            }
+        }
+    }
+    return 0U;
+}
+
 #ifdef __cplusplus
 }
 #endif

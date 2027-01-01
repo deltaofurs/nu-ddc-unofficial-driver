@@ -537,7 +537,9 @@ NuddcReleaseControlLock(
     (void)KeSetEvent(&DevCtx->ControlLock, IO_NO_INCREMENT, FALSE);
 }
 
-/* Detect whether active WaveRT stream is packet-based (WASAPI Shared via SetWritePacket) */
+/* Detect whether active WaveRT stream is packet-based (WASAPI Shared via SetWritePacket).
+ * Return 2U (conservative auto-packet) when NotificationCount >= 2 before the first
+ * SetWritePacket arrives so Shared STOP->RUN never risks 20 ms preroll starvation. */
 static __forceinline uint8_t
 NuddcKsIsPacketModeLocked(
     _In_ const NUDDC_DEVICE_CONTEXT* DevCtx
@@ -545,8 +547,11 @@ NuddcKsIsPacketModeLocked(
 {
     uint64_t wstate = (uint64_t)ReadAcquire64(&DevCtx->Hot->ProdLine.WriteStatePacked);
     uint16_t wEpoch = (uint16_t)(wstate >> NUDDC_KS_WSTATE_EPOCH_SHIFT);
-    return (wEpoch == DevCtx->Ks.ResetEpoch &&
-            (wstate & NUDDC_KS_WSTATE_PKTMODE_BIT) != 0ULL) ? 1U : 0U;
+    if (wEpoch == DevCtx->Ks.ResetEpoch &&
+        (wstate & NUDDC_KS_WSTATE_PKTMODE_BIT) != 0ULL) {
+        return 1U;
+    }
+    return (DevCtx->Ks.NotificationCount >= 2U) ? 2U : 0U;
 }
 
 /*

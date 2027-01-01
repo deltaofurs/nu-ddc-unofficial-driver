@@ -1983,18 +1983,46 @@ NuddcSyncAsioShmUrbMetaLockedCold(
     );
 }
 
+#define NUDDC_PUB_FLAG_SAFE_READ   0x80000000U
+#define NUDDC_PUB_FRAMES_MASK      0x0000FFFFU
+
 static __declspec(noinline) void
-NuddcPublishAsioTimingSeqLockedCold(
-    _Inout_ PNUDDC_STREAM_ENGINE Eng,
-    _In_    NUDDC_SHM_HEADER* Hdr,
-    _In_    uint32_t CompletedPresentedFrames,
-    _In_    uint64_t QpcTicks
+NuddcPublishAsioSafeReadAndTimingSeqLockedCold(
+    _In_     PNUDDC_HOT_RUNTIME Hot,
+    _In_opt_ NUDDC_SHM_HEADER* Hdr,
+    _In_     uint32_t PublishFlags,
+    _In_     uint64_t QpcTicks
 )
 {
-    uint64_t newPresented = Eng->PresentedFrames + (uint64_t)CompletedPresentedFrames;
+    PNUDDC_STREAM_ENGINE eng            = &Hot->Engine;
+    BOOLEAN              updateSafeRead = ((PublishFlags & NUDDC_PUB_FLAG_SAFE_READ) != 0U) ? TRUE : FALSE;
+    uint32_t             completed      = PublishFlags & NUDDC_PUB_FRAMES_MASK;
+    uint32_t             prevSeq;
+    uint32_t             oddSeq;
+    uint32_t             evenSeq;
 
-    Eng->PresentedFrames = newPresented;
-    (void)NuddcPublishTimingSeq4Store(Hdr, &Eng->TimingSeq, newPresented, QpcTicks);
+    if (Hdr == NULL || (!updateSafeRead && completed == 0U)) {
+        return;
+    }
+
+    prevSeq  = eng->TimingSeq;
+    prevSeq += (prevSeq & 1U);
+    oddSeq   = prevSeq + 1U;
+    evenSeq  = prevSeq + 2U;
+
+    WriteNoFence((volatile LONG*)&Hdr->Consumer.TimingSeq, (LONG)oddSeq);
+    _ReadWriteBarrier();
+    if (updateSafeRead) {
+        NuddcUpdateSafeReadLocked(Hot, Hdr);
+    }
+    if (completed != 0U) {
+        uint64_t newPresented = eng->PresentedFrames + (uint64_t)completed;
+        eng->PresentedFrames  = newPresented;
+        WriteNoFence64((volatile LONG64*)&Hdr->Consumer.PresentedFrames, (LONG64)newPresented);
+        WriteNoFence64((volatile LONG64*)&Hdr->Consumer.LastDpcQpcTicks, (LONG64)QpcTicks);
+    }
+    WriteRelease((volatile LONG*)&Hdr->Consumer.TimingSeq, (LONG)evenSeq);
+    eng->TimingSeq = evenSeq;
 }
 
 static __declspec(noinline) uint32_t
@@ -2051,10 +2079,10 @@ NuddcPrepareOutPrerollLockedCold(
 
     if (Owner == NUDDC_OWNER_ASIO && Hdr != NULL) {
         if (CompletedPresentedFrames != 0U) {
-            NuddcPublishAsioTimingSeqLockedCold(
-                eng,
+            NuddcPublishAsioSafeReadAndTimingSeqLockedCold(
+                hot,
                 Hdr,
-                CompletedPresentedFrames,
+                CompletedPresentedFrames & NUDDC_PUB_FRAMES_MASK,
                 (uint64_t)CompletedQpcTicks
             );
         }
@@ -2653,8 +2681,9 @@ NuddcPrepareOutSlotLocked(
     /* Rate-Change-Only Digital-Zero Pre-Roll (outlined cold helper; 1 check in steady state) */
     if (eng->PrerollFramesRemaining > 0U) {
         /* If a packet-based WaveRT client sends SetWritePacket after KSSTATE_RUN while
-         * preroll is still active, cancel remaining preroll immediately to avoid notification stall. */
-        if (Owner == NUDDC_OWNER_WASAPI && NuddcKsIsPacketModeLocked(devCtx) != 0U) {
+         * preroll is still active (strict == 1U; preserve >= 20 ms Exclusive Event 2U),
+         * cancel remaining preroll immediately to avoid notification stall. */
+        if (Owner == NUDDC_OWNER_WASAPI && NuddcKsIsPacketModeLocked(devCtx) == 1U) {
             eng->PrerollFramesRemaining = 0U;
         } else {
             NuddcPrepareOutPrerollLockedCold(
@@ -2714,18 +2743,35 @@ NuddcPrepareOutSlotLocked(
         }
 
         /*
-         * Single SHM->Consumer CL 2 write burst strictly BEFORE KeMemoryBarrier():
-         * SubmittedFrameIndex + ReadFrameIndex + deferred 4-store TimingSeq + 1 B dirty check.
-         * Hoist CompletedQpcTicks stack load strictly BEFORE opening odd TimingSeq store so
-         * the seqlock write window contains only 4 contiguous SHM CL 2 register stores.
+         * Single SHM->Consumer CL 2 write burst strictly BEFORE KeMemoryBarrier()
+         * (S-2 atomic TimingSeq seqlock bracket):
+         * Open odd TimingSeq strictly BEFORE SubmittedFrameIndex & ReadFrameIndex so
+         * lock-free readers NEVER observe a torn (old LastDpcQpcTicks, new SubmittedFrameIndex)
+         * or stale ReadFrameIndex snapshot even on completedFrames == 0U queue expansion.
          */
-        WriteRelease64((volatile LONG64*)&Hdr->Consumer.SubmittedFrameIndex, (LONG64)eng->SubmittedFrameIndex);
-        NuddcUpdateSafeReadLocked(hot, Hdr);
-        if (completedFrames != 0U) {
-            int64_t  qpcTicks     = *(const volatile int64_t*)&CompletedQpcTicks;
-            uint64_t newPresented = eng->PresentedFrames + (uint64_t)completedFrames;
-            eng->PresentedFrames  = newPresented;
-            (void)NuddcPublishTimingSeq4Store(Hdr, &eng->TimingSeq, newPresented, (uint64_t)qpcTicks);
+        {
+            uint32_t prevSeq = eng->TimingSeq;
+            uint32_t oddSeq;
+            uint32_t evenSeq;
+
+            prevSeq += (prevSeq & 1U);
+            oddSeq   = prevSeq + 1U;
+            evenSeq  = prevSeq + 2U;
+
+            WriteNoFence((volatile LONG*)&Hdr->Consumer.TimingSeq, (LONG)oddSeq);
+            _ReadWriteBarrier();
+            WriteNoFence64((volatile LONG64*)&Hdr->Consumer.SubmittedFrameIndex, (LONG64)eng->SubmittedFrameIndex);
+            NuddcUpdateSafeReadLocked(hot, Hdr);
+            if (completedFrames != 0U) {
+                /* Hoist volatile stack load cleanly (0 C28112) */
+                int64_t  qpcTicks     = *(const volatile int64_t*)&CompletedQpcTicks;
+                uint64_t newPresented = eng->PresentedFrames + (uint64_t)completedFrames;
+                eng->PresentedFrames  = newPresented;
+                WriteNoFence64((volatile LONG64*)&Hdr->Consumer.PresentedFrames, (LONG64)newPresented);
+                WriteNoFence64((volatile LONG64*)&Hdr->Consumer.LastDpcQpcTicks, (LONG64)(uint64_t)qpcTicks);
+            }
+            WriteRelease((volatile LONG*)&Hdr->Consumer.TimingSeq, (LONG)evenSeq);
+            eng->TimingSeq = evenSeq;
         }
         if (eng->ShmUrbMetaDirty != 0U) {
             NuddcSyncAsioShmUrbMetaLockedCold(eng, Hdr);
@@ -3639,7 +3685,7 @@ NuddcTryExpandOutSlotLockedCold(
     }
 
     NuddcResetOutSlotLocked(hot, freeSlot);
-    NuddcUpdateSafeReadLocked(hot, Hdr);
+    NuddcPublishAsioSafeReadAndTimingSeqLockedCold(hot, Hdr, NUDDC_PUB_FLAG_SAFE_READ, 0ULL);
     return FALSE;
 }
 
@@ -3944,13 +3990,19 @@ NuddcOutUrbCompletion(
                    ReadAcquire(&devCtx->HardwarePresent) == 0 ||
                    !dataSourceValid ||
                    eng->ActiveOutCount > eng->ActiveTuning.EffectiveQueueCount) {
+            uint32_t pubFlags = (completedPresentedFrames & NUDDC_PUB_FRAMES_MASK) |
+                                ((!wasPostroll && eng->DrainingPostroll == 0U) ? NUDDC_PUB_FLAG_SAFE_READ : 0U);
             slot->InUse = 0U;
             if (eng->ActiveOutCount > 0U) {
                 eng->ActiveOutCount--;
             }
-            if (!wasPostroll && eng->DrainingPostroll == 0U) {
-                NuddcUpdateSafeReadLocked(hot, hdr);
-            }
+            NuddcPublishAsioSafeReadAndTimingSeqLockedCold(
+                hot,
+                hdr,
+                pubFlags,
+                (uint64_t)qpcStart.QuadPart
+            );
+            completedPresentedFrames = 0U;
             refsToRelease++;
         } else {
             BOOLEAN  hasBusFrame = (busFrameResult >= 0LL) ? TRUE : FALSE;
@@ -3973,7 +4025,13 @@ NuddcOutUrbCompletion(
                 completedPresentedFrames = 0U;
             } else {
                 NuddcResetOutSlotLocked(hot, slot);
-                NuddcUpdateSafeReadLocked(hot, hdr);
+                NuddcPublishAsioSafeReadAndTimingSeqLockedCold(
+                    hot,
+                    hdr,
+                    NUDDC_PUB_FLAG_SAFE_READ | (completedPresentedFrames & NUDDC_PUB_FRAMES_MASK),
+                    (uint64_t)qpcStart.QuadPart
+                );
+                completedPresentedFrames = 0U;
                 refsToRelease++;
             }
 
@@ -3993,10 +4051,10 @@ NuddcOutUrbCompletion(
             }
         }
         if (completedPresentedFrames != 0U && hdr != NULL) {
-            NuddcPublishAsioTimingSeqLockedCold(
-                eng,
+            NuddcPublishAsioSafeReadAndTimingSeqLockedCold(
+                hot,
                 hdr,
-                completedPresentedFrames,
+                completedPresentedFrames & NUDDC_PUB_FRAMES_MASK,
                 (uint64_t)qpcStart.QuadPart
             );
         }
@@ -4147,9 +4205,11 @@ NuddcRetryChainedOutFallback(
         eng->ZeroCopyUrbCount--;
     }
     eng->CopyFallbackUrbCount++;
-    NuddcUpdateSafeReadLocked(
+    NuddcPublishAsioSafeReadAndTimingSeqLockedCold(
         hot,
-        (owner == NUDDC_OWNER_ASIO) ? (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa : NULL
+        (owner == NUDDC_OWNER_ASIO) ? (NUDDC_SHM_HEADER*)DevCtx->Shm.ShmKernelVa : NULL,
+        NUDDC_PUB_FLAG_SAFE_READ,
+        0ULL
     );
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 
@@ -4214,7 +4274,7 @@ NuddcRecoverOutDispatchFailCold(
         return resFlags;
     }
 
-    NuddcUpdateSafeReadLocked(hot, curHdr);
+    NuddcPublishAsioSafeReadAndTimingSeqLockedCold(hot, curHdr, NUDDC_PUB_FLAG_SAFE_READ, 0ULL);
 
     /*
      * Preserve WASAPI CompletedFrames / PlayRingCursorFrames / CompletedPackets invariant
@@ -6600,7 +6660,7 @@ NuddcKernelResolveWasapiEffPacketMode(
 )
 {
     PAGED_CODE();
-    return NuddcResolveWasapiEffPacketMode(
+    return NuddcResolveWasapiEffPacketModeV2(
         SampleRateHz,
         BufferFrames,
         NotificationCount,

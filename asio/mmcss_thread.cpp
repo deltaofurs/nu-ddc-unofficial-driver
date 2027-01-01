@@ -123,6 +123,7 @@ std::atomic<uintptr_t> g_pfnSetProcessWorkingSetSizeEx{0U};
 std::atomic<uintptr_t> g_pfnSetThreadInformation{0U};
 std::atomic<uintptr_t> g_pfnSetThreadSelectedCpuSets{0U};
 std::atomic<uintptr_t> g_pfnGetSystemCpuSetInformation{0U};
+std::atomic<uintptr_t> g_pfnGetProcessDefaultCpuSets{0U};
 std::atomic<uint64_t>  g_cachedQpcFreqHz{0ULL};
 
 __declspec(noinline) FARPROC ResolveKernel32Proc(std::atomic<uintptr_t>& cache,
@@ -381,6 +382,64 @@ __declspec(noinline) bool TryPinWithCpuSets(HANDLE thread, uint32_t targetLogica
         offset += info->Size;
     }
     return false;
+}
+
+using FnGetProcessDefaultCpuSets = BOOL(WINAPI*)(
+    HANDLE Process,
+    PULONG CpuSetIds,
+    ULONG CpuSetIdCount,
+    PULONG RequiredIdCount);
+
+// A-4: Cold query mapping the current process's Default CPU Sets (e.g. a dedicated-RT +
+// control-core split host) into a Group 0 logical CPU bitmask. Returns 0 when unset or unavailable.
+NUDDC_NOINLINE uint64_t QueryProcessDefaultCpuSetMaskGroup0() noexcept
+{
+    const FnGetProcessDefaultCpuSets pGetDefCpuSets = reinterpret_cast<FnGetProcessDefaultCpuSets>(
+        ResolveKernel32Proc(g_pfnGetProcessDefaultCpuSets, "GetProcessDefaultCpuSets"));
+    const FnGetSystemCpuSetInformation pGetSysCpuSets = reinterpret_cast<FnGetSystemCpuSetInformation>(
+        ResolveKernel32Proc(g_pfnGetSystemCpuSetInformation, "GetSystemCpuSetInformation"));
+    if (pGetDefCpuSets == nullptr || pGetSysCpuSets == nullptr) {
+        return 0ULL;
+    }
+
+    ULONG defIds[64];
+    ULONG defCount = 0U;
+    if (pGetDefCpuSets(GetCurrentProcess(), defIds, 64U, &defCount) == FALSE ||
+        defCount == 0U || defCount > 64U) {
+        return 0ULL;
+    }
+
+    alignas(8) uint8_t stackBuf[4096];
+    ULONG returnedLen = 0U;
+    if (pGetSysCpuSets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(stackBuf),
+                       static_cast<ULONG>(sizeof(stackBuf)),
+                       &returnedLen,
+                       GetCurrentProcess(),
+                       0) == FALSE) {
+        return 0ULL;
+    }
+
+    uint64_t mask = 0ULL;
+    ULONG offset = 0U;
+    while (offset + sizeof(ULONG) * 2U <= returnedLen) {
+        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(stackBuf + offset);
+        if (info->Size == 0U || info->Size > returnedLen - offset) {
+            break;
+        }
+        if (info->Type == CpuSetInformation &&
+            info->CpuSet.Group == 0 &&
+            info->CpuSet.LogicalProcessorIndex < 64) {
+            const ULONG id = info->CpuSet.Id;
+            for (ULONG i = 0U; i < defCount; ++i) {
+                if (defIds[i] == id) {
+                    mask |= (1ULL << static_cast<uint32_t>(info->CpuSet.LogicalProcessorIndex));
+                    break;
+                }
+            }
+        }
+        offset += info->Size;
+    }
+    return mask;
 }
 
 // Computes floor((a * b) / denom) without 64-bit overflow, given a < denom and denom > 0.
@@ -665,11 +724,17 @@ __declspec(noinline) uint32_t ResolveEffectiveAsioTargetCpu(uint32_t requestedCp
         (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != FALSE) &&
         (procMask != 0);
     constexpr uint32_t kMaxMaskBits = static_cast<uint32_t>(sizeof(DWORD_PTR) * 8U);
+    const uint64_t procMask64 = static_cast<uint64_t>(procMask);
+    const uint64_t defCpuSetMask =
+        (hasProcMask && (procMask64 & (procMask64 - 1ULL)) != 0ULL)
+            ? QueryProcessDefaultCpuSetMaskGroup0()
+            : 0ULL;
     return ResolveAutoFollowTargetCpu(requestedCpu,
                                       NUDDC_DEFAULT_ASIO_CPU,
                                       hasProcMask,
-                                      static_cast<uint64_t>(procMask),
-                                      kMaxMaskBits);
+                                      procMask64,
+                                      kMaxMaskBits,
+                                      defCpuSetMask);
 }
 
 bool IsProcessHardWsMinEnabled() noexcept

@@ -343,7 +343,7 @@ typedef struct NUDDC_ALIGN64 _NUDDC_SHM_CONSUMER {
     volatile uint32_t RequestedAsioCpu;    /* Target ASIO CPU from SET_TUNING_LIVE (0xFFFFFFFF=unchanged) */
     volatile uint32_t RequestedSimdMode;   /* Packed ASIO mode: bits 0..7=SimdMode(0..4), 8..9=reserved(0), 10..11=BatchCode(0..3) */
     volatile uint64_t SubmittedFrameIndex; /* Monotonic frame count already submitted to USB */
-    volatile uint32_t TimingSeq;           /* Seqlock for (PresentedFrames, LastDpcQpcTicks): odd=writing, even=stable */
+    volatile uint32_t TimingSeq;           /* Seqlock for (ReadFrameIndex, SubmittedFrameIndex, XrunCount, PresentedFrames, LastDpcQpcTicks): odd=writing, even=stable */
     volatile uint32_t ActiveQueueCount;    /* Currently active OUT URB queue count (0 = legacy/unknown) */
 } NUDDC_SHM_CONSUMER;
 NUDDC_STATIC_ASSERT(sizeof(NUDDC_SHM_CONSUMER) == 64, "NUDDC_SHM_CONSUMER must be 64B");

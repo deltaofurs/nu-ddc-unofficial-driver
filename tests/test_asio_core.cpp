@@ -4413,6 +4413,34 @@ NUDDC_TEST(V123_B1_NoMmcssGuardsAutoFollowAndLiveFallback) {
                         NUDDC_CPU_UNCHANGED);
         NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, (1ULL << 3), 0U),
                         NUDDC_CPU_UNCHANGED);
+
+        /* A-4: 2-bit dedicated-RT + control-core ProcessDefaultCpuSets split */
+        const uint64_t maskCpu2AndCtrl4 = (1ULL << 2) | (1ULL << 4);
+        const uint64_t maskCpu5AndCtrl4 = (1ULL << 5) | (1ULL << 4);
+        const uint64_t ctrl4Set         = (1ULL << 4);
+        /* Default CPU #2 allowed in 0x14 and not on ctrl #4 -> stays #2 */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, 2U, true, maskCpu2AndCtrl4, 64U, ctrl4Set), 2U);
+        /* Non-default RT CPU #5 (0x30) with UNCHANGED(2) -> auto-follows #5 instead of ctrl #4 */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, 2U, true, maskCpu5AndCtrl4, 64U, ctrl4Set), 5U);
+        /* Public Edition default (UNCHANGED) with 2-bit RT+control split -> auto-follows dedicated RT core */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, maskCpu2AndCtrl4, 64U, ctrl4Set), 2U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, maskCpu5AndCtrl4, 64U, ctrl4Set), 5U);
+        /* Explicit target outside 0x14 (e.g. #3) -> auto-follows dedicated RT bit #2 */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(3U, 2U, true, maskCpu2AndCtrl4, 64U, ctrl4Set), 2U);
+        /* Explicit target colliding with ctrl #4 -> auto-follows dedicated RT bit #2 */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(4U, 2U, true, maskCpu2AndCtrl4, 64U, ctrl4Set), 2U);
+        /* Normal multi-core mask without ProcessDefaultCpuSets -> does NOT auto-follow */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, 2U, true, maskCpu5AndCtrl4, 64U, 0ULL), 2U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, maskCpu5AndCtrl4, 64U, 0ULL),
+                        NUDDC_CPU_UNCHANGED);
+        /* 3-bit mask with 1-bit ctrl set leaves 2 bits -> ambiguous, preserves requested/default */
+        const uint64_t mask3Bits = (1ULL << 3) | (1ULL << 4) | (1ULL << 5);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, 2U, true, mask3Bits, 64U, ctrl4Set), 2U);
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true, mask3Bits, 64U, ctrl4Set),
+                        NUDDC_CPU_UNCHANGED);
+        /* x86 32-bit maskBits boundary: high bit >= 32 masked out cleanly */
+        NUDDC_EXPECT_EQ(ResolveAutoFollowTargetCpu(NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, true,
+                                                   (1ULL << 3) | (1ULL << 4) | (1ULL << 33), 32U, ctrl4Set), 3U);
     }
 
     /* 3. Isolated HKCU strict REG_DWORD == 1 opt-in reader test (rejects REG_SZ / REG_QWORD) */

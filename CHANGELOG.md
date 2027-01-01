@@ -7,6 +7,16 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
 
 ---
 
+## `[Unreleased]`（`v1.2.8` 以降の検証済みローカル変更）
+
+### 音質・同期精度・安定性の改善（`S-2` / `A-4` / `B-2` 移植 ＆ `B-4` / `B-5` 実装済み確認）
+- **`S-2`（カーネル `TimingSeq` Seqlock 原子ブラケット化 — `include/nuddc_abi.h`, `driver/stream_engine.c`）**：`NuddcPrepareOutSlotLocked` で `TimingSeq` の奇数化を `SubmittedFrameIndex` / `ReadFrameIndex` 書込より前へ移動し、`completedFrames == 0U`（キュー拡張時）を含めロックフリー読取側が新旧混在スナップショットを読まないよう原子化。コールド退職・失敗・フォールバック経路も 4 レジスタ引数の `NuddcPublishAsioSafeReadAndTimingSeqLockedCold` へ統合。
+- **`A-4`（ASIO 2-bit 分離 `ProcessDefaultCpuSets` 自動追従 — `asio/mmcss_thread.{h,cpp}`, `tests/test_asio_core.cpp`）**：専用 RT コア＋制御コア（`ProcessDefaultCpuSets`）の 2-bit 分離構成を持つ再生アプリでも、単一専用 RT コアへ自動追従して制御コア汚染および `NoMmcssDedicatedCore` Guard #2 失敗を防止（`GetProcessDefaultCpuSets` は `ResolveKernel32Proc` による遅延動的解決で新規静的インポート 0、単一コア固定アプリでは追加 syscall 0、通常マルチコア環境では既定 `auto` を完全維持）。
+- **`B-2`（WASAPI WaveRT `NuddcKsIsPacketModeLocked` 安全側 `2U` 返し — `driver/driver.h`, `driver/stream_logic.h`, `driver/stream_engine.c`, `tests/test_pacing.cpp`）**：初回 `SetWritePacket` 到達前でも `NotificationCount >= 2` なら安全側 `2U`（`< 20 ms` の Shared 経路で 20 ms プリロール飢餓を防止）を返すよう強化。公開版固有の `NuddcKernelResolveWasapiEffPacketMode`（`NuddcResolveWasapiEffPacketModeV2` で `2U` を `< 20 ms` 判定へ整合・凍結 `pacing_core.h` 0 行変更）および `NuddcPrepareOutSlotLocked` のプリロール中断条件（確定 `SetWritePacket` の `== 1U` 限定で `>= 20 ms` 排他イベントのプリロールを保護）も併せて整合。
+- **`B-4` / `B-5`（公開版実装済み確認）**：`B-4`（`externalRunningFlag` による `ResumeThread` 前 `m_running=true` 公開＋単体テスト `AuditFixes_ExternalRunningFlagStartupRaceAndQpcEdgeCases`）および `B-5`（`DetectMatchingPreset` 停止時 352.8/384 kHz `Urb=8, K=4..6` の `ultra-quiet` 一致＋`--self-test`）はいずれも公開版に実装済みであることを確認。
+
+---
+
 ## `v1.2.8`（2027-01-01 — 安定版 / Latest 推奨版）
 
 常時 100% ビットパーフェクト再生と従来の設定互換を維持したまま、旧安定版 `v1.2.5` 以降の先行版（`v1.2.6`・`v1.2.7`）および Round-4 / Round-5 の最新改善をすべて統合した **新しい安定版（Stable / Latest 推奨版）** です（`v1.2.7` からの純増分を以下に記載、`v1.2.6` / `v1.2.7` の詳細は直下の各節を参照）。

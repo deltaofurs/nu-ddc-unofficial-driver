@@ -682,18 +682,29 @@ inline CpuAffinityDecision ResolveThreadCpuAffinityDecision(
     return d;
 }
 
-// Pure helper for single-core host auto-follow:
-// When the host process is strictly hard-pinned to a single logical CPU in Group 0
-// (popcount(procMask) == 1 and bit index < min(maskBits, 64)), follow that exact CPU
-// so users with any isolated core number do not need to tune --asio-cpu manually.
+// Pure helper for isolated-core host auto-follow:
+// 1. When the host process is strictly hard-pinned to a single logical CPU in Group 0
+//    (popcount(procMask) == 1 and bit index < min(maskBits, 64)), follow that exact CPU
+//    so users with any isolated core number do not need to tune --asio-cpu manually.
+// 2. A-4 (Dedicated-RT + Control-Core 2-bit split via ProcessDefaultCpuSets):
+//    When procMask has >= 2 bits AND processDefaultCpuSetMask identifies the process's
+//    default/control core(s), removing processDefaultCpuSetMask from procMask yields a
+//    single dedicated RT core (exact 1-bit remainder). If baseTarget is outside procMask
+//    (including Public Edition's default NUDDC_CPU_UNCHANGED) OR collides with the control
+//    core, automatically follow that single dedicated RT core so the ASIO RT worker never
+//    lands on the control core or fails NoMmcssDedicatedCore Guard #2.
 // Otherwise preserve requestedCpu (or defaultCpu when UNCHANGED).
 inline uint32_t ResolveAutoFollowTargetCpu(uint32_t requestedCpu,
                                            uint32_t defaultCpu,
                                            bool hasProcMask,
                                            uint64_t procMask,
-                                           uint32_t maskBits) noexcept
+                                           uint32_t maskBits,
+                                           uint64_t processDefaultCpuSetMask) noexcept
 {
     const uint32_t cappedMaskBits = (maskBits > 64U) ? 64U : maskBits;
+    const uint64_t validMaskBits  = (cappedMaskBits >= 64U)
+        ? ~0ULL
+        : ((cappedMaskBits > 0U) ? ((1ULL << cappedMaskBits) - 1ULL) : 0ULL);
     if (hasProcMask &&
         procMask != 0ULL &&
         ((procMask & (procMask - 1ULL)) == 0ULL)) {
@@ -702,7 +713,35 @@ inline uint32_t ResolveAutoFollowTargetCpu(uint32_t requestedCpu,
             return singleCpu;
         }
     }
-    return (requestedCpu == NUDDC_CPU_UNCHANGED) ? defaultCpu : requestedCpu;
+
+    const uint32_t baseTarget = (requestedCpu == NUDDC_CPU_UNCHANGED) ? defaultCpu : requestedCpu;
+
+    if (hasProcMask && procMask != 0ULL && processDefaultCpuSetMask != 0ULL) {
+        const uint64_t cappedProc = procMask & validMaskBits;
+        const uint64_t cappedDef  = processDefaultCpuSetMask & validMaskBits;
+        const uint64_t dedicated  = cappedProc & ~cappedDef;
+        if (dedicated != 0ULL && ((dedicated & (dedicated - 1ULL)) == 0ULL)) {
+            const bool baseAllowedInProc =
+                (baseTarget < cappedMaskBits) && ((cappedProc & (1ULL << baseTarget)) != 0ULL);
+            const bool baseOnControlCore =
+                (baseTarget < cappedMaskBits) && ((cappedDef & (1ULL << baseTarget)) != 0ULL);
+            if (!baseAllowedInProc || baseOnControlCore) {
+                return LowestAllowedCpuInMask(dedicated);
+            }
+        }
+    }
+
+    return baseTarget;
+}
+
+inline uint32_t ResolveAutoFollowTargetCpu(uint32_t requestedCpu,
+                                           uint32_t defaultCpu,
+                                           bool hasProcMask,
+                                           uint64_t procMask,
+                                           uint32_t maskBits) noexcept
+{
+    return ResolveAutoFollowTargetCpu(
+        requestedCpu, defaultCpu, hasProcMask, procMask, maskBits, 0ULL);
 }
 
 // Strict equality check for HIGH / REALTIME process priority class.

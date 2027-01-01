@@ -5247,4 +5247,66 @@ NUDDC_TEST(R5K3ClockLockPollFastDisconnectAbort) {
     }
 }
 
+NUDDC_TEST(B2WasapiConservativeAutoPacketMode2U) {
+    /*
+     * B-2: NuddcKsIsPacketModeLocked returns 2U (conservative auto-packet) when
+     * NotificationCount >= 2 before the first SetWritePacket arrives.
+     * Verify:
+     *   - Shared 10 ms (notif=2, period=10 ms < 20 ms) -> effPacketMode=1, PrerollMs=0
+     *   - Exclusive Event 50 ms (notif=2, period=50 ms >= 20 ms) -> effPacketMode=0, PrerollMs=40 preserved
+     *   - Push mode (notif=0, isPacketMode=0U) -> effPacketMode=0, PrerollMs=40 preserved
+     *   - Confirmed SetWritePacket (isPacketMode=1U) at 50 ms -> effPacketMode=1, PrerollMs=0
+     */
+    /* 1. Shared 10 ms and 15 ms at 48 kHz (notif=2, period < 20 ms) with isPacketMode=2U */
+    {
+        NUDDC_TUNING_PARAMS t;
+        NuddcTuningInitDefaults(&t, 48000U);
+        NUDDC_EXPECT_EQ(NuddcResolveWasapiEffPacketModeV2(48000U, 960U, 2U, 2U), 1U);
+        NuddcTuningApplyClampForWasapiEx(&t, 48000U, 960U, 2U, 2U);
+        NUDDC_EXPECT_EQ(t.RateChangePrerollMs, static_cast<uint16_t>(0U));
+        NUDDC_EXPECT_TRUE((t.ClampedFlags & NUDDC_CLAMP_PREROLL_MS) != 0U);
+
+        NuddcTuningInitDefaults(&t, 48000U);
+        NUDDC_EXPECT_EQ(NuddcResolveWasapiEffPacketModeV2(48000U, 1440U, 2U, 2U), 1U);
+        NuddcTuningApplyClampForWasapiEx(&t, 48000U, 1440U, 2U, 2U);
+        NUDDC_EXPECT_EQ(t.RateChangePrerollMs, static_cast<uint16_t>(0U));
+        NUDDC_EXPECT_TRUE((t.ClampedFlags & NUDDC_CLAMP_PREROLL_MS) != 0U);
+    }
+
+    /* 2. Exclusive Event 20 ms & 50 ms at 48 kHz (notif=2, period >= 20 ms) with isPacketMode=2U */
+    {
+        NUDDC_TUNING_PARAMS t;
+        NuddcTuningInitDefaults(&t, 48000U);
+        NUDDC_EXPECT_EQ(NuddcResolveWasapiEffPacketModeV2(48000U, 1920U, 2U, 2U), 0U);
+        NuddcTuningApplyClampForWasapiEx(&t, 48000U, 1920U, 2U, 2U);
+        NUDDC_EXPECT_EQ(t.RateChangePrerollMs, static_cast<uint16_t>(40U));
+        NUDDC_EXPECT_EQ(t.ClampedFlags & NUDDC_CLAMP_PREROLL_MS, 0U);
+
+        NuddcTuningInitDefaults(&t, 48000U);
+        NUDDC_EXPECT_EQ(NuddcResolveWasapiEffPacketModeV2(48000U, 4800U, 2U, 2U), 0U);
+        NuddcTuningApplyClampForWasapiEx(&t, 48000U, 4800U, 2U, 2U);
+        NUDDC_EXPECT_EQ(t.RateChangePrerollMs, static_cast<uint16_t>(40U));
+        NUDDC_EXPECT_EQ(t.ClampedFlags & NUDDC_CLAMP_PREROLL_MS, 0U);
+    }
+
+    /* 3. Push mode 160 ms at 48 kHz (buf=7680, notif=0) with isPacketMode=0U */
+    {
+        NUDDC_TUNING_PARAMS t;
+        NuddcTuningInitDefaults(&t, 48000U);
+        NUDDC_EXPECT_EQ(NuddcResolveWasapiEffPacketModeV2(48000U, 7680U, 0U, 0U), 0U);
+        NuddcTuningApplyClampForWasapiEx(&t, 48000U, 7680U, 0U, 0U);
+        NUDDC_EXPECT_EQ(t.RateChangePrerollMs, static_cast<uint16_t>(40U));
+        NUDDC_EXPECT_EQ(t.ClampedFlags & NUDDC_CLAMP_PREROLL_MS, 0U);
+    }
+
+    /* 4. Confirmed packet-based (isPacketMode=1U) even at 50 ms -> effPacketMode=1, PrerollMs=0 */
+    {
+        NUDDC_TUNING_PARAMS t;
+        NuddcTuningInitDefaults(&t, 48000U);
+        NUDDC_EXPECT_EQ(NuddcResolveWasapiEffPacketModeV2(48000U, 4800U, 2U, 1U), 1U);
+        NuddcTuningApplyClampForWasapiEx(&t, 48000U, 4800U, 2U, 1U);
+        NUDDC_EXPECT_EQ(t.RateChangePrerollMs, static_cast<uint16_t>(0U));
+    }
+}
+
 NUDDC_TEST_MAIN("test_pacing")
