@@ -14,7 +14,7 @@ namespace {
 
 using namespace nuddc;
 
-constexpr char    kCtlVersionStr[]   = "1.2.7.0";
+constexpr char    kCtlVersionStr[]   = "1.2.8.0";
 constexpr wchar_t kRegSubKey[]       = L"Software\\NuddcUnofficial";
 constexpr wchar_t kRegPrefBufValue[] = L"PreferredBufferFrames";
 constexpr wchar_t kRegNoMmcssValue[] = L"NoMmcssDedicatedCore";

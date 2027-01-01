@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 <#
 .SYNOPSIS
-    Shared helper library for NU-DDC Unofficial Minimal Driver (Public Edition v1.2.7).
+    Shared helper library for NU-DDC Unofficial Minimal Driver (Public Edition v1.2.8).
     Zero WDK / Visual Studio / vendor OEM driver dependency.
     Never exports, copies, or deletes pre-existing third-party OEM drivers.
 .NOTES
@@ -11,7 +11,7 @@
 
 Set-StrictMode -Version Latest
 
-$script:NuddcPublicVersion          = '1.2.7.0'
+$script:NuddcPublicVersion          = '1.2.8.0'
 $script:NuddcParentHardwareId       = 'USB\VID_20B1&PID_3066'
 $script:NuddcKsChildHardwareId      = 'NUDDC_ENUM\VID_20B1&PID_3066&KS'
 $script:NuddcInstallDir             = Join-Path $env:ProgramFiles 'NUDDC_Unofficial'

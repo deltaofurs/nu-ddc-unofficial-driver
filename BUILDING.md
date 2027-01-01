@@ -1,6 +1,6 @@
 # ソースコードからのビルド手順（`BUILDING.md`）
 
-本ドキュメントは、GNU GPL v3.0 ソースアーカイブから **NU-DDC Unofficial Minimal Driver (`v1.2.7`)** をご自身の環境でクリーンビルド＆テスト署名する手順を説明します。
+本ドキュメントは、GNU GPL v3.0 ソースアーカイブから **NU-DDC Unofficial Minimal Driver (`v1.2.8`)** をご自身の環境でクリーンビルド＆テスト署名する手順を説明します。
 
 ---
 
@@ -36,7 +36,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_public.ps1 -Clea
 ```
 
 > [!NOTE]
-> 生成されたドライバを実際にインストールする際は、ソースツリー直下の `.cmd` をそのまま実行するのではなく、出力された **`release\NU-DDC_Unofficial_Driver_v1.2.7_win64.zip` を任意のフォルダへ展開** してから、展開先フォルダ内の `0_コントロールパネルを開く.cmd` または `1_インストール_Hybrid版（おすすめ）.cmd` を実行してください（ソースツリー直下には `drivers\hybrid` / `drivers\direct` が配置されないため）。
+> 生成されたドライバを実際にインストールする際は、ソースツリー直下の `.cmd` をそのまま実行するのではなく、出力された **`release\NU-DDC_Unofficial_Driver_v1.2.8_win64.zip` を任意のフォルダへ展開** してから、展開先フォルダ内の `0_コントロールパネルを開く.cmd` または `1_インストール_Hybrid版（おすすめ）.cmd` を実行してください（ソースツリー直下には `drivers\hybrid` / `drivers\direct` が配置されないため）。
 
 ---
 

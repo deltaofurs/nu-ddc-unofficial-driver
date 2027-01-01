@@ -27,7 +27,7 @@ namespace nuddc::asio {
 
 namespace {
 
-constexpr ASIOInt32 kDriverVersion       = 0x00010201;
+constexpr ASIOInt32 kDriverVersion       = 0x00010208;
 constexpr ASIOInt32 kBufferGranularity   = static_cast<ASIOInt32>(NUDDC_ASIO_BUFFER_GRANULARITY);
 constexpr uint32_t  kDefaultLockDelay    = 8;
 
