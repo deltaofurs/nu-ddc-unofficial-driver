@@ -92,6 +92,7 @@ typedef struct _NUDDC_KS_POS_SNAP_COPY {
     uint8_t  NotificationCount;
     uint8_t  IsRunning;
     uint8_t  FrameStrideBytes;
+    uint8_t  StreamFaulted;
 } NUDDC_KS_POS_SNAP_COPY, *PNUDDC_KS_POS_SNAP_COPY;
 
 /* Direct PosSnap copy while caller holds LockLine.SpinLock (zero retry loop, C6101 clean) */
@@ -117,6 +118,7 @@ NuddcKsCopyPosSnapLocked(
     OutSnap->NotificationCount     = snap->NotificationCount;
     OutSnap->IsRunning             = snap->IsRunning;
     OutSnap->FrameStrideBytes      = snap->FrameStrideBytes;
+    OutSnap->StreamFaulted         = snap->StreamFaulted;
 }
 
 /*
@@ -156,6 +158,7 @@ NuddcKsReadPosSnapLockFree(
         OutSnap->NotificationCount     = snap->NotificationCount;
         OutSnap->IsRunning             = snap->IsRunning;
         OutSnap->FrameStrideBytes      = snap->FrameStrideBytes;
+        OutSnap->StreamFaulted         = snap->StreamFaulted;
 
         _ReadWriteBarrier();
         s2 = ReadAcquire(&Hot->PosSnap.Seq);
@@ -210,6 +213,7 @@ NuddcKsPublishPosSnapLocked(
     snap->FrameStrideBytes      = (ks->FrameStrideBytes != 0U)
                                 ? ks->FrameStrideBytes
                                 : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
+    snap->StreamFaulted         = ks->StreamFaulted;
 
     WriteRelease(&snap->Seq, seq + 2L);
 }
@@ -231,6 +235,7 @@ NuddcKsResetPositionsLocked(
     uint64_t        resetPacked;
 
     ks->ResetEpoch++;
+    ks->StreamFaulted          = 0U;
     ks->CompletedFrames        = 0ULL;
     ks->CompletedPackets       = 0ULL;
     ks->LastCompletedQpcTicks  = 0ULL;
@@ -273,6 +278,7 @@ NuddcKsClearBufferAndResetLocked(
 #define NUDDC_KS_RESET_POS_ONLY    0U
 #define NUDDC_KS_RESET_CLEAR_BUF   1U
 #define NUDDC_KS_RESET_OPEN_STREAM 2U
+#define NUDDC_KS_RESET_CLEAR_FAULT 3U
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
@@ -302,6 +308,11 @@ NuddcKsResetStateWithLock(
         }
     } else if (Mode == NUDDC_KS_RESET_CLEAR_BUF) {
         NuddcKsClearBufferAndResetLocked(DevCtx);
+    } else if (Mode == NUDDC_KS_RESET_CLEAR_FAULT) {
+        if (DevCtx->Ks.StreamFaulted != 0U) {
+            DevCtx->Ks.StreamFaulted = 0U;
+            NuddcKsPublishPosSnapLocked(DevCtx, FALSE);
+        }
     } else {
         NuddcKsResetPositionsLocked(DevCtx);
         NuddcKsPublishPosSnapLocked(DevCtx, FALSE);
@@ -1238,10 +1249,13 @@ NuddcKsStopWaveRtStream(
     /*
      * PAUSE -> RUN preservation:
      *   ONLY bump ResetEpoch and wipe ProdLine.WriteStatePacked on STOP (ResetPosition==TRUE).
-     *   On PAUSE (ResetPosition==FALSE), ValidWriteFrames/PacketModeActive survive intact.
+     *   On PAUSE (ResetPosition==FALSE), ValidWriteFrames/PacketModeActive survive intact
+     *   while any latched StreamFaulted is cleared without bumping PosSnap.Seq on healthy PAUSE.
      */
     if (ResetPosition) {
         NuddcKsResetStateWithLock(devCtx, NUDDC_KS_RESET_POS_ONLY, NULL);
+    } else {
+        NuddcKsResetStateWithLock(devCtx, NUDDC_KS_RESET_CLEAR_FAULT, NULL);
     }
 
     NuddcReleaseControlLock(devCtx);
@@ -1366,7 +1380,7 @@ NuddcKsGetPosition(
     OutPosition->LastCompletedQpcTicks = snap.LastCompletedQpcTicks;
     OutPosition->HardwarePresent       = (ReadAcquire(&devCtx->HardwarePresent) != 0) ? 1U : 0U;
     OutPosition->IsRunning             = snap.IsRunning;
-    OutPosition->StreamError           = (ReadAcquire(&devCtx->StreamState) == NUDDC_STATE_ERROR) ? 1U : 0U;
+    OutPosition->StreamError           = (snap.StreamFaulted != 0U) ? 1U : 0U;
     OutPosition->Reserved0             = 0U;
     OutPosition->Reserved1             = 0U;
     return STATUS_SUCCESS;
@@ -1398,6 +1412,9 @@ NuddcKsValidateAndPackWritePacket(
         StreamHandle == NULL ||
         (ULONG_PTR)StreamHandle != (ULONG_PTR)Snap->StreamToken) {
         return STATUS_INVALID_HANDLE;
+    }
+    if (Snap->StreamFaulted != 0U) {
+        return STATUS_DEVICE_NOT_CONNECTED;
     }
     if (Snap->BufferAttached == 0U ||
         Snap->NotificationCount == 0U ||

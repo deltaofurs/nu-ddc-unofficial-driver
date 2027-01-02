@@ -1478,22 +1478,8 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
         : 20U;
     st.waitTimeoutMs          = CalcAsioWaitTimeoutMs(st.blockMs, st.effBatchMult);
     st.latencyChangedPending  = false;
-    st.tuningGenCheckPrefBuf  = false;
-    st.hasPrefBufCheck        = (m_pod.cfg.onCheckPrefBufChange != nullptr);
     st.callTimeInfo           = (m_pod.cfg.useTimeInfo || m_pod.cfg.callbacks.bufferSwitch == nullptr) &&
                                 (m_pod.cfg.callbacks.bufferSwitchTimeInfo != nullptr);
-    st.prefBufPollBlockStride =
-        (m_pod.cfg.sampleRateHz > 0U && m_pod.cfg.asioBufferFrames > 0U)
-            ? static_cast<uint32_t>(
-                  (static_cast<uint64_t>(m_pod.cfg.sampleRateHz) +
-                   static_cast<uint64_t>(m_pod.cfg.asioBufferFrames) - 1ULL) /
-                  static_cast<uint64_t>(m_pod.cfg.asioBufferFrames))
-            : 1U;
-    if (st.prefBufPollBlockStride == 0U) {
-        st.prefBufPollBlockStride = 1U;
-    }
-    st.nextPrefBufPollBlock   = static_cast<uint64_t>(st.prefBufPollBlockStride);
-    st.lastPrefBufPollTick    = GetTickCount64();
 
     // 5. Prepare off-stack ASIOTime and pre-encoded IEEE-754 integer bit patterns ONCE
     //    outside RunLoop() so steady-state bufferSwitchTimeInfo uses zero XMM on x64.
@@ -1509,7 +1495,6 @@ __declspec(noinline) void MmcssAudioThread::InitRunLoopCold(uint32_t initReqCpu,
 __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGen) noexcept
 {
     RunLoopLiveState& st = m_pod.liveTuning;
-    const bool genAdvanced = (tuningGen != 0U && tuningGen != st.lastTuningGen);
     const uint32_t activeUrbRaw   = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.ActiveUrbMs);
     const uint32_t activeQueueRaw = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.ActiveQueueCount);
     const uint32_t requestedCpu   = ShmLoadAcquire32(&m_pod.cfg.shmHeader->Consumer.RequestedAsioCpu);
@@ -1529,9 +1514,6 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
             : st.defaultQueueCount;
 
     st.lastTuningGen = tuningGen;
-    if (genAdvanced && st.hasPrefBufCheck) {
-        st.tuningGenCheckPrefBuf = true;
-    }
 
     if (requestedCpu != st.lastRequestedCpu) {
         ApplyRequestedAffinity(requestedCpu, st.lastRequestedCpu, st.currentAppliedCpu);
@@ -1620,18 +1602,6 @@ __declspec(noinline) void MmcssAudioThread::DispatchPostRefillNotificationsCold(
                 LaunchStandaloneAsyncAsioMessage(m_pod.cfg.callbacks.asioMessage, kAsioLatenciesChanged);
             }
 #endif
-        }
-    }
-    if (st.hasPrefBufCheck &&
-        (st.tuningGenCheckPrefBuf || m_pod.blocksDone >= st.nextPrefBufPollBlock)) {
-        const uint64_t nowTick = GetTickCount64();
-        if (st.tuningGenCheckPrefBuf || (nowTick - st.lastPrefBufPollTick) >= 1000ULL) {
-            st.tuningGenCheckPrefBuf = false;
-            st.lastPrefBufPollTick   = nowTick;
-            st.nextPrefBufPollBlock  = m_pod.blocksDone + static_cast<uint64_t>(st.prefBufPollBlockStride);
-            (void)m_pod.cfg.onCheckPrefBufChange(m_pod.cfg.prefBufCheckCtx);
-        } else if (m_pod.blocksDone >= st.nextPrefBufPollBlock) {
-            st.nextPrefBufPollBlock = m_pod.blocksDone + 1ULL;
         }
     }
 }
@@ -1882,10 +1852,8 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
         }
 
         // Dispatch async host notifications strictly AFTER the ring is topped up to targetFill,
-        // gating the cold call so steady-state wakeups skip GetTickCount64() & cold iTLB touches.
-        if (st.latencyChangedPending ||
-            st.tuningGenCheckPrefBuf ||
-            (st.hasPrefBufCheck && m_pod.blocksDone >= st.nextPrefBufPollBlock)) {
+        // gating the cold call so steady-state wakeups skip cold iTLB touches.
+        if (st.latencyChangedPending) {
             DispatchPostRefillNotificationsCold();
         }
 
@@ -1938,7 +1906,7 @@ __declspec(noinline) bool MmcssAudioThread::RunLoop() noexcept
             (postPending <= static_cast<uint64_t>(st.lowWaterMark)) &&
             (postPending + static_cast<uint64_t>(m_pod.cfg.asioBufferFrames) <= static_cast<uint64_t>(st.targetFill)) &&
             (postFree >= static_cast<uint64_t>(m_pod.cfg.asioBufferFrames));
-        if (needNow || st.latencyChangedPending || st.tuningGenCheckPrefBuf) {
+        if (needNow || st.latencyChangedPending) {
             ShmStoreRelease32(&shm->Producer.ProducerFlags, st.baseProdFlags);
             continue;
         }

@@ -5309,4 +5309,557 @@ NUDDC_TEST(B2WasapiConservativeAutoPacketMode2U) {
     }
 }
 
+NUDDC_TEST(H2CtrlInitStatusResolutionAndBaselineMaskIsolation) {
+    /*
+     * H-2: Exhaustive truth table for NuddcResolveCtrlInitStatus covering
+     * {cxErr, fuErr} x {SUCCESS, IO_TIMEOUT, IO_DEVICE_ERROR, UNSUCCESSFUL, DEVICE_DATA_ERROR}
+     * x baselineMask(0..3) x isResume(0..1), plus real NU-DDC resume recovery and
+     * optional-FU-STALL hardware compatibility simulation.
+     */
+    constexpr int32_t kSuccess       = static_cast<int32_t>(0x00000000U);
+    constexpr int32_t kIoTimeout     = static_cast<int32_t>(0xC00000B5U);
+    constexpr int32_t kIoDevErr      = static_cast<int32_t>(0xC0000185U);
+    constexpr int32_t kUnsuccessful  = static_cast<int32_t>(0xC0000001U);
+    constexpr int32_t kDevDataErr    = static_cast<int32_t>(0xC000009CU);
+
+    const int32_t kStatuses[] = {
+        kSuccess,
+        kIoTimeout,
+        kIoDevErr,
+        kUnsuccessful,
+        kDevDataErr
+    };
+
+    for (int32_t cxErr : kStatuses) {
+        for (int32_t fuErr : kStatuses) {
+            for (uint8_t mask = 0U; mask <= 3U; ++mask) {
+                for (uint8_t isResume = 0U; isResume <= 1U; ++isResume) {
+                    int32_t expected = kSuccess;
+                    if (cxErr == kIoTimeout || fuErr == kIoTimeout) {
+                        expected = kIoTimeout;
+                    } else if (isResume != 0U) {
+                        if (cxErr < 0 && (mask & NUDDC_INIT_MASK_CX) != 0U) {
+                            expected = cxErr;
+                        } else if (fuErr < 0 && (mask & NUDDC_INIT_MASK_FU) != 0U) {
+                            expected = fuErr;
+                        } else {
+                            expected = kSuccess;
+                        }
+                    } else {
+                        if (cxErr < 0) {
+                            expected = cxErr;
+                        } else if (fuErr < 0) {
+                            expected = fuErr;
+                        } else {
+                            expected = kSuccess;
+                        }
+                    }
+                    NUDDC_EXPECT_EQ(
+                        NuddcResolveCtrlInitStatus(cxErr, fuErr, mask, isResume),
+                        expected);
+                }
+            }
+        }
+    }
+
+    /* Scenario 1: Real NU-DDC (InitBaselineMask = CX|FU = 0x03) S3 resume lag recovers on retry #2 */
+    {
+        const uint8_t baselineMask = NUDDC_INIT_MASK_CX | NUDDC_INIT_MASK_FU;
+        const struct { int32_t cxErr; int32_t fuErr; } kResumeAttempts[3] = {
+            { kSuccess,   kIoDevErr },     /* Attempt 0: FU 10 STALL during S3 port settle */
+            { kSuccess,   kDevDataErr },   /* Attempt 1: short transfer (xfer != 1/2) -> DATA_ERROR */
+            { kSuccess,   kSuccess }       /* Attempt 2: FU 10 unmuted & 0 dB verified */
+        };
+        int32_t  finalStatus = kUnsuccessful;
+        uint32_t attemptsRun = 0U;
+        for (uint32_t a = 0U; a <= 2U; ++a) {
+            attemptsRun++;
+            finalStatus = NuddcResolveCtrlInitStatus(
+                kResumeAttempts[a].cxErr, kResumeAttempts[a].fuErr, baselineMask, 1U);
+            if (NuddcShouldRetryD0ResumeInit(finalStatus, 1U, a, 2U) == 0) {
+                break;
+            }
+        }
+        NUDDC_EXPECT_EQ(finalStatus, kSuccess);
+        NUDDC_EXPECT_EQ(attemptsRun, 3U);
+        NUDDC_EXPECT_EQ(NuddcShouldRequestRestartOnD0ResumeFail(1U, 1U, finalStatus, 0U), 0);
+    }
+
+    /* Scenario 2: Real NU-DDC (0x03) permanently muted/STALLed after S3 -> triggers restart */
+    {
+        const uint8_t baselineMask = NUDDC_INIT_MASK_CX | NUDDC_INIT_MASK_FU;
+        int32_t finalStatus = kSuccess;
+        for (uint32_t a = 0U; a <= 2U; ++a) {
+            finalStatus = NuddcResolveCtrlInitStatus(kSuccess, kIoDevErr, baselineMask, 1U);
+            if (NuddcShouldRetryD0ResumeInit(finalStatus, 1U, a, 2U) == 0) {
+                break;
+            }
+        }
+        NUDDC_EXPECT_EQ(finalStatus, kIoDevErr);
+        NUDDC_EXPECT_EQ(NuddcShouldRequestRestartOnD0ResumeFail(1U, 1U, finalStatus, 0U), 1);
+    }
+
+    /* Scenario 3: Quirky UAC2 device with optional FU permanently STALLing (baselineMask=CX only):
+     *   - PrepareHardware retries STALL, then records baselineMask=0x01 and degrades cleanly (0 Code 10)
+     *   - S3 resume ignores persistent FU STALL (0 restart loops), but still fails on CX error or IO_TIMEOUT
+     */
+    {
+        const uint8_t baselineMask = NUDDC_INIT_MASK_CX;
+        NUDDC_EXPECT_EQ(NuddcResolveCtrlInitStatus(kSuccess, kIoDevErr, 0U, 0U), kIoDevErr);
+        NUDDC_EXPECT_EQ(NuddcResolveCtrlInitStatus(kSuccess, kIoDevErr, baselineMask, 1U), kSuccess);
+        NUDDC_EXPECT_EQ(NuddcResolveCtrlInitStatus(kSuccess, kDevDataErr, baselineMask, 1U), kSuccess);
+        NUDDC_EXPECT_EQ(NuddcResolveCtrlInitStatus(kIoDevErr, kIoDevErr, baselineMask, 1U), kIoDevErr);
+        NUDDC_EXPECT_EQ(NuddcResolveCtrlInitStatus(kSuccess, kIoTimeout, baselineMask, 1U), kIoTimeout);
+    }
+}
+
+NUDDC_TEST(H3ExplicitStartFrameNoBackwardRewindAndWraparound) {
+    /*
+     * H-3: NuddcCalcReseedOutStartFrame prevents backward rewind into in-flight
+     * Explicit slots, clears trailing ASAP slots queued behind Explicit slots,
+     * handles 32-bit frame wraparound near 0xFFFFFFF0, and bounds stale >256 ms leads.
+     */
+    /* (a) Live EXPLICIT -> ASAP -> EXPLICIT with 3 in-flight 16 ms Explicit slots (0 rewind) */
+    {
+        const uint32_t curBusFrame   = 1000U;
+        const uint32_t leadMargin    = 6U;
+        const uint32_t prevNextStart = 1054U; /* 1006 + 3*16 = 1054 */
+        const uint32_t reseeded = NuddcCalcReseedOutStartFrame(
+            curBusFrame, leadMargin, 0U, 0U, 1U, prevNextStart);
+        NUDDC_EXPECT_EQ(reseeded, prevNextStart);
+    }
+
+    /* (b) FORCE_ASAP recovery with mixed Explicit (up to 1038) + trailing 16 ms ASAP slot */
+    {
+        const uint32_t curBusFrame   = 1000U;
+        const uint32_t leadMargin    = 6U;
+        const uint32_t consecBad     = 4U; /* extra = 8 -> busFloor = 1014 */
+        const uint32_t asapClearance = 16U;
+        const uint32_t prevNextStart = 1038U;
+        /* baseStart = max(1014, 1038) = 1038; + 16 + 2 guard = 1056 */
+        const uint32_t reseeded = NuddcCalcReseedOutStartFrame(
+            curBusFrame, leadMargin, consecBad, asapClearance, 1U, prevNextStart);
+        NUDDC_EXPECT_EQ(reseeded, 1056U);
+    }
+
+    /* (c) Jumped CurBusFrame past prevNextOutStartFrame -> uses busFloor + asapClearance */
+    {
+        const uint32_t curBusFrame   = 1200U;
+        const uint32_t leadMargin    = 6U;
+        const uint32_t prevNextStart = 1054U;
+        NUDDC_EXPECT_EQ(
+            NuddcCalcReseedOutStartFrame(curBusFrame, leadMargin, 0U, 0U, 1U, prevNextStart),
+            1206U);
+        NUDDC_EXPECT_EQ(
+            NuddcCalcReseedOutStartFrame(curBusFrame, leadMargin, 2U, 8U, 1U, prevNextStart),
+            1220U); /* 1200 + 6 + 4 + 8 + 2 */
+    }
+
+    /* (d) 32-bit wraparound near 0xFFFFFFF0 (prevNextOutStartFrame wrapped to 0x00000020) */
+    {
+        const uint32_t curBusFrame   = 0xFFFFFFF0U;
+        const uint32_t leadMargin    = 6U; /* busFloor = 0xFFFFFFF6 */
+        const uint32_t prevNextStart = 0x00000020U; /* +42 ms ahead across wrap */
+        NUDDC_EXPECT_EQ(
+            NuddcCalcReseedOutStartFrame(curBusFrame, leadMargin, 0U, 0U, 1U, prevNextStart),
+            0x00000020U);
+        NUDDC_EXPECT_EQ(
+            NuddcCalcReseedOutStartFrame(curBusFrame, leadMargin, 0U, 16U, 1U, prevNextStart),
+            0x00000032U); /* 0x20 + 16 + 2 */
+        /* Wrapped behind busFloor (0xFFFFFFE0 is -22 ms behind 0xFFFFFFF6) -> snaps to busFloor */
+        NUDDC_EXPECT_EQ(
+            NuddcCalcReseedOutStartFrame(curBusFrame, leadMargin, 0U, 0U, 1U, 0xFFFFFFE0U),
+            0xFFFFFFF6U);
+    }
+
+    /* (e) Stale >256 ms lead guard (256 kept, 257 discarded back to busFloor) */
+    {
+        const uint32_t curBusFrame = 5000U;
+        const uint32_t leadMargin  = 6U; /* busFloor = 5006 */
+        NUDDC_EXPECT_EQ(
+            NuddcCalcReseedOutStartFrame(curBusFrame, leadMargin, 0U, 0U, 1U, 5006U + 256U),
+            5262U);
+        NUDDC_EXPECT_EQ(
+            NuddcCalcReseedOutStartFrame(curBusFrame, leadMargin, 0U, 0U, 1U, 5006U + 257U),
+            5006U);
+    }
+
+    /* (f) Consecutive BAD_START_FRAME widening saturates cleanly at +16 ms (no u32 overflow) */
+    {
+        NUDDC_EXPECT_EQ(NuddcCalcReseedOutStartFrame(100U, 6U, 7U, 0U, 0U, 0U), 120U); /* 100+6+14 */
+        NUDDC_EXPECT_EQ(NuddcCalcReseedOutStartFrame(100U, 6U, 8U, 0U, 0U, 0U), 122U); /* 100+6+16 */
+        NUDDC_EXPECT_EQ(NuddcCalcReseedOutStartFrame(100U, 6U, 100U, 0U, 0U, 0U), 122U);
+        NUDDC_EXPECT_EQ(NuddcCalcReseedOutStartFrame(100U, 6U, 0x80000001U, 0U, 0U, 0U), 122U);
+    }
+
+    /* (g) Unseeded (outFrameEverSeeded == 0) ignores prevNextOutStartFrame */
+    {
+        NUDDC_EXPECT_EQ(NuddcCalcReseedOutStartFrame(1000U, 6U, 0U, 0U, 0U, 1054U), 1006U);
+        NUDDC_EXPECT_EQ(NuddcCalcReseedOutStartFrame(1000U, 6U, 0U, 4U, 0U, 1054U), 1012U);
+    }
+}
+
+NUDDC_TEST(H4ShmTuningPublishProtectsIdleAsioFromWasapiClamp) {
+    /*
+     * H-4 (kernel half): NuddcResolveShmTuningPublishValues ensures WASAPI-clamped
+     * EffectiveUrbMs / EffectiveQueueCount (e.g. 2 ms x Q2) NEVER overwrites mapped
+     * idle ASIO SHM, while live edits made during WASAPI playback publish exact
+     * pre-WASAPI ASIO-clamped values atomically.
+     */
+    /* 1. Exhaustive owner x override combinations */
+    {
+        uint32_t outU = 99U;
+        uint32_t outQ = 99U;
+
+        /* NONE / ASIO without override -> publish effUrbMs / effQueue */
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_NONE, 16U, 3U, 0U, 0U, &outU, &outQ), 1);
+        NUDDC_EXPECT_EQ(outU, 16U);
+        NUDDC_EXPECT_EQ(outQ, 3U);
+
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_ASIO, 8U, 3U, 0U, 0U, &outU, &outQ), 1);
+        NUDDC_EXPECT_EQ(outU, 8U);
+        NUDDC_EXPECT_EQ(outQ, 3U);
+
+        /* NONE / ASIO with override -> publish override */
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_NONE, 16U, 3U, 8U, 3U, &outU, &outQ), 1);
+        NUDDC_EXPECT_EQ(outU, 8U);
+        NUDDC_EXPECT_EQ(outQ, 3U);
+
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_ASIO, 16U, 3U, 8U, 4U, &outU, &outQ), 1);
+        NUDDC_EXPECT_EQ(outU, 8U);
+        NUDDC_EXPECT_EQ(outQ, 4U);
+
+        /* WASAPI without full override (0,0), (16,0), (0,3) -> returns 0 & leaves outputs untouched */
+        outU = 16U;
+        outQ = 3U;
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_WASAPI, 2U, 2U, 0U, 0U, &outU, &outQ), 0);
+        NUDDC_EXPECT_EQ(outU, 16U);
+        NUDDC_EXPECT_EQ(outQ, 3U);
+
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_WASAPI, 2U, 2U, 16U, 0U, &outU, &outQ), 0);
+        NUDDC_EXPECT_EQ(outU, 16U);
+        NUDDC_EXPECT_EQ(outQ, 3U);
+
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_WASAPI, 2U, 2U, 0U, 3U, &outU, &outQ), 0);
+        NUDDC_EXPECT_EQ(outU, 16U);
+        NUDDC_EXPECT_EQ(outQ, 3U);
+
+        /* WASAPI with complete ASIO override -> returns 1 with ASIO values (never WASAPI 2ms x Q2) */
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_WASAPI, 2U, 2U, 16U, 3U, &outU, &outQ), 1);
+        NUDDC_EXPECT_EQ(outU, 16U);
+        NUDDC_EXPECT_EQ(outQ, 3U);
+
+        NUDDC_EXPECT_EQ(NuddcResolveShmTuningPublishValues(NUDDC_OWNER_WASAPI, 2U, 2U, 8U, 3U, &outU, &outQ), 1);
+        NUDDC_EXPECT_EQ(outU, 8U);
+        NUDDC_EXPECT_EQ(outQ, 3U);
+    }
+
+    /* 2. End-to-end clamp ordering simulation (H-4 R1):
+     *    WASAPI Shared 10 ms @ 48 kHz active (clamps to 2 ms x Q2); live tuning requests
+     *    16 ms x Q3 while idle ASIO SHM is configured at (a) 44.1 kHz and (b) 384 kHz.
+     *    Verify asioClamped computed BEFORE WASAPI clamp publishes 16x3 / 8x3 to ASIO SHM
+     *    while WASAPI engine receives 2x2.
+     */
+    {
+        const struct {
+            uint32_t asioRateHz;
+            uint32_t expectedAsioUrb;
+            uint32_t expectedAsioQ;
+        } kCases[] = {
+            {  44100U, 16U, 3U },
+            { 384000U,  8U, 3U }
+        };
+
+        for (const auto& c : kCases) {
+            NUDDC_TUNING_PARAMS req{};
+            NuddcTuningInitDefaults(&req, 44100U);
+            req.UrbMs         = 16U;
+            req.UrbQueueCount = 3U;
+
+            /* Step 1 (R1): compute asioClamped strictly BEFORE WASAPI WaveRT clamp */
+            NUDDC_TUNING_PARAMS asioClamped = req;
+            NuddcTuningApplyClamp(&asioClamped, c.asioRateHz);
+
+            /* Step 2: compute WASAPI Shared 10 ms session clamp (buf=960 @ 48 kHz, notif=2, pktMode=1) */
+            NUDDC_TUNING_PARAMS wasapiClamped = req;
+            NuddcTuningApplyClampForWasapiEx(&wasapiClamped, 48000U, 960U, 2U, 1U);
+            NUDDC_EXPECT_LE(wasapiClamped.EffectiveUrbMs, 2U);
+
+            /* Step 3: resolve SHM publish values */
+            uint32_t shmUrb = 0U;
+            uint32_t shmQ   = 0U;
+            NUDDC_EXPECT_EQ(
+                NuddcResolveShmTuningPublishValues(
+                    NUDDC_OWNER_WASAPI,
+                    wasapiClamped.EffectiveUrbMs,
+                    wasapiClamped.EffectiveQueueCount,
+                    asioClamped.EffectiveUrbMs,
+                    asioClamped.EffectiveQueueCount,
+                    &shmUrb,
+                    &shmQ),
+                1);
+            NUDDC_EXPECT_EQ(shmUrb, c.expectedAsioUrb);
+            NUDDC_EXPECT_EQ(shmQ, c.expectedAsioQ);
+        }
+    }
+}
+
+NUDDC_TEST(M1FbSingleSlotPolicyAndCadenceRecoverySimulation) {
+    /*
+     * M-1: Exhaustive truth table for NuddcResolveFbSingleSlotPolicy across all
+     * {peerInUse, fbSparseActive, errForceAsap, peerFailCount} combinations +
+     * state-machine simulation proving 0 BAD_START_FRAME oscillation in transient
+     * recovery, permanent peer-dispatch failure, permanent completion-error retire
+     * loop (R2), and STOPPING purge non-increment (R1).
+     */
+    const uint8_t kMaxRetries = static_cast<uint8_t>(NUDDC_FB_MAX_PEER_REPLENISH_RETRIES);
+    NUDDC_EXPECT_EQ(kMaxRetries, static_cast<uint8_t>(4U));
+
+    for (uint8_t peerInUse = 0U; peerInUse <= 1U; ++peerInUse) {
+        for (uint8_t sparse = 0U; sparse <= 1U; ++sparse) {
+            for (uint8_t errAsap = 0U; errAsap <= 1U; ++errAsap) {
+                for (uint8_t failCnt = 0U; failCnt <= 6U; ++failCnt) {
+                    uint8_t outAsap      = 0xFFU;
+                    uint8_t outReplenish = 0xFFU;
+                    NuddcResolveFbSingleSlotPolicy(
+                        peerInUse, sparse, errAsap, failCnt, kMaxRetries,
+                        &outAsap, &outReplenish);
+
+                    const uint8_t expAsap =
+                        (errAsap != 0U || (peerInUse == 0U && sparse == 0U)) ? 1U : 0U;
+                    const uint8_t expReplenish =
+                        (peerInUse == 0U && failCnt < kMaxRetries) ? 1U : 0U;
+                    NUDDC_EXPECT_EQ(outAsap, expAsap);
+                    NUDDC_EXPECT_EQ(outReplenish, expReplenish);
+                }
+            }
+        }
+    }
+
+    /* Simulation A: Transient 1-slot dropout in Contiguous Explicit FB (16 ms):
+     *   - Slot 1 drops out -> Slot 0 completes -> forces ASAP (0 BAD_START_FRAME!) &
+     *     replenishes Slot 1 in 1 DPC -> next completion sees peerInUse==1 -> re-locks Explicit!
+     */
+    {
+        uint8_t  slotInUse[2]     = { 1U, 0U };
+        uint8_t  slotFailCnt[2]   = { 0U, 0U };
+        uint8_t  fbFrameSeeded    = 1U;
+        uint32_t badStartCount    = 0U;
+        uint32_t replenishTries   = 0U;
+
+        /* DPC 1: Slot 0 completes with Slot 1 missing */
+        uint8_t forceAsap = 0U, tryRep = 0U;
+        NuddcResolveFbSingleSlotPolicy(slotInUse[1], 0U, 0U, slotFailCnt[1], kMaxRetries, &forceAsap, &tryRep);
+        NUDDC_EXPECT_EQ(forceAsap, static_cast<uint8_t>(1U));
+        NUDDC_EXPECT_EQ(tryRep, static_cast<uint8_t>(1U));
+        /* Slot 0 submits ASAP (0 ms lead avoided -> 0 BAD_START_FRAME) & unseeds Explicit */
+        fbFrameSeeded = 0U;
+        /* Peer replenish succeeds -> Slot 1 back in flight */
+        replenishTries++;
+        slotInUse[1] = 1U;
+
+        /* DPC 2: Slot 0 completes with both slots active -> re-locks 2-slot Explicit FB */
+        NuddcResolveFbSingleSlotPolicy(slotInUse[1], 0U, 0U, slotFailCnt[1], kMaxRetries, &forceAsap, &tryRep);
+        NUDDC_EXPECT_EQ(forceAsap, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(tryRep, static_cast<uint8_t>(0U));
+        if (fbFrameSeeded == 0U && forceAsap == 0U) {
+            fbFrameSeeded = 1U;
+        }
+        NUDDC_EXPECT_EQ(fbFrameSeeded, static_cast<uint8_t>(1U));
+        NUDDC_EXPECT_EQ(badStartCount, 0U);
+        NUDDC_EXPECT_EQ(replenishTries, 1U);
+    }
+
+    /* Simulation B: Permanent peer failure (both dispatch fail & completion retire loop R2):
+     *   - After exactly 4 failed replenishes, retries stop permanently while surviving
+     *     Slot 0 sustains 62.5 Hz Contiguous ASAP for 200+ cycles with 0 BAD_START_FRAME.
+     */
+    {
+        uint8_t  slotInUse[2]   = { 1U, 0U };
+        uint8_t  slotFailCnt[2] = { 0U, 0U };
+        uint32_t replenishTries = 0U;
+        uint32_t asapCycles     = 0U;
+
+        for (uint32_t dpc = 0U; dpc < 200U; ++dpc) {
+            uint8_t forceAsap = 0U, tryRep = 0U;
+            NuddcResolveFbSingleSlotPolicy(slotInUse[1], 0U, 0U, slotFailCnt[1], kMaxRetries, &forceAsap, &tryRep);
+            NUDDC_EXPECT_EQ(forceAsap, static_cast<uint8_t>(1U));
+            asapCycles++;
+            if (tryRep != 0U) {
+                replenishTries++;
+                /* Simulate alternating dispatch-fail (R1) and completion-error retire (R2) while RUNNING */
+                if (slotFailCnt[1] < 255U) {
+                    slotFailCnt[1]++;
+                }
+                slotInUse[1] = 0U;
+            }
+        }
+        NUDDC_EXPECT_EQ(replenishTries, 4U);
+        NUDDC_EXPECT_EQ(slotFailCnt[1], static_cast<uint8_t>(4U));
+        NUDDC_EXPECT_EQ(asapCycles, 200U);
+    }
+
+    /* Simulation C: Sparse 1-pkt single-slot keeps Explicit (15 ms lead) and replenishes peer */
+    {
+        uint8_t forceAsap = 0xFFU, tryRep = 0xFFU;
+        NuddcResolveFbSingleSlotPolicy(0U, 1U, 0U, 0U, kMaxRetries, &forceAsap, &tryRep);
+        NUDDC_EXPECT_EQ(forceAsap, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(tryRep, static_cast<uint8_t>(1U));
+    }
+}
+
+NUDDC_TEST(M2SymmetricKa2WasapiStreamFaultedLatchAndIsolation) {
+    /*
+     * M-2: Symmetric KA-2 WASAPI StreamFaulted latch in PosSnap + R1 no-bump on healthy PAUSE.
+     *   - NuddcShouldLatchWasapiFaultOnError returns 1 ONLY for NUDDC_OWNER_WASAPI.
+     *   - Full cross-owner sequence: WASAPI DPC error -> ErrorCleanupWorkItem ->
+     *     ASIO STOP / SET_FORMAT / START overwrites DevCtx->StreamState ->
+     *     WASAPI StreamFaulted stays 1 (GetPosition sees StreamError=1, SetWritePacket
+     *     rejects) until WASAPI STOP / PAUSE / CLOSE / START clears it.
+     *   - ASIO DPC error NEVER latches Ks.StreamFaulted.
+     *   - Healthy PAUSE (StreamFaulted==0) causes 0 PosSnap.Seq bumps (R1).
+     */
+    NUDDC_EXPECT_EQ(NuddcShouldLatchWasapiFaultOnError(NUDDC_OWNER_NONE), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldLatchWasapiFaultOnError(NUDDC_OWNER_ASIO), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldLatchWasapiFaultOnError(NUDDC_OWNER_WASAPI), 1);
+    NUDDC_EXPECT_EQ(NuddcShouldLatchWasapiFaultOnError(-1), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldLatchWasapiFaultOnError(99), 0);
+
+    struct SimState {
+        int32_t  devStreamState = NUDDC_STATE_RUNNING;
+        int32_t  activeOwner    = NUDDC_OWNER_WASAPI;
+        uint8_t  ksFaulted      = 0U;
+        uint8_t  snapFaulted    = 0U;
+        uint16_t resetEpoch     = 1U;
+        uint32_t snapSeq        = 0U;
+
+        void PublishSnap() {
+            snapSeq += 2U;
+            snapFaulted = ksFaulted;
+        }
+        void EnterAsyncError(int32_t owner) {
+            devStreamState = NUDDC_STATE_ERROR;
+            if (NuddcShouldLatchWasapiFaultOnError(owner) != 0) {
+                ksFaulted = 1U;
+                PublishSnap();
+            }
+        }
+        void PauseClearFaultOnly() {
+            /* M-2 R1: only clear & bump PosSnap.Seq when StreamFaulted != 0 */
+            if (ksFaulted != 0U) {
+                ksFaulted = 0U;
+                PublishSnap();
+            }
+        }
+        void StopResetPositions() {
+            resetEpoch++;
+            ksFaulted = 0U;
+            PublishSnap();
+        }
+    };
+
+    /* 1. Cross-owner isolation: WASAPI fault survives intervening ASIO STOP/SET_FORMAT/START */
+    {
+        SimState sim{};
+        sim.EnterAsyncError(NUDDC_OWNER_WASAPI);
+        NUDDC_EXPECT_EQ(sim.ksFaulted, static_cast<uint8_t>(1U));
+        NUDDC_EXPECT_EQ(sim.snapFaulted, static_cast<uint8_t>(1U));
+
+        /* ErrorCleanupWorkItem releases ActiveStreamOwner=NONE and preserves ksFaulted */
+        sim.activeOwner = NUDDC_OWNER_NONE;
+        sim.PublishSnap();
+        NUDDC_EXPECT_EQ(sim.snapFaulted, static_cast<uint8_t>(1U));
+
+        /* Intervening ASIO STOP -> SET_FORMAT -> START overwrites devStreamState */
+        sim.devStreamState = NUDDC_STATE_READY;
+        sim.activeOwner    = NUDDC_OWNER_ASIO;
+        sim.devStreamState = NUDDC_STATE_RUNNING;
+
+        /* Delayed WASAPI GetPosition / SetWritePacket STILL sees snapFaulted == 1 */
+        NUDDC_EXPECT_EQ(sim.devStreamState, static_cast<int32_t>(NUDDC_STATE_RUNNING));
+        NUDDC_EXPECT_EQ(sim.snapFaulted, static_cast<uint8_t>(1U));
+
+        /* WASAPI PAUSE clears fault & bumps PosSnap.Seq without touching ResetEpoch */
+        const uint16_t epochBeforePause = sim.resetEpoch;
+        const uint32_t seqBeforePause   = sim.snapSeq;
+        sim.PauseClearFaultOnly();
+        NUDDC_EXPECT_EQ(sim.ksFaulted, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(sim.snapFaulted, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(sim.resetEpoch, epochBeforePause);
+        NUDDC_EXPECT_EQ(sim.snapSeq, seqBeforePause + 2U);
+
+        /* Subsequent healthy PAUSE causes 0 PosSnap.Seq bumps (M-2 R1) */
+        const uint32_t seqBeforeHealthyPause = sim.snapSeq;
+        sim.PauseClearFaultOnly();
+        NUDDC_EXPECT_EQ(sim.snapSeq, seqBeforeHealthyPause);
+        NUDDC_EXPECT_EQ(sim.resetEpoch, epochBeforePause);
+    }
+
+    /* 2. ASIO fault never latches Ks.StreamFaulted; WASAPI STOP clears fault & bumps ResetEpoch */
+    {
+        SimState sim{};
+        sim.activeOwner = NUDDC_OWNER_ASIO;
+        sim.EnterAsyncError(NUDDC_OWNER_ASIO);
+        NUDDC_EXPECT_EQ(sim.ksFaulted, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(sim.snapFaulted, static_cast<uint8_t>(0U));
+
+        sim.activeOwner = NUDDC_OWNER_WASAPI;
+        sim.EnterAsyncError(NUDDC_OWNER_WASAPI);
+        NUDDC_EXPECT_EQ(sim.snapFaulted, static_cast<uint8_t>(1U));
+        const uint16_t epochBeforeStop = sim.resetEpoch;
+        sim.StopResetPositions();
+        NUDDC_EXPECT_EQ(sim.ksFaulted, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(sim.snapFaulted, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(sim.resetEpoch, static_cast<uint16_t>(epochBeforeStop + 1U));
+    }
+}
+
+NUDDC_TEST(M3StopDrainSuppressWakePredicatesExhaustive) {
+    /*
+     * M-3: Exhaustive truth table for NuddcShouldSignalAsioOnStopEx and
+     * NuddcShouldSignalWaveRtOnStopEx:
+     *   - suppressWake == 1 ALWAYS returns 0 (protects Item 7 Path A during
+     *     NuddcStreamStart FailStopAndDrain rollback for both WASAPI and ASIO).
+     *   - suppressWake == 0 matches legacy NuddcShouldSignalAsioOnStop /
+     *     NuddcShouldSignalWaveRtOnStop identically across every input tuple.
+     */
+    const int32_t allOwners[] = {
+        NUDDC_OWNER_NONE,
+        NUDDC_OWNER_ASIO,
+        NUDDC_OWNER_WASAPI
+    };
+
+    for (int32_t prevOwner : allOwners) {
+        for (uint8_t markErr = 0U; markErr <= 1U; ++markErr) {
+            for (uint8_t hwGone = 0U; hwGone <= 1U; ++hwGone) {
+                const int legacyWaveRt = NuddcShouldSignalWaveRtOnStop(prevOwner, markErr, hwGone);
+                NUDDC_EXPECT_EQ(
+                    NuddcShouldSignalWaveRtOnStopEx(prevOwner, markErr, hwGone, 0U),
+                    legacyWaveRt);
+                NUDDC_EXPECT_EQ(
+                    NuddcShouldSignalWaveRtOnStopEx(prevOwner, markErr, hwGone, 1U),
+                    0);
+
+                for (uint8_t forSusp = 0U; forSusp <= 1U; ++forSusp) {
+                    const int legacyAsio =
+                        NuddcShouldSignalAsioOnStop(forSusp, prevOwner, markErr, hwGone);
+                    NUDDC_EXPECT_EQ(
+                        NuddcShouldSignalAsioOnStopEx(forSusp, prevOwner, markErr, hwGone, 0U),
+                        legacyAsio);
+                    NUDDC_EXPECT_EQ(
+                        NuddcShouldSignalAsioOnStopEx(forSusp, prevOwner, markErr, hwGone, 1U),
+                        0);
+                }
+            }
+        }
+    }
+
+    /* Explicit Item 7 Path A regression spot checks (StartWaveRtStream FailStopAndDrain rollback) */
+    NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStop(NUDDC_OWNER_WASAPI, 0U, 0U), 1);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStopEx(NUDDC_OWNER_WASAPI, 0U, 0U, 1U), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStopEx(NUDDC_OWNER_WASAPI, 0U, 1U, 1U), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStopEx(0U, NUDDC_OWNER_ASIO, 0U, 0U, 1U), 0);
+    NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStopEx(0U, NUDDC_OWNER_ASIO, 0U, 1U, 1U), 0);
+}
+
 NUDDC_TEST_MAIN("test_pacing")

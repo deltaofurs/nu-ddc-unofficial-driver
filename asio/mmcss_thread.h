@@ -1045,7 +1045,6 @@ struct MmcssThreadConfig {
     using AsioMessageFn      = decltype(ASIOCallbacks::asioMessage);
     using UnexpectedStopFn   = void(*)(void* ctx, AsioMessageFn asioMessage) noexcept;
     using LatenciesChangedFn = void(*)(void* ctx, AsioMessageFn asioMessage) noexcept;
-    using PrefBufCheckFn     = bool(*)(void* ctx) noexcept;
     using WorkerExitFinalFn  = void(*)(void* ctx) noexcept;
 
     // Hot-read steady-state fields packed strictly inside CL0 (<= 64 B on both x64 and x86):
@@ -1076,16 +1075,12 @@ struct MmcssThreadConfig {
     //   m_running was true; MUST dispatch kAsioResetRequest asynchronously and return immediately.
     // - onLatenciesChanged: invoked after live tuning alters effective URB/Queue/Batch latency
     //   when notifyLatenciesChanged is true; MUST dispatch kAsioLatenciesChanged asynchronously.
-    // - onCheckPrefBufChange: invoked when ActiveTuningGen bumps or periodically (~1 Hz) after
-    //   refill completes so HKCU PreferredBufferFrames updates can trigger async kAsioResetRequest.
     // - onWorkerExitFinal: invoked at the very end of ThreadEntryProc AFTER m_workerThreadId
     //   is cleared to 0 and AFTER every member access (safe point for deferred owner destroy).
     UnexpectedStopFn   onUnexpectedKernelStop;
     void*              unexpectedStopCtx;
     LatenciesChangedFn onLatenciesChanged;
     void*              latenciesChangedCtx;
-    PrefBufCheckFn     onCheckPrefBufChange;
-    void*              prefBufCheckCtx;
     WorkerExitFinalFn  onWorkerExitFinal;
     void*              workerExitCtx;
     // Optional owner-owned running flag published to true right BEFORE ResumeThread()
@@ -1172,7 +1167,7 @@ public:
     void ResetPositionTracking() noexcept;
 
     struct RunLoopLiveState {
-        // Hot steady-state fields packed into the first 64B cache line (61B total).
+        // Hot steady-state fields packed into the first 64B cache line (42B total).
         uint32_t lastTuningGen;
         uint32_t targetFill;
         uint32_t lowWaterMark;
@@ -1181,14 +1176,10 @@ public:
         uint32_t currentAppliedCpu;
         uint64_t speedBits;
         uint64_t sampleRateBits;
-        uint64_t nextPrefBufPollBlock;
         bool     latencyChangedPending;
-        bool     tuningGenCheckPrefBuf;
-        bool     hasPrefBufCheck;
         bool     callTimeInfo;
 
-        // Cold live-tuning / polling state (only touched on ActiveTuningGen bump or 1 Hz poll).
-        uint32_t prefBufPollBlockStride;
+        // Cold live-tuning state (only touched on ActiveTuningGen bump).
         uint32_t defaultQueueCount;
         uint32_t lastPackedAsioMode;
         uint32_t lastActiveUrbMs;
@@ -1198,7 +1189,6 @@ public:
         uint32_t lastNotifyThreshold;
         uint32_t blockMs;
         uint32_t baseProdFlags;
-        uint64_t lastPrefBufPollTick;
     };
 
     static_assert(std::is_trivial_v<RunLoopLiveState>,

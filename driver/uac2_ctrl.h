@@ -39,8 +39,10 @@ NuddcCtrlClearActivePipes(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-NuddcCtrlInitDevice(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+NuddcCtrlInitDeviceWithRetry(
+    _In_      PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_      BOOLEAN IsResume,
+    _Out_opt_ PBOOLEAN OutAborted
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)

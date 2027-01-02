@@ -109,7 +109,6 @@ struct LiveHostFixture {
     std::atomic<uint64_t> observedThreadAffinityMask{0ULL};
     std::atomic<uint32_t> latenciesChangedReceived{0};
     std::atomic<bool> sawOnWorkerThreadInLatenciesChanged{false};
-    std::atomic<uint32_t> prefBufChecksFired{0};
 };
 
 LiveHostFixture* g_liveFixture = nullptr;
@@ -230,14 +229,6 @@ ASIOInt32 MockAsioMessage(ASIOInt32 selector, ASIOInt32 value, void* /*message*/
         return 1;
     }
     return 0;
-}
-
-bool MockPrefBufCheck(void* ctx) noexcept {
-    auto* fx = static_cast<LiveHostFixture*>(ctx);
-    if (fx != nullptr) {
-        fx->prefBufChecksFired.fetch_add(1U, std::memory_order_release);
-    }
-    return false;
 }
 
 void FillHostBlock(LiveHostFixture* fx, int32_t bufIdx) {
@@ -3203,7 +3194,8 @@ NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufRe
 
     /* 2. Live URB/Queue/Batch changes emit async kAsioLatenciesChanged off worker thread
           ONLY when notifyLatenciesChanged == true and effective latency actually changed,
-          and ActiveTuningGen bump triggers onCheckPrefBufChange promptly. */
+          and MmcssAudioThread::RunLoop() performs 0 RT registry/prefBuf work across
+          ActiveTuningGen bumps and steady playback (H-1). */
     {
         TestShm shm;
         NUDDC_ASSERT_TRUE(shm.raw != nullptr);
@@ -3246,8 +3238,6 @@ NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufRe
         cfg.callbacks.bufferSwitch   = &MockBufferSwitch;
         cfg.callbacks.asioMessage    = &MockAsioMessage;
         cfg.notifyLatenciesChanged   = true;
-        cfg.onCheckPrefBufChange     = &MockPrefBufCheck;
-        cfg.prefBufCheckCtx          = &fx;
 
         NUDDC_ASSERT_TRUE(worker.Start(cfg));
 
@@ -3259,20 +3249,14 @@ NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufRe
         }
         NUDDC_EXPECT_EQ(fx.latenciesChangedReceived.load(std::memory_order_acquire), 0U);
 
-        /* (a) SIMD-only change (SSE2 -> NOSIMD): MUST trigger prefBuf check, MUST NOT fire kAsioLatenciesChanged */
-        const uint32_t prefBeforeSimd = fx.prefBufChecksFired.load(std::memory_order_acquire);
+        /* (a) SIMD-only change (SSE2 -> NOSIMD): MUST NOT fire kAsioLatenciesChanged or kAsioResetRequest */
         ShmStoreRelease32(&shm.hdr->Consumer.RequestedSimdMode,
                           NUDDC_SHM_PACK_ASIO_MODE(NUDDC_SIMD_NOSIMD, NUDDC_ASIO_BATCH_1X));
         ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 2U);
         SetEvent(hNotify);
-        const uint64_t tSimd = GetTickCount64();
-        while (fx.prefBufChecksFired.load(std::memory_order_acquire) <= prefBeforeSimd &&
-               (GetTickCount64() - tSimd) < 2000ULL) {
-            Sleep(1U);
-        }
-        NUDDC_EXPECT_GE(fx.prefBufChecksFired.load(std::memory_order_acquire), prefBeforeSimd + 1U);
         Sleep(25U);
         NUDDC_EXPECT_EQ(fx.latenciesChangedReceived.load(std::memory_order_acquire), 0U);
+        NUDDC_EXPECT_EQ(fx.resetRequestsReceived.load(std::memory_order_acquire), 0U);
 
         /* (b) Live URB 4 -> 16 ms & Queue 3 -> 6: MUST fire async kAsioLatenciesChanged off worker thread */
         ShmStoreRelease32(&shm.hdr->Consumer.ActiveUrbMs, 16U);
@@ -3299,6 +3283,29 @@ NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufRe
         }
         NUDDC_EXPECT_EQ(fx.latenciesChangedReceived.load(std::memory_order_acquire), 2U);
         NUDDC_EXPECT_FALSE(fx.sawOnWorkerThreadInLatenciesChanged.load(std::memory_order_acquire));
+
+        /* (c2) H-1: Steady playback >= 1.5 s with ActiveTuningGen bumps stays 100% free of
+                RT registry/prefBuf polling (0 spurious reset/latency notifications). */
+        uint32_t gen = 5U;
+        const uint64_t tSteady0 = GetTickCount64();
+        while ((GetTickCount64() - tSteady0) < 1550ULL) {
+            const uint64_t w = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
+            ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, w);
+            ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, w);
+            if ((gen % 2U) == 1U) {
+                ShmStoreRelease32(&shm.hdr->Consumer.RequestedSimdMode,
+                                  NUDDC_SHM_PACK_ASIO_MODE(NUDDC_SIMD_SSE2_NT, NUDDC_ASIO_BATCH_4X));
+            } else {
+                ShmStoreRelease32(&shm.hdr->Consumer.RequestedSimdMode,
+                                  NUDDC_SHM_PACK_ASIO_MODE(NUDDC_SIMD_NOSIMD, NUDDC_ASIO_BATCH_4X));
+            }
+            ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, gen++);
+            SetEvent(hNotify);
+            Sleep(50U);
+        }
+        NUDDC_EXPECT_EQ(fx.latenciesChangedReceived.load(std::memory_order_acquire), 2U);
+        NUDDC_EXPECT_EQ(fx.resetRequestsReceived.load(std::memory_order_acquire), 0U);
+        NUDDC_EXPECT_TRUE(ShmLoadAcquire64(&shm.hdr->Producer.ProducerBlocksDone) > 10ULL);
         worker.Stop();
 
         /* (d) When notifyLatenciesChanged == false, live URB/Queue/Batch changes emit 0 notifications */
@@ -3308,14 +3315,13 @@ NUDDC_TEST(PublicV120Fixes_M4QuotaFallback_M5LatenciesChanged_M6RateAndPrefBufRe
         ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, 0ULL);
         ShmStoreRelease32(&shm.hdr->Consumer.ActiveUrbMs, 4U);
         ShmStoreRelease32(&shm.hdr->Consumer.ActiveQueueCount, 3U);
-        ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 5U);
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, gen++);
         cfg.notifyLatenciesChanged = false;
-        cfg.onCheckPrefBufChange   = nullptr;
         NUDDC_ASSERT_TRUE(worker.Start(cfg));
         Sleep(20U);
         ShmStoreRelease32(&shm.hdr->Consumer.ActiveUrbMs, 16U);
         ShmStoreRelease32(&shm.hdr->Consumer.ActiveQueueCount, 6U);
-        ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, 6U);
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, gen++);
         SetEvent(hNotify);
         Sleep(40U);
         NUDDC_EXPECT_EQ(fx.latenciesChangedReceived.load(std::memory_order_acquire), 0U);
@@ -6524,6 +6530,759 @@ NUDDC_TEST(R5_A1_GetSamplePositionMonotonicDuringStopWorkerJoin) {
     }
 
     g_r5a1Harness = nullptr;
+}
+
+NUDDC_TEST(H1_ColdRegNotifyWatcherAndDekkerHandoff) {
+    /*
+     * H-1 regression (isolated HKCU test subkey):
+     *   1. Fresh/absent subkey is created via RegCreateKeyExW, hArmedEvent signals promptly (R1),
+     *      thread runs at THREAD_PRIORITY_BELOW_NORMAL (R2), and stays at 0 idle wakeups (R3).
+     *   2. Writing PreferredBufferFrames wakes RegNotifyChangeKeyValue immediately (< 500 ms).
+     *   3. Pre-start HKCU edit is caught immediately by R4 arm-before-check before hArmedEvent.
+     *   4. Cancel event terminates pure-playback watcher cleanly with 0 leaked handles.
+     *   5. R5 Dekker handoff:
+     *      - Panel exit + grace expiry while playbackWatchActive==true clears panelProcessActive
+     *        and transitions seamlessly into INFINITE playback wait (catches subsequent HKCU edit).
+     *      - Panel exit + grace expiry while playbackWatchActive==false clears panelProcessActive
+     *        and exits autonomously.
+     *      - Early break on checkChange()==true while panel handle is open still clears panelProcessActive.
+     */
+    wchar_t subKey[128]{};
+    const unsigned long pid  = static_cast<unsigned long>(GetCurrentProcessId());
+    const unsigned long tick = static_cast<unsigned long>(GetTickCount64() & 0xFFFFFFFFULL);
+    swprintf_s(subKey, _countof(subKey),
+               L"Software\\NuddcUnofficial\\_Test_H1_RegWatch_%lu_%lu", pid, tick);
+
+    struct SubKeyGuard {
+        const wchar_t* path;
+        ~SubKeyGuard() {
+            (void)RegDeleteTreeW(HKEY_CURRENT_USER, path);
+        }
+    } cleanup{subKey};
+
+    (void)RegDeleteTreeW(HKEY_CURRENT_USER, subKey);
+
+    auto readTestPrefBuf = [&]() -> uint32_t {
+        DWORD val = NUDDC_PREF_BUF_AUTO;
+        DWORD cb  = sizeof(val);
+        const LSTATUS st = RegGetValueW(HKEY_CURRENT_USER, subKey, L"PreferredBufferFrames",
+                                        RRF_RT_REG_DWORD, nullptr, &val, &cb);
+        return (st == ERROR_SUCCESS) ? static_cast<uint32_t>(val) : NUDDC_PREF_BUF_AUTO;
+    };
+
+    auto writeTestPrefBuf = [&](uint32_t val) -> bool {
+        HKEY hKey = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, subKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                            KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        const DWORD dw = static_cast<DWORD>(val);
+        const LSTATUS st = RegSetValueExW(hKey, L"PreferredBufferFrames", 0, REG_DWORD,
+                                          reinterpret_cast<const BYTE*>(&dw), sizeof(dw));
+        RegCloseKey(hKey);
+        return st == ERROR_SUCCESS;
+    };
+
+    HANDLE hCancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE hArmed  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    NUDDC_ASSERT_TRUE(hCancel != nullptr && hArmed != nullptr);
+
+    /* (1) Fresh/absent subkey + 0 idle wakeups + immediate wake on PreferredBufferFrames write */
+    {
+        std::atomic<uint64_t> bufGen{1ULL};
+        std::atomic<bool>     panelActive{false};
+        std::atomic<bool>     playbackActive{true};
+        std::atomic<uint32_t> observedReg{NUDDC_PREF_BUF_AUTO};
+        std::atomic<uint32_t> resetNotifies{0U};
+        std::atomic<int>      observedPriority{0};
+        uint32_t              wakeups = 0U;
+
+        ResetEvent(hCancel);
+        ResetEvent(hArmed);
+
+        struct Args {
+            const wchar_t*             subKey;
+            HANDLE                     hCancel;
+            HANDLE                     hArmed;
+            std::atomic<uint64_t>*     bufGen;
+            std::atomic<bool>*         panelActive;
+            std::atomic<bool>*         playbackActive;
+            std::atomic<uint32_t>*     observedReg;
+            std::atomic<uint32_t>*     resetNotifies;
+            std::atomic<int>*          observedPriority;
+            uint32_t*                  wakeups;
+            decltype(readTestPrefBuf)* readFn;
+
+            static bool CheckChange(void* ctx, uint64_t /*expectedGen*/) noexcept {
+                auto* a = static_cast<Args*>(ctx);
+                const uint32_t cur  = (*a->readFn)();
+                const uint32_t prev = a->observedReg->load(std::memory_order_acquire);
+                uint32_t rec = 0U;
+                if (ShouldRequestResetOnPrefBufRegChange(prev, cur, 44100U, 1024U, rec)) {
+                    a->observedReg->store(cur, std::memory_order_release);
+                    a->resetNotifies->fetch_add(1U, std::memory_order_release);
+                    return true;
+                }
+                return false;
+            }
+
+            static DWORD WINAPI ThreadProc(LPVOID p) noexcept {
+                auto* a = static_cast<Args*>(p);
+                a->observedPriority->store(GetThreadPriority(GetCurrentThread()), std::memory_order_release);
+                PrefBufRegWatcherConfig wcfg{};
+                wcfg.regSubKey           = a->subKey;
+                wcfg.hProcess            = nullptr;
+                wcfg.hCancelEvent        = a->hCancel;
+                wcfg.hArmedEvent         = a->hArmed;
+                wcfg.bufferGen           = a->bufGen;
+                wcfg.expectedBufGen      = 1ULL;
+                wcfg.panelProcessActive  = a->panelActive;
+                wcfg.playbackWatchActive = a->playbackActive;
+                wcfg.postExitWatchMs     = 120000ULL;
+                wcfg.checkChange         = &Args::CheckChange;
+                wcfg.checkCtx            = a;
+                wcfg.outWakeups          = a->wakeups;
+                RunPrefBufRegWatcher(wcfg);
+                return 0;
+            }
+        } args{subKey, hCancel, hArmed, &bufGen, &panelActive, &playbackActive,
+               &observedReg, &resetNotifies, &observedPriority, &wakeups, &readTestPrefBuf};
+
+        HANDLE hThread = CreateThread(
+            nullptr, 0, &Args::ThreadProc, &args, CREATE_SUSPENDED, nullptr);
+        NUDDC_ASSERT_TRUE(hThread != nullptr);
+        NUDDC_EXPECT_TRUE(SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL) != FALSE);
+        NUDDC_ASSERT_TRUE(ResumeThread(hThread) != static_cast<DWORD>(-1));
+
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hArmed, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+        NUDDC_EXPECT_EQ(observedPriority.load(std::memory_order_acquire), THREAD_PRIORITY_BELOW_NORMAL);
+
+        /* Idle period: 0 polling wakeups while unchanged */
+        Sleep(250U);
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hThread, 0U), static_cast<DWORD>(WAIT_TIMEOUT));
+        NUDDC_EXPECT_EQ(wakeups, 0U);
+        NUDDC_EXPECT_EQ(resetNotifies.load(std::memory_order_acquire), 0U);
+
+        /* External HKCU write wakes immediately and fires notification */
+        NUDDC_ASSERT_TRUE(writeTestPrefBuf(NUDDC_PREF_BUF_HARMONIC));
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hThread, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+        NUDDC_EXPECT_EQ(resetNotifies.load(std::memory_order_acquire), 1U);
+        NUDDC_EXPECT_GE(wakeups, 1U);
+        CloseHandle(hThread);
+    }
+
+    struct SimpleWatcherCtx {
+        decltype(readTestPrefBuf)* readFn;
+        uint32_t                   baseReg;
+        uint32_t                   rateHz;
+        uint32_t                   bufFrames;
+        std::atomic<uint32_t>*     resetNotifies;
+
+        static bool CheckMatch(void* ctx, uint64_t /*gen*/) noexcept {
+            auto* c = static_cast<SimpleWatcherCtx*>(ctx);
+            uint32_t rec = 0U;
+            if (ShouldRequestResetOnPrefBufRegChange(c->baseReg, (*c->readFn)(), c->rateHz, c->bufFrames, rec)) {
+                if (c->resetNotifies != nullptr) {
+                    c->resetNotifies->fetch_add(1U, std::memory_order_release);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        static bool NeverChange(void* /*ctx*/, uint64_t /*gen*/) noexcept {
+            return false;
+        }
+    };
+
+    /* (2) R4: Pre-start HKCU edit is caught during initial check BEFORE hArmedEvent */
+    {
+        NUDDC_ASSERT_TRUE(writeTestPrefBuf(2048U));
+        std::atomic<uint64_t> bufGen{1ULL};
+        std::atomic<bool>     panelActive{false};
+        std::atomic<bool>     playbackActive{true};
+        std::atomic<uint32_t> resetNotifies{0U};
+        uint32_t              wakeups = 0U;
+        SimpleWatcherCtx      sctx{&readTestPrefBuf, NUDDC_PREF_BUF_AUTO, 48000U, 1024U, &resetNotifies};
+
+        ResetEvent(hCancel);
+        ResetEvent(hArmed);
+
+        PrefBufRegWatcherConfig wcfg{};
+        wcfg.regSubKey           = subKey;
+        wcfg.hProcess            = nullptr;
+        wcfg.hCancelEvent        = hCancel;
+        wcfg.hArmedEvent         = hArmed;
+        wcfg.bufferGen           = &bufGen;
+        wcfg.expectedBufGen      = 1ULL;
+        wcfg.panelProcessActive  = &panelActive;
+        wcfg.playbackWatchActive = &playbackActive;
+        wcfg.postExitWatchMs     = 120000ULL;
+        wcfg.checkChange         = &SimpleWatcherCtx::CheckMatch;
+        wcfg.checkCtx            = &sctx;
+        wcfg.outWakeups          = &wakeups;
+
+        std::thread t([&]() { RunPrefBufRegWatcher(wcfg); });
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hArmed, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+        t.join();
+        NUDDC_EXPECT_EQ(resetNotifies.load(std::memory_order_acquire), 1U);
+        NUDDC_EXPECT_EQ(wakeups, 0U);
+    }
+
+    /* (3) Pure-playback cancel exits cleanly with 0 wakeups */
+    {
+        std::atomic<uint64_t> bufGen{1ULL};
+        std::atomic<bool>     panelActive{false};
+        std::atomic<bool>     playbackActive{true};
+        uint32_t              wakeups = 0U;
+
+        ResetEvent(hCancel);
+        ResetEvent(hArmed);
+
+        PrefBufRegWatcherConfig wcfg{};
+        wcfg.regSubKey           = subKey;
+        wcfg.hProcess            = nullptr;
+        wcfg.hCancelEvent        = hCancel;
+        wcfg.hArmedEvent         = hArmed;
+        wcfg.bufferGen           = &bufGen;
+        wcfg.expectedBufGen      = 1ULL;
+        wcfg.panelProcessActive  = &panelActive;
+        wcfg.playbackWatchActive = &playbackActive;
+        wcfg.postExitWatchMs     = 120000ULL;
+        wcfg.checkChange         = &SimpleWatcherCtx::NeverChange;
+        wcfg.checkCtx            = nullptr;
+        wcfg.outWakeups          = &wakeups;
+
+        std::thread t([&]() { RunPrefBufRegWatcher(wcfg); });
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hArmed, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+        Sleep(120U);
+        NUDDC_EXPECT_EQ(wakeups, 0U);
+        SetEvent(hCancel);
+        t.join();
+        NUDDC_EXPECT_EQ(wakeups, 0U);
+    }
+
+    /* (4) R5 Dekker handoff: panel exit + grace expiry with playbackWatchActive==true stays alive */
+    {
+        NUDDC_ASSERT_TRUE(writeTestPrefBuf(NUDDC_PREF_BUF_AUTO));
+        HANDLE hFakeProcOrig = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE hFakeProcDup  = nullptr;
+        NUDDC_ASSERT_TRUE(hFakeProcOrig != nullptr);
+        NUDDC_ASSERT_TRUE(DuplicateHandle(GetCurrentProcess(), hFakeProcOrig,
+                                          GetCurrentProcess(), &hFakeProcDup,
+                                          0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE);
+
+        std::atomic<uint64_t> bufGen{1ULL};
+        std::atomic<bool>     panelActive{true};
+        std::atomic<bool>     playbackActive{true};
+        std::atomic<uint32_t> resetNotifies{0U};
+        uint32_t              wakeups = 0U;
+        SimpleWatcherCtx      sctx{&readTestPrefBuf, NUDDC_PREF_BUF_AUTO, 48000U, 1024U, &resetNotifies};
+
+        ResetEvent(hCancel);
+        ResetEvent(hArmed);
+
+        PrefBufRegWatcherConfig wcfg{};
+        wcfg.regSubKey           = subKey;
+        wcfg.hProcess            = hFakeProcDup;
+        wcfg.hCancelEvent        = hCancel;
+        wcfg.hArmedEvent         = hArmed;
+        wcfg.bufferGen           = &bufGen;
+        wcfg.expectedBufGen      = 1ULL;
+        wcfg.panelProcessActive  = &panelActive;
+        wcfg.playbackWatchActive = &playbackActive;
+        wcfg.postExitWatchMs     = 40ULL;
+        wcfg.checkChange         = &SimpleWatcherCtx::CheckMatch;
+        wcfg.checkCtx            = &sctx;
+        wcfg.outWakeups          = &wakeups;
+
+        std::thread t([&]() { RunPrefBufRegWatcher(wcfg); });
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hArmed, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+        NUDDC_EXPECT_TRUE(panelActive.load(std::memory_order_seq_cst));
+
+        /* Simulate panel exit -> grace period expires -> clears panelActive, stays alive for playback */
+        SetEvent(hFakeProcOrig);
+        const uint64_t tGrace = GetTickCount64();
+        while (panelActive.load(std::memory_order_seq_cst) && (GetTickCount64() - tGrace) < 2000ULL) {
+            Sleep(5U);
+        }
+        NUDDC_EXPECT_FALSE(panelActive.load(std::memory_order_seq_cst));
+        Sleep(80U);
+        NUDDC_EXPECT_EQ(resetNotifies.load(std::memory_order_acquire), 0U);
+
+        /* Post-grace HKCU write must still be caught immediately while playback is active */
+        NUDDC_ASSERT_TRUE(writeTestPrefBuf(2048U));
+        t.join();
+        NUDDC_EXPECT_EQ(resetNotifies.load(std::memory_order_acquire), 1U);
+        CloseHandle(hFakeProcOrig);
+    }
+
+    /* (5) R5 Dekker handoff: panel exit + grace expiry with playbackWatchActive==false exits cleanly */
+    {
+        HANDLE hFakeProcOrig = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE hFakeProcDup  = nullptr;
+        NUDDC_ASSERT_TRUE(hFakeProcOrig != nullptr);
+        NUDDC_ASSERT_TRUE(DuplicateHandle(GetCurrentProcess(), hFakeProcOrig,
+                                          GetCurrentProcess(), &hFakeProcDup,
+                                          0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE);
+
+        std::atomic<uint64_t> bufGen{1ULL};
+        std::atomic<bool>     panelActive{true};
+        std::atomic<bool>     playbackActive{false};
+
+        ResetEvent(hCancel);
+        ResetEvent(hArmed);
+
+        PrefBufRegWatcherConfig wcfg{};
+        wcfg.regSubKey           = subKey;
+        wcfg.hProcess            = hFakeProcDup;
+        wcfg.hCancelEvent        = hCancel;
+        wcfg.hArmedEvent         = hArmed;
+        wcfg.bufferGen           = &bufGen;
+        wcfg.expectedBufGen      = 1ULL;
+        wcfg.panelProcessActive  = &panelActive;
+        wcfg.playbackWatchActive = &playbackActive;
+        wcfg.postExitWatchMs     = 40ULL;
+        wcfg.checkChange         = &SimpleWatcherCtx::NeverChange;
+        wcfg.checkCtx            = nullptr;
+        wcfg.outWakeups          = nullptr;
+
+        std::thread t([&]() { RunPrefBufRegWatcher(wcfg); });
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hArmed, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+        SetEvent(hFakeProcOrig);
+        t.join();
+        NUDDC_EXPECT_FALSE(panelActive.load(std::memory_order_seq_cst));
+        CloseHandle(hFakeProcOrig);
+    }
+
+    /* (6) R5: Early exit on checkChange()==true while panel process still alive clears panelActive */
+    {
+        NUDDC_ASSERT_TRUE(writeTestPrefBuf(NUDDC_PREF_BUF_AUTO));
+        HANDLE hFakeProcOrig = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE hFakeProcDup  = nullptr;
+        NUDDC_ASSERT_TRUE(hFakeProcOrig != nullptr);
+        NUDDC_ASSERT_TRUE(DuplicateHandle(GetCurrentProcess(), hFakeProcOrig,
+                                          GetCurrentProcess(), &hFakeProcDup,
+                                          0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE);
+
+        std::atomic<uint64_t> bufGen{1ULL};
+        std::atomic<bool>     panelActive{true};
+        std::atomic<bool>     playbackActive{false};
+        SimpleWatcherCtx      sctx{&readTestPrefBuf, NUDDC_PREF_BUF_AUTO, 48000U, 1024U, nullptr};
+
+        ResetEvent(hCancel);
+        ResetEvent(hArmed);
+
+        PrefBufRegWatcherConfig wcfg{};
+        wcfg.regSubKey           = subKey;
+        wcfg.hProcess            = hFakeProcDup;
+        wcfg.hCancelEvent        = hCancel;
+        wcfg.hArmedEvent         = hArmed;
+        wcfg.bufferGen           = &bufGen;
+        wcfg.expectedBufGen      = 1ULL;
+        wcfg.panelProcessActive  = &panelActive;
+        wcfg.playbackWatchActive = &playbackActive;
+        wcfg.postExitWatchMs     = 120000ULL;
+        wcfg.checkChange         = &SimpleWatcherCtx::CheckMatch;
+        wcfg.checkCtx            = &sctx;
+        wcfg.outWakeups          = nullptr;
+
+        std::thread t([&]() { RunPrefBufRegWatcher(wcfg); });
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hArmed, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+        NUDDC_ASSERT_TRUE(writeTestPrefBuf(4096U));
+        t.join();
+        NUDDC_EXPECT_FALSE(panelActive.load(std::memory_order_seq_cst));
+        CloseHandle(hFakeProcOrig);
+    }
+
+    /* (7) #254 Fix #1: controlPanel() vs concurrent re-entrant stop() cannot leak playbackActive==true */
+    {
+        HANDLE hFakeProcOrig = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE hFakeProcDup  = nullptr;
+        NUDDC_ASSERT_TRUE(hFakeProcOrig != nullptr);
+        NUDDC_ASSERT_TRUE(DuplicateHandle(GetCurrentProcess(), hFakeProcOrig,
+                                          GetCurrentProcess(), &hFakeProcDup,
+                                          0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE);
+
+        std::atomic<uint64_t> bufGen{1ULL};
+        std::atomic<bool>     running{true};
+        std::atomic<bool>     panelActive{false};
+        std::atomic<bool>     playbackActive{true};
+
+        /* controlPanel() snapshots keepPlaybackWatch while running==true; concurrent re-entrant
+           stop() clears playbackActive+running before lock, then re-clears playbackActive inside lock. */
+        const bool keepWhileRunning =
+            playbackActive.load(std::memory_order_seq_cst) && running.load(std::memory_order_acquire);
+        NUDDC_EXPECT_TRUE(keepWhileRunning);
+        playbackActive.store(false, std::memory_order_seq_cst);
+        running.store(false, std::memory_order_release);
+
+        /* controlPanel() restores keepPlaybackWatch and starts panel watcher */
+        playbackActive.store(keepWhileRunning, std::memory_order_seq_cst);
+        panelActive.store(true, std::memory_order_seq_cst);
+
+        ResetEvent(hCancel);
+        ResetEvent(hArmed);
+
+        PrefBufRegWatcherConfig wcfg{};
+        wcfg.regSubKey           = subKey;
+        wcfg.hProcess            = hFakeProcDup;
+        wcfg.hCancelEvent        = hCancel;
+        wcfg.hArmedEvent         = hArmed;
+        wcfg.bufferGen           = &bufGen;
+        wcfg.expectedBufGen      = 1ULL;
+        wcfg.panelProcessActive  = &panelActive;
+        wcfg.playbackWatchActive = &playbackActive;
+        wcfg.postExitWatchMs     = 40ULL;
+        wcfg.checkChange         = &SimpleWatcherCtx::NeverChange;
+        wcfg.checkCtx            = nullptr;
+        wcfg.outWakeups          = nullptr;
+
+        std::thread t([&]() { RunPrefBufRegWatcher(wcfg); });
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hArmed, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+
+        /* Re-entrant stop() acquires lifecycleLock and re-clears playbackActive (#254 Fix #1) */
+        playbackActive.store(false, std::memory_order_seq_cst);
+
+        /* Panel exits -> grace elapses -> watcher MUST exit autonomously (no permanent idle thread) */
+        SetEvent(hFakeProcOrig);
+        t.join();
+        NUDDC_EXPECT_FALSE(panelActive.load(std::memory_order_seq_cst));
+        NUDDC_EXPECT_FALSE(playbackActive.load(std::memory_order_seq_cst));
+
+        /* If controlPanel() enters after running==false, keepPlaybackWatch is immediately false */
+        playbackActive.store(true, std::memory_order_seq_cst);
+        const bool keepAfterStop =
+            playbackActive.load(std::memory_order_seq_cst) && running.load(std::memory_order_acquire);
+        NUDDC_EXPECT_FALSE(keepAfterStop);
+        CloseHandle(hFakeProcOrig);
+    }
+
+    /* (8) #254 Fix #2: 1 s !regArmed retry timeout recovering regArmed->true must NOT expire 120 s grace */
+    {
+        NUDDC_EXPECT_FALSE(ShouldExpirePrefBufGrace(true, false, WAIT_TIMEOUT, 1000ULL, 120000ULL));
+        NUDDC_EXPECT_FALSE(ShouldExpirePrefBufGrace(true, false, WAIT_TIMEOUT, 119999ULL, 120000ULL));
+        NUDDC_EXPECT_TRUE(ShouldExpirePrefBufGrace(true, false, WAIT_TIMEOUT, 120000ULL, 120000ULL));
+        NUDDC_EXPECT_TRUE(ShouldExpirePrefBufGrace(true, true, WAIT_TIMEOUT, 119990ULL, 120000ULL));
+        NUDDC_EXPECT_FALSE(ShouldExpirePrefBufGrace(true, true, WAIT_OBJECT_0 + 1U, 1000ULL, 120000ULL));
+        NUDDC_EXPECT_FALSE(ShouldExpirePrefBufGrace(false, true, WAIT_TIMEOUT, 120000ULL, 120000ULL));
+    }
+
+    /* (9) #254 Fix #3: On early !shouldRun exit, panelActive MUST be false strictly BEFORE hArmedEvent */
+    {
+        NUDDC_ASSERT_TRUE(writeTestPrefBuf(2048U));
+        HANDLE hFakeProcOrig = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE hFakeProcDup  = nullptr;
+        NUDDC_ASSERT_TRUE(hFakeProcOrig != nullptr);
+        NUDDC_ASSERT_TRUE(DuplicateHandle(GetCurrentProcess(), hFakeProcOrig,
+                                          GetCurrentProcess(), &hFakeProcDup,
+                                          0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE);
+
+        std::atomic<uint64_t> bufGen{1ULL};
+        std::atomic<bool>     panelActive{true};
+        std::atomic<bool>     playbackActive{false};
+        SimpleWatcherCtx      sctx{&readTestPrefBuf, NUDDC_PREF_BUF_AUTO, 48000U, 1024U, nullptr};
+
+        ResetEvent(hCancel);
+        ResetEvent(hArmed);
+
+        PrefBufRegWatcherConfig wcfg{};
+        wcfg.regSubKey           = subKey;
+        wcfg.hProcess            = hFakeProcDup;
+        wcfg.hCancelEvent        = hCancel;
+        wcfg.hArmedEvent         = hArmed;
+        wcfg.bufferGen           = &bufGen;
+        wcfg.expectedBufGen      = 1ULL;
+        wcfg.panelProcessActive  = &panelActive;
+        wcfg.playbackWatchActive = &playbackActive;
+        wcfg.postExitWatchMs     = 120000ULL;
+        wcfg.checkChange         = &SimpleWatcherCtx::CheckMatch;
+        wcfg.checkCtx            = &sctx;
+        wcfg.outWakeups          = nullptr;
+
+        std::thread t([&]() { RunPrefBufRegWatcher(wcfg); });
+        NUDDC_EXPECT_EQ(WaitForSingleObject(hArmed, 2000U), static_cast<DWORD>(WAIT_OBJECT_0));
+        /* Immediately after hArmedEvent (BEFORE t.join()), panelActive MUST already be false */
+        NUDDC_EXPECT_FALSE(panelActive.load(std::memory_order_seq_cst));
+        t.join();
+        CloseHandle(hFakeProcOrig);
+    }
+
+    CloseHandle(hCancel);
+    CloseHandle(hArmed);
+}
+
+NUDDC_TEST(H4_AsioStartPrerollAndBusyReprime) {
+    /*
+     * H-4 (ASIO half) regression:
+     *   1. ResolveAsioUrbAndQueueFromStats + ComputeAsioPrerollFrames produces full ASIO
+     *      16 ms x Q3 preroll even when NUDDC_STATS_OUT reports StreamOwner == NUDDC_OWNER_WASAPI,
+     *      EffectiveUrbMs == 2, EffectiveQueueCount == 2, and NUDDC_CLAMP_WAVERT_BUFFER.
+     *   2. StartKernelStreamWithBusyReprimeCore re-primes prerollFrames, NotifyThreshold,
+     *      WriteFrameIndex, Buffer B interleave, and reqSimd when ERROR_BUSY wait observes
+     *      mid-wait live tuning expansion (2 ms x Q2 / 1x / SSE2 -> 16 ms x Q3 / 2x / SSE2_NT),
+     *      and resets NotifyEvent before EVERY IOCTL_NUDDC_START attempt (#247 R2).
+     */
+    constexpr uint32_t kRateHz    = 48000U;
+    constexpr uint32_t kBufFrames = 1024U;
+    constexpr uint32_t kRingCap   = 32768U;
+
+    /* Part 1: WASAPI-clamped stats must resolve to full ASIO 16 ms x Q3 preroll */
+    {
+        NUDDC_STATS_OUT stats{};
+        stats.StreamOwner                       = NUDDC_OWNER_WASAPI;
+        stats.SampleRateHz                      = kRateHz;
+        stats.CurrentTuning.UrbMs               = 16U;
+        stats.CurrentTuning.UrbQueueCount       = 3U;
+        stats.CurrentTuning.EffectiveUrbMs      = 2U;
+        stats.CurrentTuning.EffectiveQueueCount = 2U;
+        stats.CurrentTuning.ClampedFlags        = NUDDC_CLAMP_WAVERT_BUFFER;
+
+        uint32_t resolvedUrb   = 0U;
+        uint32_t resolvedQueue = 0U;
+        ResolveAsioUrbAndQueueFromStats(stats, kRateHz, resolvedUrb, resolvedQueue);
+        NUDDC_EXPECT_EQ(resolvedUrb, 16U);
+        NUDDC_EXPECT_EQ(resolvedQueue, 3U);
+
+        uint32_t lowAsio   = 0U;
+        uint32_t lowWasapi = 0U;
+        const uint32_t prerollAsio   = ComputeAsioPrerollFrames(kBufFrames, resolvedUrb, kRateHz, kRingCap, resolvedQueue, 1U, &lowAsio);
+        const uint32_t prerollWasapi = ComputeAsioPrerollFrames(kBufFrames, 2U, kRateHz, kRingCap, 2U, 1U, &lowWasapi);
+        NUDDC_EXPECT_TRUE(prerollAsio > prerollWasapi);
+        NUDDC_EXPECT_GE(prerollAsio, 4608U);
+        NUDDC_EXPECT_GE(lowAsio, 2304U);
+    }
+
+    /* Part 2: Simulated ERROR_BUSY retry with mid-wait expansion & SIMD refresh */
+    {
+        TestShm shm;
+        NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+        std::vector<int32_t> bufBL(kBufFrames, 0), bufBR(kBufFrames, 0);
+        for (uint32_t i = 0U; i < kBufFrames; ++i) {
+            bufBL[i] = SampleL(i + 500U);
+            bufBR[i] = SampleR(i + 500U);
+        }
+
+        AsioStartPrimeParams cur{};
+        cur.urbMs      = 2U;
+        cur.queueCount = 2U;
+        cur.batchMult  = 1U;
+        cur.simdMode   = NUDDC_SIMD_SSE2;
+
+        uint32_t expectedExpandedLow = 0U;
+        const uint32_t expectedExpandedPreroll = ComputeAsioPrerollFrames(
+            kBufFrames, 16U, kRateHz, kRingCap, 3U, 2U, &expectedExpandedLow);
+        const uint32_t initialExpectedPreroll = ComputeAsioPrerollFrames(
+            kBufFrames, 2U, kRateHz, kRingCap, 2U, 1U, nullptr);
+        NUDDC_EXPECT_TRUE(expectedExpandedPreroll > initialExpectedPreroll);
+
+        uint32_t primeCalls     = 0U;
+        uint32_t resetCalls     = 0U;
+        uint32_t ioctlAttempts  = 0U;
+        uint32_t lastPrimedSimd = 0xFFFFFFFFU;
+        uint32_t finalPreroll   = 0U;
+        DWORD    lastErr        = ERROR_SUCCESS;
+
+        const bool ok = StartKernelStreamWithBusyReprimeCore(
+            8U,
+            cur,
+            finalPreroll,
+            lastErr,
+            [](uint32_t /*attempt*/) noexcept -> bool { return true; },
+            [&](AsioStartPrimeParams& next) noexcept {
+                /* On attempt 2 (after 2nd ERROR_BUSY sleep), live tuning expanded to 16 ms x Q3 / 2x / SSE2_NT */
+                if (ioctlAttempts >= 2U) {
+                    next.urbMs      = 16U;
+                    next.queueCount = 3U;
+                    next.batchMult  = 2U;
+                    next.simdMode   = NUDDC_SIMD_SSE2_NT;
+                }
+            },
+            [&](const AsioStartPrimeParams& p) noexcept -> uint32_t {
+                ++primeCalls;
+                lastPrimedSimd = p.simdMode;
+                uint32_t low = 0U;
+                const uint32_t primed = ComputeAsioPrerollFrames(
+                    kBufFrames, p.urbMs, kRateHz, kRingCap, p.queueCount, p.batchMult, &low);
+                const uint32_t prefill = (std::min)(kBufFrames, primed);
+                const uint32_t silence = primed - prefill;
+                if (silence > 0U) {
+                    WriteSilenceToRingForMode(shm.ring, kRingCap, 0ULL, silence, NUDDC_SILENCE_WORD_PCM, p.simdMode);
+                }
+                ResolvePcmS32InterleaverForMode(p.simdMode)(
+                    shm.ring + static_cast<size_t>(silence) * 2U, bufBL.data(), bufBR.data(), prefill);
+                ShmStoreRelease32(&shm.hdr->Producer.NotifyThreshold, low);
+                ShmStoreRelease64(&shm.hdr->Producer.WriteFrameIndex, static_cast<uint64_t>(primed));
+                return primed;
+            },
+            [&]() noexcept { ++resetCalls; },
+            [&](DWORD& err) noexcept -> bool {
+                ++ioctlAttempts;
+                if (ioctlAttempts <= 2U) {
+                    err = ERROR_BUSY;
+                    return false;
+                }
+                err = ERROR_SUCCESS;
+                return true;
+            });
+
+        NUDDC_EXPECT_TRUE(ok);
+        NUDDC_EXPECT_EQ(lastErr, static_cast<DWORD>(ERROR_SUCCESS));
+        NUDDC_EXPECT_EQ(ioctlAttempts, 3U);
+        NUDDC_EXPECT_EQ(resetCalls, 3U);
+        NUDDC_EXPECT_EQ(primeCalls, 2U);
+        NUDDC_EXPECT_EQ(lastPrimedSimd, static_cast<uint32_t>(NUDDC_SIMD_SSE2_NT));
+        NUDDC_EXPECT_EQ(finalPreroll, expectedExpandedPreroll);
+        NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.NotifyThreshold), expectedExpandedLow);
+        NUDDC_EXPECT_EQ(ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex), static_cast<uint64_t>(expectedExpandedPreroll));
+
+        /* Verify leading silence + intact Buffer B at tail of expanded preroll */
+        const uint32_t tailStart = expectedExpandedPreroll - kBufFrames;
+        for (uint32_t i = 0U; i < tailStart; ++i) {
+            NUDDC_EXPECT_EQ(shm.ring[i * 2U], 0);
+            NUDDC_EXPECT_EQ(shm.ring[i * 2U + 1U], 0);
+        }
+        for (uint32_t i = 0U; i < kBufFrames; ++i) {
+            NUDDC_EXPECT_EQ(shm.ring[(tailStart + i) * 2U], bufBL[i]);
+            NUDDC_EXPECT_EQ(shm.ring[(tailStart + i) * 2U + 1U], bufBR[i]);
+        }
+    }
+
+    /* Part 3: Cancel during ERROR_BUSY retry aborts cleanly with ERROR_OPERATION_ABORTED */
+    {
+        AsioStartPrimeParams cur{};
+        uint32_t preroll = 0U;
+        DWORD    err     = ERROR_SUCCESS;
+        const bool ok = StartKernelStreamWithBusyReprimeCore(
+            8U, cur, preroll, err,
+            [](uint32_t attempt) noexcept -> bool { return attempt == 0U; },
+            [](AsioStartPrimeParams&) noexcept {},
+            [](const AsioStartPrimeParams&) noexcept -> uint32_t { return 2048U; },
+            []() noexcept {},
+            [](DWORD& ioErr) noexcept -> bool { ioErr = ERROR_BUSY; return false; });
+        NUDDC_EXPECT_FALSE(ok);
+        NUDDC_EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+    }
+}
+
+NUDDC_TEST(M4_LatencyNotifierDekkerSeqCstCoalescingStress) {
+    /*
+     * M-4 regression:
+     *   Stress-tests the exact seq_cst Store-Load Dekker coalescing state machine used by
+     *   NuddcAsioDriver::LaunchAsyncLatenciesChangedNotifier() and LatencyNotifierThreadProc()
+     *   across 60,000 concurrent producer/consumer transitions, asserting 0 lost notifications
+     *   and strict single-flight exclusivity.
+     */
+    constexpr uint64_t kExpectedGen = 1ULL;
+    constexpr uint32_t kIterations  = 60000U;
+
+    std::atomic<uint64_t> inFlightGen{0ULL};
+    std::atomic<bool>     pending{false};
+    std::atomic<uint32_t> publishedLatency{0U};
+    std::atomic<uint32_t> observedLatency{0U};
+    std::atomic<uint32_t> wakeCount{0U};
+    std::atomic<uint32_t> activeConsumers{0U};
+    std::atomic<bool>     overlapViolation{false};
+    std::atomic<bool>     stopConsumer{false};
+    std::atomic<uint32_t> launchTickets{0U};
+
+    std::thread consumer([&]() {
+        uint32_t seenTickets = 0U;
+        for (;;) {
+            while (launchTickets.load(std::memory_order_acquire) == seenTickets) {
+                if (stopConsumer.load(std::memory_order_acquire) &&
+                    launchTickets.load(std::memory_order_acquire) == seenTickets) {
+                    return;
+                }
+                _mm_pause();
+            }
+            ++seenTickets;
+
+            if (activeConsumers.fetch_add(1U, std::memory_order_acq_rel) != 0U) {
+                overlapViolation.store(true, std::memory_order_release);
+            }
+
+            bool releasedInFlight = false;
+            for (;;) {
+                pending.store(false, std::memory_order_seq_cst);
+                const uint32_t snap = publishedLatency.load(std::memory_order_seq_cst);
+                observedLatency.store(snap, std::memory_order_seq_cst);
+                wakeCount.fetch_add(1U, std::memory_order_relaxed);
+
+                if (!pending.load(std::memory_order_seq_cst)) {
+                    uint64_t expectedInFlight = kExpectedGen;
+                    if (!inFlightGen.compare_exchange_strong(
+                            expectedInFlight, 0ULL, std::memory_order_seq_cst, std::memory_order_acquire)) {
+                        releasedInFlight = true;
+                        break;
+                    }
+                    releasedInFlight = true;
+                    if (!pending.load(std::memory_order_seq_cst)) {
+                        break;
+                    }
+                    uint64_t zeroGen = 0ULL;
+                    if (!inFlightGen.compare_exchange_strong(
+                            zeroGen, kExpectedGen, std::memory_order_seq_cst, std::memory_order_acquire)) {
+                        break;
+                    }
+                    releasedInFlight = false;
+                }
+            }
+            if (!releasedInFlight) {
+                uint64_t expectedInFlight = kExpectedGen;
+                (void)inFlightGen.compare_exchange_strong(
+                    expectedInFlight, 0ULL, std::memory_order_seq_cst, std::memory_order_acquire);
+            }
+            activeConsumers.fetch_sub(1U, std::memory_order_acq_rel);
+        }
+    });
+
+    for (uint32_t iter = 1U; iter <= kIterations; ++iter) {
+        publishedLatency.store(iter, std::memory_order_seq_cst);
+
+        /* Exact LaunchAsyncLatenciesChangedNotifier seq_cst Dekker trigger */
+        pending.store(true, std::memory_order_seq_cst);
+        uint64_t curInFlight = inFlightGen.load(std::memory_order_seq_cst);
+        bool shouldLaunch = false;
+        for (;;) {
+            if (curInFlight == kExpectedGen) {
+                break;
+            }
+            if (inFlightGen.compare_exchange_weak(
+                    curInFlight, kExpectedGen, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+                shouldLaunch = true;
+                break;
+            }
+        }
+        if (shouldLaunch) {
+            launchTickets.fetch_add(1U, std::memory_order_release);
+        }
+
+        if ((iter & 255U) == 0U) {
+            /* Periodic quiesce check: verify every burst drains to exact latest version */
+            const uint64_t tDrain = GetTickCount64();
+            while ((observedLatency.load(std::memory_order_acquire) != iter ||
+                    inFlightGen.load(std::memory_order_acquire) != 0ULL) &&
+                   (GetTickCount64() - tDrain) < 3000ULL) {
+                _mm_pause();
+            }
+            NUDDC_EXPECT_EQ(observedLatency.load(std::memory_order_acquire), iter);
+        }
+    }
+
+    const uint64_t tFinal = GetTickCount64();
+    while ((observedLatency.load(std::memory_order_acquire) != kIterations ||
+            inFlightGen.load(std::memory_order_acquire) != 0ULL) &&
+           (GetTickCount64() - tFinal) < 3000ULL) {
+        _mm_pause();
+    }
+    stopConsumer.store(true, std::memory_order_release);
+    consumer.join();
+
+    NUDDC_EXPECT_FALSE(overlapViolation.load(std::memory_order_acquire));
+    NUDDC_EXPECT_EQ(observedLatency.load(std::memory_order_acquire), kIterations);
+    NUDDC_EXPECT_EQ(inFlightGen.load(std::memory_order_acquire), 0ULL);
+    NUDDC_EXPECT_TRUE(wakeCount.load(std::memory_order_acquire) > 0U);
 }
 
 NUDDC_TEST_MAIN("test_asio_core")

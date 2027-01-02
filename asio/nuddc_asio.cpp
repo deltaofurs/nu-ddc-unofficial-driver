@@ -42,6 +42,37 @@ constexpr SIZE_T    kShmWsHeadroomBytes   = static_cast<SIZE_T>(256U) * 1024U;
 constexpr char      kWasapiBusyErrorMsg[] =
     "NU-DDC is in use by WASAPI (stop Spotify/Browser/WASAPI playback first)";
 
+NUDDC_NOINLINE bool WaitBusyRetrySlice(HANDLE hCancelEvent,
+                                       const std::atomic<bool>& cancelFlag) noexcept
+{
+    if (hCancelEvent != nullptr) {
+        if (WaitForSingleObject(hCancelEvent, kBusyRetrySleepMs) == WAIT_OBJECT_0) {
+            return false;
+        }
+    } else {
+        Sleep(kBusyRetrySleepMs);
+    }
+    return !cancelFlag.load(std::memory_order_acquire);
+}
+
+NUDDC_NOINLINE bool EnsureResetManualEvent(HANDLE& hEvent) noexcept
+{
+    if (hEvent == nullptr) {
+        hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return hEvent != nullptr;
+    }
+    ResetEvent(hEvent);
+    return true;
+}
+
+NUDDC_NOINLINE void CloseHandleAndNull(HANDLE& h) noexcept
+{
+    if (h != nullptr) {
+        CloseHandle(h);
+        h = nullptr;
+    }
+}
+
 __declspec(noinline) bool DeviceIoControlRetryBusy(HANDLE hDevice,
                               DWORD ioControlCode,
                               void* inBuf,
@@ -57,24 +88,10 @@ __declspec(noinline) bool DeviceIoControlRetryBusy(HANDLE hDevice,
     outLastError     = ERROR_SUCCESS;
 
     for (uint32_t attempt = 0U; attempt <= kBusyRetryMaxAttempts; ++attempt) {
-        if (cancelFlag.load(std::memory_order_acquire)) {
+        if (cancelFlag.load(std::memory_order_acquire) ||
+            (attempt > 0U && !WaitBusyRetrySlice(hCancelEvent, cancelFlag))) {
             outLastError = ERROR_OPERATION_ABORTED;
             return false;
-        }
-        if (attempt > 0U) {
-            if (hCancelEvent != nullptr) {
-                if (WaitForSingleObject(hCancelEvent, kBusyRetrySleepMs) == WAIT_OBJECT_0 ||
-                    cancelFlag.load(std::memory_order_acquire)) {
-                    outLastError = ERROR_OPERATION_ABORTED;
-                    return false;
-                }
-            } else {
-                Sleep(kBusyRetrySleepMs);
-                if (cancelFlag.load(std::memory_order_acquire)) {
-                    outLastError = ERROR_OPERATION_ABORTED;
-                    return false;
-                }
-            }
         }
         outBytesReturned = 0U;
         if (DeviceIoControl(hDevice,
@@ -540,7 +557,6 @@ struct ResetNotifierContext {
 struct PanelWatcherContext {
     NuddcAsioDriver* driver;
     HANDLE           hProcess;
-    HANDLE           hCancelEvent;
     uint64_t         expectedBufGen;
 };
 
@@ -602,16 +618,6 @@ void NuddcAsioDriver::OnLatenciesChangedThunk(void* ctx, AsioMessageFn asioMessa
     }
 }
 
-bool NuddcAsioDriver::OnPrefBufCheckThunk(void* ctx) noexcept
-{
-    auto* driver = static_cast<NuddcAsioDriver*>(ctx);
-    if (driver == nullptr) {
-        return false;
-    }
-    return driver->CheckAndNotifyPreferredBufferChange(
-        driver->m_activeStreamBufGen.load(std::memory_order_acquire));
-}
-
 NUDDC_NOINLINE bool NuddcAsioDriver::SpawnDetachedNotifierThread(LPTHREAD_START_ROUTINE threadProc,
                                                                  uint64_t expectedGen,
                                                                  AsioMessageFn asioMsg) noexcept
@@ -670,15 +676,15 @@ void NuddcAsioDriver::LaunchAsyncLatenciesChangedNotifier(AsioMessageFn asioMsg)
         return;
     }
 
-    m_latencyNotifyPending.store(true, std::memory_order_release);
-    uint64_t curInFlight = m_latencyNotifyInFlightGen.load(std::memory_order_acquire);
+    m_latencyNotifyPending.store(true, std::memory_order_seq_cst);
+    uint64_t curInFlight = m_latencyNotifyInFlightGen.load(std::memory_order_seq_cst);
     for (;;) {
         if (curInFlight == expectedGen) {
             // Coalesce burst live tuning edits onto the active notifier for this stream run.
             return;
         }
         if (m_latencyNotifyInFlightGen.compare_exchange_weak(
-                curInFlight, expectedGen, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                curInFlight, expectedGen, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
             break;
         }
     }
@@ -688,7 +694,7 @@ void NuddcAsioDriver::LaunchAsyncLatenciesChangedNotifier(AsioMessageFn asioMsg)
                                      asioMsg)) {
         uint64_t expectedInFlight = expectedGen;
         (void)m_latencyNotifyInFlightGen.compare_exchange_strong(
-            expectedInFlight, 0ULL, std::memory_order_acq_rel, std::memory_order_acquire);
+            expectedInFlight, 0ULL, std::memory_order_seq_cst, std::memory_order_acquire);
     }
 }
 
@@ -712,26 +718,26 @@ DWORD WINAPI NuddcAsioDriver::LatencyNotifierThreadProc(LPVOID param) noexcept
                 !driver->m_running.load(std::memory_order_acquire)) {
                 break;
             }
-            driver->m_latencyNotifyPending.store(false, std::memory_order_release);
+            driver->m_latencyNotifyPending.store(false, std::memory_order_seq_cst);
             if (asioMessage != nullptr) {
                 (void)asioMessage(kAsioLatenciesChanged, 0, nullptr, nullptr);
             }
-            if (!driver->m_latencyNotifyPending.load(std::memory_order_acquire)) {
+            if (!driver->m_latencyNotifyPending.load(std::memory_order_seq_cst)) {
                 uint64_t expectedInFlight = expectedGen;
                 if (!driver->m_latencyNotifyInFlightGen.compare_exchange_strong(
-                        expectedInFlight, 0ULL, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        expectedInFlight, 0ULL, std::memory_order_seq_cst, std::memory_order_acquire)) {
                     releasedInFlight = true;
                     break;
                 }
                 releasedInFlight = true;
                 if (driver->m_resetGen.load(std::memory_order_acquire) != expectedGen ||
                     !driver->m_running.load(std::memory_order_acquire) ||
-                    !driver->m_latencyNotifyPending.load(std::memory_order_acquire)) {
+                    !driver->m_latencyNotifyPending.load(std::memory_order_seq_cst)) {
                     break;
                 }
                 uint64_t zeroGen = 0ULL;
                 if (!driver->m_latencyNotifyInFlightGen.compare_exchange_strong(
-                        zeroGen, expectedGen, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        zeroGen, expectedGen, std::memory_order_seq_cst, std::memory_order_acquire)) {
                     break;
                 }
                 releasedInFlight = false;
@@ -740,7 +746,7 @@ DWORD WINAPI NuddcAsioDriver::LatencyNotifierThreadProc(LPVOID param) noexcept
         if (!releasedInFlight) {
             uint64_t expectedInFlight = expectedGen;
             (void)driver->m_latencyNotifyInFlightGen.compare_exchange_strong(
-                expectedInFlight, 0ULL, std::memory_order_acq_rel, std::memory_order_acquire);
+                expectedInFlight, 0ULL, std::memory_order_seq_cst, std::memory_order_acquire);
         }
         driver->Release();
     }
@@ -824,62 +830,84 @@ bool NuddcAsioDriver::CheckAndNotifyPreferredBufferChange(uint64_t expectedBufGe
     return true;
 }
 
-void NuddcAsioDriver::StartPanelWatcherLocked(HANDLE hProcess, uint64_t expectedBufGen) noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::StartPanelWatcherLocked(HANDLE hProcess,
+                                                             uint64_t expectedBufGen) noexcept
 {
+    // Preserve playback watch across controlPanel() ONLY while playback is still running
+    // (a concurrent re-entrant stop() clears m_running before acquiring lifecycleLock).
+    const bool keepPlaybackWatch =
+        (hProcess == nullptr) ||
+        (m_playbackWatchActive.load(std::memory_order_seq_cst) &&
+         m_running.load(std::memory_order_acquire));
     StopPanelWatcherLocked();
 
-    if (m_lc.hPanelWatcherCancelEvent == nullptr) {
-        m_lc.hPanelWatcherCancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (m_lc.hPanelWatcherCancelEvent == nullptr) {
-            if (hProcess != nullptr) {
-                CloseHandle(hProcess);
-            }
+    PanelWatcherContext* ctx     = nullptr;
+    HANDLE               hThread = nullptr;
+
+    if (EnsureResetManualEvent(m_lc.hPanelWatcherCancelEvent) &&
+        EnsureResetManualEvent(m_lc.hPanelWatcherArmedEvent)) {
+        ctx = static_cast<PanelWatcherContext*>(
+            HeapAlloc(GetProcessHeap(), 0, sizeof(PanelWatcherContext)));
+    }
+    if (ctx != nullptr) {
+        ctx->driver         = this;
+        ctx->hProcess       = hProcess;
+        ctx->expectedBufGen = expectedBufGen;
+
+        m_playbackWatchActive.store(keepPlaybackWatch, std::memory_order_seq_cst);
+        m_panelProcessActive.store(hProcess != nullptr, std::memory_order_seq_cst);
+
+        hThread = CreateThread(nullptr,
+                               0,
+                               &NuddcAsioDriver::PanelWatcherThreadProc,
+                               ctx,
+                               CREATE_SUSPENDED,
+                               nullptr);
+    }
+
+    if (hThread != nullptr) {
+        // R2: Lower priority BEFORE ResumeThread so watcher can never preempt the RT audio worker.
+        (void)SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
+        if (ResumeThread(hThread) != static_cast<DWORD>(-1)) {
+            m_lc.hPanelWatcherThread = hThread;
+            // Wait briefly until initial RegNotifyChangeKeyValue + initial check complete
+            // so the watcher is parked in INFINITE wait before m_workerThread.Start().
+            (void)WaitForSingleObject(m_lc.hPanelWatcherArmedEvent, 50U);
             return;
         }
-    } else {
-        ResetEvent(m_lc.hPanelWatcherCancelEvent);
+#if defined(_MSC_VER)
+#pragma warning(suppress : 6258)
+#endif
+        (void)TerminateThread(hThread, 0);
+        CloseHandle(hThread);
     }
 
-    auto* ctx = static_cast<PanelWatcherContext*>(
-        HeapAlloc(GetProcessHeap(), 0, sizeof(PanelWatcherContext)));
-    if (ctx == nullptr) {
-        if (hProcess != nullptr) {
-            CloseHandle(hProcess);
-        }
-        return;
-    }
-
-    ctx->driver         = this;
-    ctx->hProcess       = hProcess;
-    ctx->hCancelEvent   = m_lc.hPanelWatcherCancelEvent;
-    ctx->expectedBufGen = expectedBufGen;
-
-    HANDLE hThread = CreateThread(nullptr,
-                                  0,
-                                  &NuddcAsioDriver::PanelWatcherThreadProc,
-                                  ctx,
-                                  0,
-                                  nullptr);
-    if (hThread == nullptr) {
+    m_playbackWatchActive.store(false, std::memory_order_seq_cst);
+    m_panelProcessActive.store(false, std::memory_order_seq_cst);
+    if (ctx != nullptr) {
         HeapFree(GetProcessHeap(), 0, ctx);
-        if (hProcess != nullptr) {
-            CloseHandle(hProcess);
-        }
-        return;
     }
-
-    m_lc.hPanelWatcherThread = hThread;
+    CloseHandleAndNull(hProcess);
 }
 
-void NuddcAsioDriver::StopPanelWatcherLocked() noexcept
+NUDDC_NOINLINE void NuddcAsioDriver::StopPanelWatcherLocked() noexcept
 {
+    m_playbackWatchActive.store(false, std::memory_order_seq_cst);
+    m_panelProcessActive.store(false, std::memory_order_seq_cst);
     if (m_lc.hPanelWatcherCancelEvent != nullptr) {
         SetEvent(m_lc.hPanelWatcherCancelEvent);
     }
     if (m_lc.hPanelWatcherThread != nullptr) {
         WaitForSingleObject(m_lc.hPanelWatcherThread, INFINITE);
-        CloseHandle(m_lc.hPanelWatcherThread);
-        m_lc.hPanelWatcherThread = nullptr;
+        CloseHandleAndNull(m_lc.hPanelWatcherThread);
+    }
+}
+
+NUDDC_NOINLINE void NuddcAsioDriver::ReleasePlaybackWatchLocked() noexcept
+{
+    m_playbackWatchActive.store(false, std::memory_order_seq_cst);
+    if (!m_panelProcessActive.load(std::memory_order_seq_cst)) {
+        StopPanelWatcherLocked();
     }
 }
 
@@ -892,55 +920,82 @@ DWORD WINAPI NuddcAsioDriver::PanelWatcherThreadProc(LPVOID param) noexcept
 
     NuddcAsioDriver* const driver         = ctx->driver;
     HANDLE                 hProcess       = ctx->hProcess;
-    HANDLE const           hCancelEvent   = ctx->hCancelEvent;
     const uint64_t         expectedBufGen = ctx->expectedBufGen;
     HeapFree(GetProcessHeap(), 0, ctx);
 
-    HKEY   hRegKey   = nullptr;
-    HANDLE hRegEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (driver == nullptr) {
+        CloseHandleAndNull(hProcess);
+        return 0;
+    }
 
-    auto armRegNotify = [&]() noexcept -> bool {
-        if (hRegEvent == nullptr) {
-            return false;
-        }
-        if (hRegKey == nullptr) {
-            if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                              kUserConfigRegSubKey,
-                              0,
-                              KEY_NOTIFY | KEY_QUERY_VALUE,
-                              &hRegKey) != ERROR_SUCCESS) {
-                hRegKey = nullptr;
-                return false;
-            }
-        }
-        if (RegNotifyChangeKeyValue(hRegKey,
-                                    FALSE,
-                                    REG_NOTIFY_CHANGE_LAST_SET,
-                                    hRegEvent,
-                                    TRUE) != ERROR_SUCCESS) {
-            RegCloseKey(hRegKey);
-            hRegKey = nullptr;
-            return false;
-        }
-        return true;
-    };
+    // Both events live in m_lc and are closed only in CloseEvents() after StopPanelWatcherLocked() joins.
+    HANDLE const hCancelEvent     = driver->m_lc.hPanelWatcherCancelEvent;
+    HANDLE const hArmedEvent      = driver->m_lc.hPanelWatcherArmedEvent;
+    const bool   startedWithPanel = (hProcess != nullptr);
+    bool         panelActiveOwned = startedWithPanel;
+    HKEY         hRegKey          = nullptr;
+    HANDLE       hRegEvent        = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-    bool regArmed = armRegNotify();
-    bool processExited = (hProcess == nullptr);
-    uint64_t exitTick = processExited ? GetTickCount64() : 0ULL;
+    bool               regArmed         = ArmPrefBufRegNotifyKey(hRegKey, hRegEvent, kUserConfigRegSubKey);
+    bool               panelGraceActive = false;
+    bool               graceTimedOut    = false;
+    uint64_t           exitTick         = 0ULL;
     constexpr uint64_t kPostExitWatchMs = 120000ULL;
 
-    for (;;) {
-        if (driver == nullptr ||
-            driver->m_bufferGen.load(std::memory_order_acquire) != expectedBufGen) {
+    bool shouldRun = (hCancelEvent != nullptr) &&
+                     (driver->m_bufferGen.load(std::memory_order_acquire) == expectedBufGen);
+    // Pure-playback mode: never fall back to polling if HKCU watch could not be armed.
+    if (shouldRun && !startedWithPanel && !regArmed) {
+        shouldRun = false;
+    }
+    // R4: Initial check strictly AFTER arming and BEFORE signaling hArmedEvent.
+    if (shouldRun && driver->CheckAndNotifyPreferredBufferChange(expectedBufGen)) {
+        shouldRun = false;
+    }
+    // Clear m_panelProcessActive strictly BEFORE signaling hArmedEvent on early exit.
+    if (!shouldRun && panelActiveOwned) {
+        panelActiveOwned = false;
+        driver->m_panelProcessActive.store(false, std::memory_order_seq_cst);
+    }
+    // R1: Signal hArmedEvent after initial arm + check (and on every early exit).
+    if (hArmedEvent != nullptr) {
+        SetEvent(hArmedEvent);
+    }
+
+    while (shouldRun) {
+        if (driver->m_bufferGen.load(std::memory_order_acquire) != expectedBufGen) {
             break;
+        }
+
+        // R3: Zero periodic polling whenever regArmed == true.
+        DWORD waitTimeoutMs = INFINITE;
+        if (panelGraceActive) {
+            const uint64_t elapsedMs = GetTickCount64() - exitTick;
+            if (ShouldExpirePrefBufGrace(true, graceTimedOut, WAIT_TIMEOUT, elapsedMs, kPostExitWatchMs)) {
+                panelGraceActive = false;
+                graceTimedOut    = false;
+                if (panelActiveOwned) {
+                    panelActiveOwned = false;
+                    driver->m_panelProcessActive.store(false, std::memory_order_seq_cst);
+                }
+                if (!driver->m_playbackWatchActive.load(std::memory_order_seq_cst) || !regArmed) {
+                    break;
+                }
+            } else {
+                const DWORD remainingMs = static_cast<DWORD>(kPostExitWatchMs - elapsedMs);
+                waitTimeoutMs = (regArmed || remainingMs < 1000U) ? remainingMs : 1000U;
+            }
+        } else if (!regArmed) {
+            if (hProcess == nullptr) {
+                break;
+            }
+            waitTimeoutMs = 1000U;
         }
 
         HANDLE waitHandles[3] = { hCancelEvent, nullptr, nullptr };
         DWORD  handleCount    = 1U;
         DWORD  procIdx        = 0xFFFFFFFFU;
         DWORD  regIdx         = 0xFFFFFFFFU;
-
         if (hProcess != nullptr) {
             procIdx = handleCount;
             waitHandles[handleCount++] = hProcess;
@@ -950,42 +1005,36 @@ DWORD WINAPI NuddcAsioDriver::PanelWatcherThreadProc(LPVOID param) noexcept
             waitHandles[handleCount++] = hRegEvent;
         }
 
-        const DWORD pollMs = regArmed ? 5000U : 1000U;
-        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, pollMs);
+        const bool  waitedFullGrace = panelGraceActive && regArmed && (waitTimeoutMs < (INFINITE - 1U));
+        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, waitTimeoutMs);
         if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) {
             break;
         }
 
+        graceTimedOut = (waitRes == WAIT_TIMEOUT && waitedFullGrace);
         if (procIdx != 0xFFFFFFFFU && waitRes == (WAIT_OBJECT_0 + procIdx)) {
-            CloseHandle(hProcess);
-            hProcess      = nullptr;
-            processExited = true;
-            exitTick      = GetTickCount64();
+            CloseHandleAndNull(hProcess);
+            panelGraceActive = true;
+            graceTimedOut    = false;
+            exitTick         = GetTickCount64();
         }
-        if (regIdx != 0xFFFFFFFFU && waitRes == (WAIT_OBJECT_0 + regIdx)) {
-            regArmed = armRegNotify();
-        } else if (!regArmed) {
-            regArmed = armRegNotify();
+        if ((regIdx != 0xFFFFFFFFU && waitRes == (WAIT_OBJECT_0 + regIdx)) || !regArmed) {
+            regArmed = ArmPrefBufRegNotifyKey(hRegKey, hRegEvent, kUserConfigRegSubKey);
         }
-
         if (driver->CheckAndNotifyPreferredBufferChange(expectedBufGen)) {
             break;
         }
-
-        if (processExited && (GetTickCount64() - exitTick) >= kPostExitWatchMs) {
-            break;
-        }
     }
 
+    // R5: Clear m_panelProcessActive on ALL exit paths when startedWithPanel.
+    if (panelActiveOwned) {
+        driver->m_panelProcessActive.store(false, std::memory_order_seq_cst);
+    }
     if (hRegKey != nullptr) {
         RegCloseKey(hRegKey);
     }
-    if (hRegEvent != nullptr) {
-        CloseHandle(hRegEvent);
-    }
-    if (hProcess != nullptr) {
-        CloseHandle(hProcess);
-    }
+    CloseHandleAndNull(hRegEvent);
+    CloseHandleAndNull(hProcess);
     return 0;
 }
 
@@ -1091,7 +1140,7 @@ NUDDC_NOINLINE ULONG STDMETHODCALLTYPE NuddcAsioDriver::Release()
 {
     const LONG remaining = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (remaining == 0) {
-        if (m_workerThread.IsOnWorkerThread()) {
+        if (IsOnWorkerThreadCold()) {
             // Pathological host dropped final COM ref synchronously on the audio worker thread
             // (e.g. inside bufferSwitch()). Pin our DLL and defer destruction until ThreadEntryProc
             // clears m_workerThreadId and finishes every member access.
@@ -1490,25 +1539,17 @@ bool NuddcAsioDriver::IsShmActiveRangeFullyLocked() const noexcept
 
 NUDDC_NOINLINE void NuddcAsioDriver::CloseNotifyEvent() noexcept
 {
-    if (m_lc.hNotifyEvent != nullptr) {
-        CloseHandle(m_lc.hNotifyEvent);
-        m_lc.hNotifyEvent = nullptr;
-    }
+    CloseHandleAndNull(m_lc.hNotifyEvent);
 }
 
 void NuddcAsioDriver::CloseEvents() noexcept
 {
     CloseNotifyEvent();
     AcquireSRWLockExclusive(&m_shm.shmLock);
-    if (m_lc.hIoCancelEvent != nullptr) {
-        CloseHandle(m_lc.hIoCancelEvent);
-        m_lc.hIoCancelEvent = nullptr;
-    }
+    CloseHandleAndNull(m_lc.hIoCancelEvent);
     ReleaseSRWLockExclusive(&m_shm.shmLock);
-    if (m_lc.hPanelWatcherCancelEvent != nullptr) {
-        CloseHandle(m_lc.hPanelWatcherCancelEvent);
-        m_lc.hPanelWatcherCancelEvent = nullptr;
-    }
+    CloseHandleAndNull(m_lc.hPanelWatcherCancelEvent);
+    CloseHandleAndNull(m_lc.hPanelWatcherArmedEvent);
 }
 
 NUDDC_NOINLINE void NuddcAsioDriver::FreeDoubleBuffers(bool releaseBackingVa) noexcept
@@ -1613,6 +1654,59 @@ NUDDC_NOINLINE void NuddcAsioDriver::ReleaseStreamAndReopenHandle() noexcept
     }
 }
 
+NUDDC_NOINLINE bool NuddcAsioDriver::IsOnWorkerThreadCold() const noexcept
+{
+    return m_workerThread.IsOnWorkerThread();
+}
+
+NUDDC_NOINLINE bool NuddcAsioDriver::HasActiveStreamOrWorker() const noexcept
+{
+    return m_running.load(std::memory_order_acquire) ||
+           m_workerThread.IsRunning() ||
+           m_workerThread.HasThreadHandle();
+}
+
+NUDDC_NOINLINE bool NuddcAsioDriver::EnsureIoCancelEventLocked() noexcept
+{
+    if (m_lc.hIoCancelEvent != nullptr) {
+        ResetEvent(m_lc.hIoCancelEvent);
+        return true;
+    }
+    HANDLE hIoCancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (hIoCancel == nullptr) {
+        return false;
+    }
+    AcquireSRWLockExclusive(&m_shm.shmLock);
+    if (m_lc.hIoCancelEvent == nullptr) {
+        m_lc.hIoCancelEvent = hIoCancel;
+        hIoCancel = nullptr;
+    }
+    ReleaseSRWLockExclusive(&m_shm.shmLock);
+    CloseHandleAndNull(hIoCancel);
+    ResetEvent(m_lc.hIoCancelEvent);
+    return true;
+}
+
+NUDDC_NOINLINE ASIOError NuddcAsioDriver::AbortStartLocked(bool stopKernel,
+                                                           bool setReapply,
+                                                           ASIOError code,
+                                                           const char* msg) noexcept
+{
+    if (stopKernel) {
+        StopKernelStreamBestEffort();
+    } else {
+        ShmStoreRelease32(&m_shm.shmHeader->Producer.ProducerFlags, 0U);
+    }
+    ShmStoreRelease64(&m_shm.shmHeader->Producer.WriteFrameIndex, 0ULL);
+    if (setReapply) {
+        m_lc.needsFormatReapply = true;
+    }
+    if (msg != nullptr) {
+        SetErrorText(msg);
+    }
+    return code;
+}
+
 NUDDC_NOINLINE ASIOError NuddcAsioDriver::FailCreateBuffersReleaseStream(
     ASIOError code,
     const char* msg) noexcept
@@ -1633,9 +1727,7 @@ NUDDC_NOINLINE void NuddcAsioDriver::Shutdown() noexcept
 
     StopPanelWatcherLocked();
 
-    if (m_running.load(std::memory_order_acquire) ||
-        m_workerThread.IsRunning() ||
-        m_workerThread.HasThreadHandle()) {
+    if (HasActiveStreamOrWorker()) {
         (void)stop();
     } else if (m_lc.streamOpened) {
         StopKernelStreamBestEffort();
@@ -2001,7 +2093,7 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
 {
     (void)sysHandle;
 
-    if (m_workerThread.IsOnWorkerThread()) {
+    if (IsOnWorkerThreadCold()) {
         SetErrorText("Re-entrant init() from ASIO callback thread is not allowed");
         return ASIOFalse;
     }
@@ -2022,19 +2114,12 @@ ASIOBool NuddcAsioDriver::init(void* sysHandle)
     // Create manual-reset IOCTL retry cancel event once for the initialized lifetime
     // so SignalPendingIoCancel() never races with ReleaseStreamAndReopenHandle()
     // and never interrupts an active worker thread on a no-op setSampleRate().
-    HANDLE hIoCancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (hIoCancel == nullptr) {
+    if (!EnsureIoCancelEventLocked()) {
         const DWORD evtErr = GetLastError();
         SetErrorMessage("CreateEventW(cancel) failed (err=%lu)", evtErr);
         ResetDeviceHandleExclusive(INVALID_HANDLE_VALUE, true);
         return ASIOFalse;
     }
-    AcquireSRWLockExclusive(&m_shm.shmLock);
-    if (m_lc.hIoCancelEvent != nullptr) {
-        CloseHandle(m_lc.hIoCancelEvent);
-    }
-    m_lc.hIoCancelEvent = hIoCancel;
-    ReleaseSRWLockExclusive(&m_shm.shmLock);
 
     // Initialize default sample rate and ASIO-unclamped tuning cache from live device stats.
     uint32_t initialRateHz = 44100U;
@@ -2077,7 +2162,7 @@ void NuddcAsioDriver::getErrorMessage(char* string)
 // 5. start
 ASIOError NuddcAsioDriver::start()
 {
-    if (m_workerThread.IsOnWorkerThread()) {
+    if (IsOnWorkerThreadCold()) {
         SetErrorText("Re-entrant start() from ASIO callback thread is not allowed");
         return ASE_InvalidMode;
     }
@@ -2142,118 +2227,135 @@ ASIOError NuddcAsioDriver::start()
         return ASE_NotPresent;
     }
 
-    // 1. Read ASIO-clamped ActiveUrbMs / ActiveQueueCount directly from kernel-published SHM
-    //    (0 extra GET_STATS syscall on fresh createBuffers() -> start()); fall back to GET_STATS
-    //    only if SHM fields are uninitialized.
+    // 1. Resolve ASIO-clamped (UrbMs, QueueCount, BatchMult) + SIMD mode, prime ring, and
+    //    start kernel Isoch OUT (EP 0x01) + Feedback IN (EP 0x81) URB engine with cancelable
+    //    ERROR_BUSY retry and mid-wait live tuning/SIMD re-priming.
     uint32_t effectiveUrbMs      = ClampAsioUrbMsForRate(m_cachedUrbMs.load(std::memory_order_relaxed), rateHz);
     uint32_t effectiveQueueCount = ClampAsioQueueCountForRate(m_cachedQueueCount.load(std::memory_order_relaxed), rateHz, effectiveUrbMs);
-    if (!statsFresh) {
-        SyncCachedTuningFromShmOrStats(rateHz, false, &effectiveUrbMs, &effectiveQueueCount);
-    }
-
-    const uint32_t packedMode   = ShmLoadAcquire32(&m_shm.shmHeader->Consumer.RequestedSimdMode);
-    const uint32_t reqSimd      = NUDDC_SHM_UNPACK_SIMD_MODE(packedMode);
-    const uint32_t reqBatchMult = NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_SHM_UNPACK_BATCH_CODE(packedMode));
-    m_cachedBatchMult.store(reqBatchMult, std::memory_order_relaxed);
-
-    const RingWatermarks wm     = ComputeRingWatermarks(bufFrames,
-                                                        effectiveUrbMs,
-                                                        rateHz,
-                                                        m_shm.ringCapacityFrames,
-                                                        effectiveQueueCount,
-                                                        reqBatchMult);
-    const uint32_t targetFill   = wm.targetFill;
-    const uint32_t lowWaterMark = wm.lowWaterMark;
-    const uint32_t queueFrames  = static_cast<uint32_t>(
-        (static_cast<uint64_t>(effectiveUrbMs) *
-         static_cast<uint64_t>(effectiveQueueCount) *
-         static_cast<uint64_t>(rateHz) + 999ULL) / 1000ULL) + 8U;
-    const uint32_t desiredPreroll =
-        ((std::max)(targetFill, queueFrames + lowWaterMark) + 7U) & ~7U;
-    const uint32_t halfRing     = (m_shm.ringCapacityFrames / 2U) & ~7U;
-    const uint32_t maxPreroll   = (m_shm.ringCapacityFrames > bufFrames * 2U)
-        ? halfRing
-        : (std::min)(bufFrames & ~7U, halfRing);
-    const uint32_t prerollFrames = (std::min)(desiredPreroll, maxPreroll);
-
-    const uint32_t silenceWord = (m_shm.shmHeader->Meta.FormatTag == NUDDC_FMT_PCM_S32LE)
+    uint32_t reqSimd             = 0xFFFFFFFFU;
+    uint32_t reqBatchMult        = 0U;
+    const uint32_t silenceWord   = (m_shm.shmHeader->Meta.FormatTag == NUDDC_FMT_PCM_S32LE)
         ? NUDDC_SILENCE_WORD_PCM
         : m_shm.shmHeader->Meta.SilenceWord;
-    const StereoInterleaveFn initInterleaveFn = ResolvePcmS32InterleaverForMode(reqSimd);
+    StereoInterleaveFn initInterleaveFn = nullptr;
+    uint32_t           prerollFrames    = 0U;
+    DWORD              startErr         = ERROR_SUCCESS;
+    bool               startOk          = false;
 
-    // Per ASIO 2.2 spec, interleave host pre-filled Buffer B (index 1) into the tail of
-    // prerollFrames (all-zero silence for hosts that don't pre-fill; lossless for hosts that do).
-    if (m_shm.shmHeader->Meta.FormatTag == NUDDC_FMT_PCM_S32LE) {
-        const uint32_t prefillFrames  = (std::min)(bufFrames, prerollFrames);
-        const uint32_t leadingSilence = prerollFrames - prefillFrames;
-        if (leadingSilence > 0U) {
-            WriteSilenceToRingForMode(m_shm.ringBase,
-                                      m_shm.ringCapacityFrames,
-                                      0ULL,
-                                      leadingSilence,
-                                      silenceWord,
-                                      reqSimd);
+    for (uint32_t attempt = 0U; attempt <= kBusyRetryMaxAttempts; ++attempt) {
+        if (m_cancelPendingIo.load(std::memory_order_acquire) ||
+            (attempt > 0U && !WaitBusyRetrySlice(m_lc.hIoCancelEvent, m_cancelPendingIo))) {
+            startErr = ERROR_OPERATION_ABORTED;
+            break;
         }
-        if (prefillFrames > 0U) {
-            // leadingSilence + prefillFrames == prerollFrames <= m_shm.ringCapacityFrames / 2
-            // (strictly non-wrapping; direct kernel call avoids duplicating WriteInterleavedToRing in .text$01hot).
-            initInterleaveFn(m_shm.ringBase + static_cast<size_t>(leadingSilence) * 2U,
-                             m_lc.channelBuffers[0][1],
-                             m_lc.channelBuffers[1][1],
-                             prefillFrames);
+
+        uint32_t nextUrbMs      = effectiveUrbMs;
+        uint32_t nextQueueCount = effectiveQueueCount;
+        const uint32_t packed   = ShmLoadAcquire32(&m_shm.shmHeader->Consumer.RequestedSimdMode);
+        const uint32_t nextSimd = NUDDC_SHM_UNPACK_SIMD_MODE(packed);
+        uint32_t nextBatchMult  = NUDDC_ASIO_BATCH_CODE_TO_MULT(NUDDC_SHM_UNPACK_BATCH_CODE(packed));
+        if ((attempt > 0U || !statsFresh) &&
+            SyncCachedTuningFromStats(rateHz, true, &nextUrbMs, &nextQueueCount)) {
+            nextBatchMult = NormalizeAsioBatchMultiplier(m_cachedBatchMult.load(std::memory_order_relaxed));
+        } else {
+            m_cachedBatchMult.store(nextBatchMult, std::memory_order_relaxed);
         }
-    } else {
-        WriteSilenceToRingForMode(m_shm.ringBase,
-                                  m_shm.ringCapacityFrames,
-                                  0ULL,
-                                  prerollFrames,
-                                  silenceWord,
-                                  reqSimd);
+
+        if (attempt == 0U ||
+            nextUrbMs != effectiveUrbMs ||
+            nextQueueCount != effectiveQueueCount ||
+            nextBatchMult != reqBatchMult ||
+            nextSimd != reqSimd) {
+            effectiveUrbMs      = nextUrbMs;
+            effectiveQueueCount = nextQueueCount;
+            reqBatchMult        = nextBatchMult;
+            reqSimd             = nextSimd;
+
+            uint32_t lowWaterMark = 0U;
+            prerollFrames = ComputeAsioPrerollFrames(bufFrames,
+                                                     effectiveUrbMs,
+                                                     rateHz,
+                                                     m_shm.ringCapacityFrames,
+                                                     effectiveQueueCount,
+                                                     reqBatchMult,
+                                                     &lowWaterMark);
+            initInterleaveFn = ResolvePcmS32InterleaverForMode(reqSimd);
+
+            // Per ASIO 2.2 spec, interleave host pre-filled Buffer B (index 1) into the tail of
+            // prerollFrames (all-zero silence for hosts that don't pre-fill; lossless for hosts that do).
+            if (m_shm.shmHeader->Meta.FormatTag == NUDDC_FMT_PCM_S32LE) {
+                const uint32_t prefillFrames  = (std::min)(bufFrames, prerollFrames);
+                const uint32_t leadingSilence = prerollFrames - prefillFrames;
+                if (leadingSilence > 0U) {
+                    WriteSilenceToRingForMode(m_shm.ringBase,
+                                              m_shm.ringCapacityFrames,
+                                              0ULL,
+                                              leadingSilence,
+                                              silenceWord,
+                                              reqSimd);
+                }
+                if (prefillFrames > 0U) {
+                    // leadingSilence + prefillFrames == prerollFrames <= m_shm.ringCapacityFrames / 2
+                    // (strictly non-wrapping; direct kernel call avoids duplicating WriteInterleavedToRing in .text$01hot).
+                    initInterleaveFn(m_shm.ringBase + static_cast<size_t>(leadingSilence) * 2U,
+                                     m_lc.channelBuffers[0][1],
+                                     m_lc.channelBuffers[1][1],
+                                     prefillFrames);
+                }
+            } else {
+                WriteSilenceToRingForMode(m_shm.ringBase,
+                                          m_shm.ringCapacityFrames,
+                                          0ULL,
+                                          prerollFrames,
+                                          silenceWord,
+                                          reqSimd);
+            }
+
+            ShmStoreRelease32(&m_shm.shmHeader->Producer.NotifyThreshold, lowWaterMark);
+            ShmStoreRelease64(&m_shm.shmHeader->Producer.ProducerBlocksDone, 0ULL);
+            ShmStoreRelease32(&m_shm.shmHeader->Producer.ProducerFlags, NUDDC_PROD_FLAG_PRIMED);
+            ShmStoreRelease64(&m_shm.shmHeader->Producer.WriteFrameIndex, static_cast<uint64_t>(prerollFrames));
+        }
+
+        if (m_cancelPendingIo.load(std::memory_order_acquire)) {
+            startErr = ERROR_OPERATION_ABORTED;
+            break;
+        }
+
+        ResetEvent(m_lc.hNotifyEvent);
+        DWORD bytesReturned = 0U;
+        if (DeviceIoControl(m_lc.hDevice,
+                            IOCTL_NUDDC_START,
+                            nullptr,
+                            0U,
+                            nullptr,
+                            0U,
+                            &bytesReturned,
+                            nullptr) != FALSE) {
+            startErr = ERROR_SUCCESS;
+            startOk  = true;
+            break;
+        }
+        startErr = GetLastError();
+        if (startErr != ERROR_BUSY) {
+            break;
+        }
     }
-
-    ShmStoreRelease32(&m_shm.shmHeader->Producer.NotifyThreshold, lowWaterMark);
-    ShmStoreRelease64(&m_shm.shmHeader->Producer.ProducerBlocksDone, 0ULL);
-    ShmStoreRelease32(&m_shm.shmHeader->Producer.ProducerFlags, NUDDC_PROD_FLAG_PRIMED);
-    ShmStoreRelease64(&m_shm.shmHeader->Producer.WriteFrameIndex, static_cast<uint64_t>(prerollFrames));
-
-    ResetEvent(m_lc.hNotifyEvent);
-
-    // 2. Start kernel Isoch OUT (EP 0x01) + Feedback IN (EP 0x81) URB engine.
-    DWORD bytesReturned = 0;
-    DWORD startErr      = ERROR_SUCCESS;
-    if (!DeviceIoControlRetryBusy(m_lc.hDevice,
-                                  IOCTL_NUDDC_START,
-                                  nullptr,
-                                  0U,
-                                  nullptr,
-                                  0U,
-                                  m_lc.hIoCancelEvent,
-                                  m_cancelPendingIo,
-                                  bytesReturned,
-                                  startErr)) {
-        ShmStoreRelease32(&m_shm.shmHeader->Producer.ProducerFlags, 0U);
-        ShmStoreRelease64(&m_shm.shmHeader->Producer.WriteFrameIndex, 0ULL);
+    if (!startOk) {
         if (startErr == ERROR_OPERATION_ABORTED) {
-            SetErrorText("ASIO start cancelled");
-            return ASE_NotPresent;
+            return AbortStartLocked(false, false, ASE_NotPresent, "ASIO start cancelled");
         }
         if (startErr == ERROR_BUSY) {
-            m_lc.needsFormatReapply = true;
-            SetErrorText(kWasapiBusyErrorMsg);
-            return ASE_NotPresent;
+            return AbortStartLocked(false, true, ASE_NotPresent, kWasapiBusyErrorMsg);
         }
         SetErrorMessage("IOCTL_NUDDC_START failed (err=%lu)", startErr);
-        return ASE_HWMalfunction;
+        return AbortStartLocked(false, false, ASE_HWMalfunction, nullptr);
     }
 
     // If stop()/disposeBuffers()/Shutdown() arrived concurrently while IOCTL_NUDDC_START
     // was completing, halt the kernel engine immediately instead of leaking a running stream.
     if (m_cancelPendingIo.load(std::memory_order_acquire)) {
-        StopKernelStreamBestEffort();
-        ShmStoreRelease64(&m_shm.shmHeader->Producer.WriteFrameIndex, 0ULL);
-        m_lc.needsFormatReapply = true;
-        SetErrorText("ASIO start cancelled");
-        return ASE_NotPresent;
+        return AbortStartLocked(true, true, ASE_NotPresent, "ASIO start cancelled");
     }
 
     // 3. Read post-IOCTL_NUDDC_START Consumer.ActiveUrbMs/ActiveQueueCount, reset monotonic
@@ -2273,11 +2375,9 @@ ASIOError NuddcAsioDriver::start()
 
     m_workerThread.ResetPositionTracking();
 
-    // Advance reset generation and snapshot active buffer generation for this stream run so
-    // any stale detached notifier or post-disposeBuffers() prefBuf check self-cancels cleanly.
+    // Advance reset generation so any stale detached notifier self-cancels cleanly.
     const uint64_t streamResetGen = m_resetGen.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
     m_activeStreamResetGen.store(streamResetGen, std::memory_order_release);
-    m_activeStreamBufGen.store(m_bufferGen.load(std::memory_order_acquire), std::memory_order_release);
 
     const bool hostSupportsLatencies = m_hostSupportsLatenciesChanged.load(std::memory_order_acquire);
     const bool hostSupportsReset     = m_hostSupportsResetRequest.load(std::memory_order_acquire);
@@ -2287,6 +2387,19 @@ ASIOError NuddcAsioDriver::start()
         // on non-elevated Windows 10/11 processes whose VirtualLock fit within existing quota.
         // Default (opt-in OFF) never mutates host WorkingSet policy (preserves M4 quota fallback).
         (void)TryExpandProcessWorkingSet(0U);
+    }
+
+    // Arm cold playback-scoped HKCU PreferredBufferFrames watcher BEFORE launching the RT
+    // worker (BELOW_NORMAL + parked in INFINITE wait -> 0 RT syscalls / 0 polling).
+    const bool wantPlaybackWatch = hostSupportsReset && (m_lc.callbacks.asioMessage != nullptr);
+    if (wantPlaybackWatch) {
+        const uint64_t expectedBufGen = m_bufferGen.load(std::memory_order_acquire);
+        m_playbackWatchActive.store(true, std::memory_order_seq_cst);
+        if (m_lc.hPanelWatcherThread == nullptr ||
+            !m_panelProcessActive.load(std::memory_order_seq_cst) ||
+            WaitForSingleObject(m_lc.hPanelWatcherThread, 0U) != WAIT_TIMEOUT) {
+            StartPanelWatcherLocked(nullptr, expectedBufGen);
+        }
     }
 
     MmcssThreadConfig cfg{};
@@ -2311,8 +2424,6 @@ ASIOError NuddcAsioDriver::start()
     cfg.unexpectedStopCtx         = this;
     cfg.onLatenciesChanged        = hostSupportsLatencies ? &NuddcAsioDriver::OnLatenciesChangedThunk : nullptr;
     cfg.latenciesChangedCtx       = this;
-    cfg.onCheckPrefBufChange      = hostSupportsReset ? &NuddcAsioDriver::OnPrefBufCheckThunk : nullptr;
-    cfg.prefBufCheckCtx           = this;
     cfg.onWorkerExitFinal         = &NuddcAsioDriver::DeferredDestroyTrampoline;
     cfg.workerExitCtx             = this;
     cfg.externalRunningFlag       = &m_running;
@@ -2320,12 +2431,11 @@ ASIOError NuddcAsioDriver::start()
     cfg.memoryPinned              = m_doubleBuf.IsLocked() && IsShmActiveRangeFullyLocked();
 
     if (!m_workerThread.Start(cfg)) {
+        if (wantPlaybackWatch) {
+            ReleasePlaybackWatchLocked();
+        }
         m_running.store(false, std::memory_order_release);
-        StopKernelStreamBestEffort();
-        ShmStoreRelease64(&m_shm.shmHeader->Producer.WriteFrameIndex, 0ULL);
-        m_lc.needsFormatReapply = true;
-        SetErrorText("Failed to create MMCSS audio worker thread");
-        return ASE_HWMalfunction;
+        return AbortStartLocked(true, true, ASE_HWMalfunction, "Failed to create MMCSS audio worker thread");
     }
 
     return ASE_OK;
@@ -2334,7 +2444,7 @@ ASIOError NuddcAsioDriver::start()
 // 6. stop
 NUDDC_NOINLINE ASIOError NuddcAsioDriver::stop()
 {
-    const bool onWorkerThread = m_workerThread.IsOnWorkerThread();
+    const bool onWorkerThread = IsOnWorkerThreadCold();
 
     // Cancel-Before-Lock: invalidate any pending detached reset notifier and wake any
     // 400ms ERROR_BUSY retry immediately before acquiring m_lc.lifecycleLock.
@@ -2344,6 +2454,7 @@ NUDDC_NOINLINE ASIOError NuddcAsioDriver::stop()
     if (onWorkerThread) {
         // Re-entrant stop() from inside bufferSwitch(): never self-join and never block
         // on a peer thread holding m_lc.lifecycleLock while waiting for this worker to exit.
+        m_playbackWatchActive.store(false, std::memory_order_seq_cst);
         m_doubleBufNeedsZero.store(true, std::memory_order_release);
         m_running.store(false, std::memory_order_release);
         m_workerThread.RequestAsyncStop();
@@ -2358,12 +2469,20 @@ NUDDC_NOINLINE ASIOError NuddcAsioDriver::stop()
             SwitchToThread();
         }
         if (!gotLock) {
-            // Peer thread is already stopping/joining this worker and will issue IOCTL_NUDDC_STOP.
+            // Peer thread is already stopping/joining this worker and will issue IOCTL_NUDDC_STOP
+            // and stop any playback-scoped registry watcher.
             return ASE_OK;
         }
         if (!m_initialized.load(std::memory_order_acquire)) {
             LeaveCriticalSection(&m_lc.lifecycleLock);
             return ASE_NotPresent;
+        }
+        // Re-clear m_playbackWatchActive under lifecycleLock so a concurrent controlPanel()
+        // that ran while we spun on TryEnterCriticalSection cannot leave it stuck true.
+        m_playbackWatchActive.store(false, std::memory_order_seq_cst);
+        if (!m_panelProcessActive.load(std::memory_order_seq_cst) &&
+            m_lc.hPanelWatcherCancelEvent != nullptr) {
+            SetEvent(m_lc.hPanelWatcherCancelEvent);
         }
         m_running.store(false, std::memory_order_release);
         StopKernelStreamBestEffort();
@@ -2377,9 +2496,8 @@ NUDDC_NOINLINE ASIOError NuddcAsioDriver::stop()
         return ASE_NotPresent;
     }
 
-    if (!m_running.load(std::memory_order_acquire) &&
-        !m_workerThread.IsRunning() &&
-        !m_workerThread.HasThreadHandle()) {
+    if (!HasActiveStreamOrWorker()) {
+        ReleasePlaybackWatchLocked();
         if (m_doubleBufNeedsZero.exchange(false, std::memory_order_acq_rel)) {
             m_doubleBuf.ZeroActive();
         }
@@ -2394,6 +2512,8 @@ NUDDC_NOINLINE ASIOError NuddcAsioDriver::stop()
     m_running.store(false, std::memory_order_release);
     m_stoppingWorker.store(false, std::memory_order_release);
     m_workerThread.ResetPositionTracking();
+
+    ReleasePlaybackWatchLocked();
 
     StopKernelStreamBestEffort();
 
@@ -2495,7 +2615,7 @@ ASIOError NuddcAsioDriver::getSampleRate(ASIOSampleRate* sampleRate)
 // 12. setSampleRate
 ASIOError NuddcAsioDriver::setSampleRate(ASIOSampleRate sampleRate)
 {
-    if (m_workerThread.IsOnWorkerThread()) {
+    if (IsOnWorkerThreadCold()) {
         if (!m_initialized.load(std::memory_order_acquire)) {
             return ASE_NotPresent;
         }
@@ -2532,9 +2652,7 @@ ASIOError NuddcAsioDriver::setSampleRate(ASIOSampleRate sampleRate)
     }
 
     const uint32_t curRateHz = m_sampleRateHz.load(std::memory_order_acquire);
-    if (m_running.load(std::memory_order_acquire) ||
-        m_workerThread.IsRunning() ||
-        m_workerThread.HasThreadHandle()) {
+    if (HasActiveStreamOrWorker()) {
         if (m_workerThread.IsRunning()) {
             return (newRateHz == curRateHz) ? ASE_OK : ASE_InvalidMode;
         }
@@ -2707,7 +2825,7 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
                                          ASIOInt32 bufferSize,
                                          ASIOCallbacks* callbacks)
 {
-    if (m_workerThread.IsOnWorkerThread()) {
+    if (IsOnWorkerThreadCold()) {
         SetErrorText("Re-entrant createBuffers() from ASIO callback thread is not allowed");
         return ASE_InvalidMode;
     }
@@ -2759,24 +2877,12 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
     // 1. Create auto-reset kernel NotifyEvent and ensure manual-reset IoCancel event exists.
     CloseNotifyEvent();
     m_lc.hNotifyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (m_lc.hIoCancelEvent == nullptr) {
-        HANDLE hIoCancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        AcquireSRWLockExclusive(&m_shm.shmLock);
-        if (m_lc.hIoCancelEvent == nullptr && hIoCancel != nullptr) {
-            m_lc.hIoCancelEvent = hIoCancel;
-            hIoCancel = nullptr;
-        }
-        ReleaseSRWLockExclusive(&m_shm.shmLock);
-        if (hIoCancel != nullptr) {
-            CloseHandle(hIoCancel);
-        }
-    }
-    if (m_lc.hNotifyEvent == nullptr || m_lc.hIoCancelEvent == nullptr) {
+    if (m_lc.hNotifyEvent == nullptr || !EnsureIoCancelEventLocked()) {
+        const DWORD evtErr = GetLastError();
         CloseNotifyEvent();
-        SetErrorMessage("CreateEventW failed (err=%lu)", GetLastError());
+        SetErrorMessage("CreateEventW failed (err=%lu)", evtErr);
         return ASE_NoMemory;
     }
-    ResetEvent(m_lc.hIoCancelEvent);
 
     // 2. Open stream & map section-backed Zero-Copy shared ring into host process space.
     NUDDC_OPEN_STREAM_IN openIn{};
@@ -2963,7 +3069,7 @@ ASIOError NuddcAsioDriver::createBuffers(ASIOBufferInfo* bufferInfos,
 // 18. disposeBuffers
 NUDDC_NOINLINE ASIOError NuddcAsioDriver::disposeBuffers()
 {
-    if (m_workerThread.IsOnWorkerThread()) {
+    if (IsOnWorkerThreadCold()) {
         SetErrorText("Re-entrant disposeBuffers() from ASIO callback thread is not allowed");
         return ASE_InvalidMode;
     }
@@ -2983,9 +3089,7 @@ NUDDC_NOINLINE ASIOError NuddcAsioDriver::disposeBuffers()
         return ASE_InvalidMode;
     }
 
-    if (m_running.load(std::memory_order_acquire) ||
-        m_workerThread.IsRunning() ||
-        m_workerThread.HasThreadHandle()) {
+    if (HasActiveStreamOrWorker()) {
         (void)stop();
     }
 
@@ -2996,7 +3100,7 @@ NUDDC_NOINLINE ASIOError NuddcAsioDriver::disposeBuffers()
 // 19. controlPanel
 ASIOError NuddcAsioDriver::controlPanel()
 {
-    if (m_workerThread.IsOnWorkerThread()) {
+    if (IsOnWorkerThreadCold()) {
         SetErrorText("Re-entrant controlPanel() from ASIO callback thread is not allowed");
         return ASE_InvalidMode;
     }

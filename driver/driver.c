@@ -526,10 +526,11 @@ NuddcEvtDevicePrepareHardware(
     devCtx->HasEnteredD0Once               = FALSE;
     devCtx->NeedsClockReprogramAfterResume = FALSE;
     devCtx->RateChangedSinceLastPlay       = 0U;
+    devCtx->InitBaselineMask               = 0U;
     KeClearEvent(&devCtx->HwAbortEvent);
     WriteRelease(&devCtx->HardwarePresent, 1);
 
-    status = NuddcCtrlInitDevice(devCtx);
+    status = NuddcCtrlInitDeviceWithRetry(devCtx, FALSE, NULL);
     if (!NT_SUCCESS(status)) {
         WriteRelease(&devCtx->HardwarePresent, 0);
         NuddcReleaseControlLock(devCtx);
@@ -539,9 +540,6 @@ NuddcEvtDevicePrepareHardware(
     NuddcReleaseControlLock(devCtx);
     return STATUS_SUCCESS;
 }
-
-#define NUDDC_D0_RESUME_INIT_MAX_RETRIES 2U
-#define NUDDC_D0_RESUME_RETRY_WAIT_MS    25U
 
 _Use_decl_annotations_
 NTSTATUS
@@ -572,33 +570,13 @@ NuddcEvtDeviceD0Entry(
         if (isResume) {
             NuddcInvalidatePpmCacheLocked(devCtx);
             if (ReadAcquire(&devCtx->HardwarePresent) != 0) {
-                uint32_t attempt;
-
                 NUDDC_LOG_INFO("D0Entry resume from state %d: re-normalizing UAC2 controls",
                     (int)PreviousState);
                 /*
-                 * R5-K1: Bounded 2x retry (25 ms HwAbortEvent-interruptible wait) on
-                 * post-S3/S4 resume port settle lag while HardwarePresent != 0.
+                 * R5-K1 + H-2: Shared bounded 2x retry (25 ms HwAbortEvent-interruptible
+                 * wait) using PrepareHardware InitBaselineMask (never overwritten on resume).
                  */
-                for (attempt = 0U; attempt <= NUDDC_D0_RESUME_INIT_MAX_RETRIES; ++attempt) {
-                    if (ReadAcquire(&devCtx->HardwarePresent) == 0) {
-                        initStatus = STATUS_DEVICE_REMOVED;
-                        break;
-                    }
-                    initStatus = NuddcCtrlInitDevice(devCtx);
-                    if (NuddcShouldRetryD0ResumeInit(
-                            (int32_t)initStatus,
-                            (ReadAcquire(&devCtx->HardwarePresent) != 0) ? 1U : 0U,
-                            attempt,
-                            NUDDC_D0_RESUME_INIT_MAX_RETRIES) == 0) {
-                        break;
-                    }
-                    if (NuddcWaitHwAbortableMs(devCtx, NUDDC_D0_RESUME_RETRY_WAIT_MS)) {
-                        initStatus = STATUS_DEVICE_REMOVED;
-                        aborted    = TRUE;
-                        break;
-                    }
-                }
+                initStatus = NuddcCtrlInitDeviceWithRetry(devCtx, TRUE, &aborted);
                 NuddcCtrlClearActivePipes(devCtx);
                 devCtx->HardwareClockRateHz            = 0U;
                 devCtx->LastClockVerifiedQpc           = 0ULL;

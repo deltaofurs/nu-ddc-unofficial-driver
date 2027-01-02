@@ -637,6 +637,192 @@ static __inline uint32_t NuddcResolveWasapiEffPacketModeV2(
     return 0U;
 }
 
+/*
+ * H-2: UAC2 control init baseline mask & error resolver (PAGE-only callers).
+ *   - STATUS_IO_TIMEOUT (0xC00000B5) ALWAYS returns STATUS_IO_TIMEOUT (never an
+ *     optional-control STALL).
+ *   - On S3/S4 D0Entry resume (isResume != 0): fail ONLY for controls verified
+ *     working at PrepareHardware (baselineMask bits), avoiding restart loops on
+ *     devices with permanently unsupported/STALLing optional controls.
+ *   - On PrepareHardware (isResume == 0): return first non-zero error so bounded
+ *     retry runs before non-timeout STALL degradation.
+ */
+#define NUDDC_INIT_MASK_CX  0x01U
+#define NUDDC_INIT_MASK_FU  0x02U
+
+static __inline int32_t NuddcResolveCtrlInitStatus(
+    int32_t cxErr,
+    int32_t fuErr,
+    uint8_t baselineMask,
+    uint8_t isResume)
+{
+    const int32_t kIoTimeout = (int32_t)0xC00000B5U; /* STATUS_IO_TIMEOUT */
+
+    if (cxErr == kIoTimeout || fuErr == kIoTimeout) {
+        return kIoTimeout;
+    }
+    if (isResume != 0U) {
+        if (cxErr < 0 && (baselineMask & NUDDC_INIT_MASK_CX) != 0U) {
+            return cxErr;
+        }
+        if (fuErr < 0 && (baselineMask & NUDDC_INIT_MASK_FU) != 0U) {
+            return fuErr;
+        }
+        return 0;
+    }
+    if (cxErr < 0) {
+        return cxErr;
+    }
+    if (fuErr < 0) {
+        return fuErr;
+    }
+    return 0;
+}
+
+/*
+ * H-3: Re-seed Explicit OUT StartFrame without backward rewind into in-flight
+ * Explicit slots and while clearing any trailing ASAP slots on the xHCI ring.
+ * Uses signed 32-bit modular arithmetic for 49.7-day frame counter wraparound
+ * and bounds stale >256 ms lead values back to busFloor.
+ */
+static __inline uint32_t NuddcCalcReseedOutStartFrame(
+    uint32_t curBusFrame,
+    uint32_t leadMargin,
+    uint32_t consecBadStart,
+    uint32_t asapClearance,
+    uint8_t  outFrameEverSeeded,
+    uint32_t prevNextOutStartFrame)
+{
+    uint32_t extra    = (consecBadStart >= 8U) ? 16U : (consecBadStart * 2U);
+    uint32_t busFloor = curBusFrame + leadMargin + extra;
+    uint32_t baseStart;
+
+    if (outFrameEverSeeded != 0U) {
+        int32_t ahead = (int32_t)(prevNextOutStartFrame - busFloor);
+        baseStart = (ahead > 0 && ahead <= 256) ? prevNextOutStartFrame : busFloor;
+    } else {
+        baseStart = busFloor;
+    }
+
+    return baseStart + asapClearance + ((asapClearance > 0U) ? 2U : 0U);
+}
+
+/*
+ * H-4: Resolve ActiveUrbMs / ActiveQueueCount values published to idle/active ASIO
+ * SHM Consumer header so WASAPI WaveRT-clamped tuning NEVER overwrites mapped ASIO
+ * SHM. Returns 1 and writes (*outUrbMs, *outQueue) when valid ASIO-clamped values
+ * are available; returns 0 when activeOwner == WASAPI with no ASIO override (keep
+ * existing SHM ActiveUrbMs / ActiveQueueCount intact).
+ */
+static __inline int NuddcResolveShmTuningPublishValues(
+    int activeOwner,
+    uint32_t effUrbMs,
+    uint32_t effQueue,
+    uint32_t asioUrbOverride,
+    uint32_t asioQueueOverride,
+    uint32_t* outUrbMs,
+    uint32_t* outQueue)
+{
+    uint32_t urbMs;
+    uint32_t queue;
+
+    if (asioUrbOverride != 0U && asioQueueOverride != 0U) {
+        urbMs = asioUrbOverride;
+        queue = asioQueueOverride;
+    } else if (activeOwner != (int)NUDDC_OWNER_WASAPI) {
+        urbMs = effUrbMs;
+        queue = effQueue;
+    } else {
+        return 0;
+    }
+
+    if (outUrbMs != NULL) {
+        *outUrbMs = urbMs;
+    }
+    if (outQueue != NULL) {
+        *outQueue = queue;
+    }
+    return 1;
+}
+
+/*
+ * M-1: Feedback IN single-slot fallback & bounded peer replenishment policy.
+ *   - When peerInUse == 0 && fbSparseActive == 0: force ASAP on surviving slot to
+ *     break 0 ms lead Contiguous Explicit BAD_START_FRAME oscillation immediately.
+ *   - When peerInUse == 0 && peerFailCount < maxPeerRetries: attempt peer replenish.
+ */
+#define NUDDC_FB_MAX_PEER_REPLENISH_RETRIES 4U
+
+static __inline void NuddcResolveFbSingleSlotPolicy(
+    uint8_t  peerInUse,
+    uint8_t  fbSparseActive,
+    uint8_t  errForceAsap,
+    uint8_t  peerFailCount,
+    uint8_t  maxPeerRetries,
+    uint8_t* outSlotForceAsap,
+    uint8_t* outTryReplenishPeer)
+{
+    uint8_t slotForceAsap = (errForceAsap != 0U) ? 1U : 0U;
+    uint8_t tryReplenish  = 0U;
+
+    if (peerInUse == 0U) {
+        if (fbSparseActive == 0U) {
+            slotForceAsap = 1U;
+        }
+        if (peerFailCount < maxPeerRetries) {
+            tryReplenish = 1U;
+        }
+    }
+
+    if (outSlotForceAsap != NULL) {
+        *outSlotForceAsap = slotForceAsap;
+    }
+    if (outTryReplenishPeer != NULL) {
+        *outTryReplenishPeer = tryReplenish;
+    }
+}
+
+/*
+ * M-2: Symmetric KA-2 WASAPI fault-latch predicate.
+ * Latch DevCtx->Ks.StreamFaulted ONLY when the faulting stream owner is WASAPI.
+ */
+static __inline int NuddcShouldLatchWasapiFaultOnError(
+    int32_t owner)
+{
+    return (owner == (int32_t)NUDDC_OWNER_WASAPI) ? 1 : 0;
+}
+
+/*
+ * M-3: Extended stop wakeup predicates with start-failure rollback suppression
+ * (NUDDC_STOP_FLAG_SUPPRESS_WAKE). Returns 0 unconditionally when suppressWake != 0
+ * so FailStopAndDrain never fires premature WaveRT/ASIO notifications before child
+ * OnPowerResumeLocked publishes m_ResumeFailed = 1 (Item 7 Path A).
+ */
+static __inline int NuddcShouldSignalAsioOnStopEx(
+    uint8_t forSuspend,
+    int32_t prevOwner,
+    uint8_t markErrorState,
+    uint8_t hwGone,
+    uint8_t suppressWake)
+{
+    if (suppressWake != 0U) {
+        return 0;
+    }
+    return NuddcShouldSignalAsioOnStop(forSuspend, prevOwner, markErrorState, hwGone);
+}
+
+static __inline int NuddcShouldSignalWaveRtOnStopEx(
+    int32_t prevOwner,
+    uint8_t markErrorState,
+    uint8_t hwGone,
+    uint8_t suppressWake)
+{
+    if (suppressWake != 0U) {
+        return 0;
+    }
+    return NuddcShouldSignalWaveRtOnStop(prevOwner, markErrorState, hwGone);
+}
+
 #ifdef __cplusplus
 }
 #endif

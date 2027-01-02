@@ -117,6 +117,7 @@ C_ASSERT(sizeof(NUDDC_LIVE_TUNING_CAS_META) == 28);
 typedef struct _NUDDC_LIVE_TUNING_SNAPSHOT {
     NUDDC_TUNING_PARAMS        ActiveTuning;
     NUDDC_LIVE_TUNING_CAS_META Cas;
+    uint32_t                   AsioShmRateHz;
     uint8_t                    ChainedMdlFallbackLatched;
 } NUDDC_LIVE_TUNING_SNAPSHOT;
 

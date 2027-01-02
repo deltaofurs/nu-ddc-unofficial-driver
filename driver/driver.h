@@ -69,7 +69,8 @@ typedef struct NUDDC_ALIGN64 _NUDDC_KS_POS_SNAPSHOT {
     uint8_t       NotificationCount;     /* 52:     0=Push, 1..8=Event-driven */
     uint8_t       IsRunning;             /* 53:     1 while USB engine actively serves WASAPI */
     uint8_t       FrameStrideBytes;      /* 54:     4 (16-bit), 6 (24-bit packed), or 8 (32-bit) */
-    uint8_t       Reserved[9];           /* 55..63: Exact 64B cache line */
+    uint8_t       StreamFaulted;         /* 55:     1 while WASAPI stream latched an async error */
+    uint8_t       Reserved[8];           /* 56..63: Exact 64B cache line */
 } NUDDC_KS_POS_SNAPSHOT, *PNUDDC_KS_POS_SNAPSHOT;
 C_ASSERT(sizeof(NUDDC_KS_POS_SNAPSHOT) <= 64);
 C_ASSERT(sizeof(NUDDC_KS_POS_SNAPSHOT) == 64);
@@ -162,7 +163,8 @@ typedef struct NUDDC_ALIGN64 _NUDDC_FB_URB_SLOT {
     WDFMEMORY             UrbMem[NUDDC_FB_SIZE_VARIANTS]; /* 64..87: 4, 8, 16 packet URBs */
     PURB                  UrbPtr[NUDDC_FB_SIZE_VARIANTS]; /* 88..111: Cached URB pointers */
     PMDL                  DmaMdl;              /* 112..119 */
-    uint8_t               CacheLinePad[8];     /* 120..127: Pad to 128B (2 cache lines) */
+    uint8_t               ReplenishFailCount;  /* 120: Bounded peer-replenish retry counter (CL1) */
+    uint8_t               CacheLinePad[7];     /* 121..127: Pad to 128B (2 cache lines) */
 } NUDDC_FB_URB_SLOT, *PNUDDC_FB_URB_SLOT;
 C_ASSERT(sizeof(NUDDC_FB_URB_SLOT) == 128);
 C_ASSERT(FIELD_OFFSET(NUDDC_FB_URB_SLOT, SubmitSp) == 0);
@@ -213,7 +215,7 @@ typedef struct _NUDDC_KS_STATE {
     uint8_t        BufferNo64kSplit;   /* 1 if <=64KB buffer guaranteed inside single 64KB boundary */
     uint16_t       ResetEpoch;         /* Epoch bumped ONLY on Open/Attach/Detach/STOP(Reset)/Close */
     uint8_t        FrameStrideBytes;   /* 4 (16-bit), 6 (24-bit packed), or 8 (32-bit Zero-Copy) */
-    uint8_t        ReservedEpoch;
+    uint8_t        StreamFaulted;      /* 1 while WASAPI stream latched an async error (KA-2 M-2) */
 
     uint64_t       CompletedFrames;       /* Cumulative DMA-completed frames since STOP */
     uint64_t       CompletedPackets;      /* Cumulative full WaveRT packets completed since STOP */
@@ -450,6 +452,7 @@ typedef struct _NUDDC_DEVICE_CONTEXT {
     BOOLEAN                    HasEnteredD0Once;
     BOOLEAN                    NeedsClockReprogramAfterResume;
     uint8_t                    RateChangedSinceLastPlay; /* 1 when clock rate changed since last START */
+    uint8_t                    InitBaselineMask;         /* bit0=CX, bit1=FU verified at PrepareHardware */
     uint64_t                   LastClockVerifiedQpc;     /* QPC tick of last successful CS_CLOCK_VALID */
     uint32_t                   LastClockVerifiedRateHz;  /* RateHz validated at LastClockVerifiedQpc */
     volatile LONG              StreamingEp0ControlCount; /* Physical EP0 transfers while RUNNING (PAGE-only) */

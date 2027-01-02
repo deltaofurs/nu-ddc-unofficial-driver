@@ -313,6 +313,324 @@ inline AsioOutputLatencyInfo ComputeAsioOutputLatencyInfo(uint32_t bufFrames,
     return out;
 }
 
+// Computes ASIO start() preroll frames (aligned down to 8-frame boundary, capped to
+// ringCapacityFrames/2) and optional NotifyThreshold lowWaterMark for the given tuning.
+NUDDC_FORCEINLINE uint32_t ComputeAsioPrerollFrames(uint32_t asioBufferFrames,
+                                                    uint32_t activeUrbMs,
+                                                    uint32_t sampleRateHz,
+                                                    uint32_t ringCapacityFrames,
+                                                    uint32_t activeQueueCount,
+                                                    uint32_t batchMultiplier,
+                                                    uint32_t* outLowWaterMark = nullptr) noexcept
+{
+    const RingWatermarks wm = ComputeRingWatermarks(asioBufferFrames,
+                                                    activeUrbMs,
+                                                    sampleRateHz,
+                                                    ringCapacityFrames,
+                                                    activeQueueCount,
+                                                    batchMultiplier);
+    if (outLowWaterMark != nullptr) {
+        *outLowWaterMark = wm.lowWaterMark;
+    }
+    const uint32_t queueFrames = static_cast<uint32_t>(
+        (static_cast<uint64_t>(activeUrbMs) *
+         static_cast<uint64_t>(activeQueueCount) *
+         static_cast<uint64_t>(sampleRateHz) + 999ULL) / 1000ULL) + 8U;
+    const uint32_t desiredPreroll =
+        ((std::max)(wm.targetFill, queueFrames + wm.lowWaterMark) + 7U) & ~7U;
+    const uint32_t halfRing   = (ringCapacityFrames / 2U) & ~7U;
+    const uint32_t maxPreroll = (ringCapacityFrames > asioBufferFrames * 2U)
+        ? halfRing
+        : (std::min)(asioBufferFrames & ~7U, halfRing);
+    return (std::min)(desiredPreroll, maxPreroll);
+}
+
+#if !defined(NUDDC_ASIO_DLL_BUILD)
+struct AsioStartPrimeParams {
+    uint32_t urbMs      = 16U;
+    uint32_t queueCount = 3U;
+    uint32_t batchMult  = 1U;
+    uint32_t simdMode   = NUDDC_SIMD_SSE2_NT;
+
+    bool operator==(const AsioStartPrimeParams& o) const noexcept
+    {
+        return urbMs == o.urbMs &&
+               queueCount == o.queueCount &&
+               batchMult == o.batchMult &&
+               simdMode == o.simdMode;
+    }
+
+    bool operator!=(const AsioStartPrimeParams& o) const noexcept
+    {
+        return !(*this == o);
+    }
+};
+
+// Pure ERROR_BUSY retry loop with mid-wait tuning/SIMD re-priming (unit-test mirror
+// of NuddcAsioDriver::start(); excluded from DLL builds to avoid template closure bloat).
+template <typename WaitRetryFn, typename RefreshFn, typename PrimeFn, typename ResetNotifyFn, typename IssueStartFn>
+inline bool StartKernelStreamWithBusyReprimeCore(uint32_t maxRetries,
+                                                 AsioStartPrimeParams& curParams,
+                                                 uint32_t& outPrerollFrames,
+                                                 DWORD& outLastError,
+                                                 WaitRetryFn&& waitBeforeRetry,
+                                                 RefreshFn&& refreshParams,
+                                                 PrimeFn&& primeRing,
+                                                 ResetNotifyFn&& resetNotifyEvent,
+                                                 IssueStartFn&& issueStartIoctl) noexcept
+{
+    outLastError     = ERROR_SUCCESS;
+    outPrerollFrames = primeRing(curParams);
+
+    for (uint32_t attempt = 0U; attempt <= maxRetries; ++attempt) {
+        if (!waitBeforeRetry(attempt)) {
+            outLastError = ERROR_OPERATION_ABORTED;
+            return false;
+        }
+        if (attempt > 0U) {
+            AsioStartPrimeParams nextParams = curParams;
+            refreshParams(nextParams);
+            if (nextParams != curParams) {
+                curParams        = nextParams;
+                outPrerollFrames = primeRing(curParams);
+            }
+        }
+
+        resetNotifyEvent();
+        DWORD err = ERROR_SUCCESS;
+        if (issueStartIoctl(err)) {
+            outLastError = ERROR_SUCCESS;
+            return true;
+        }
+        outLastError = err;
+        if (err != ERROR_BUSY) {
+            return false;
+        }
+    }
+    return false;
+}
+#endif // !defined(NUDDC_ASIO_DLL_BUILD)
+
+inline NUDDC_NOINLINE bool ArmPrefBufRegNotifyKey(HKEY& hRegKey,
+                                                  HANDLE hRegEvent,
+                                                  const wchar_t* regSubKey) noexcept
+{
+    if (hRegEvent == nullptr || regSubKey == nullptr || regSubKey[0] == L'\0') {
+        return false;
+    }
+    if (hRegKey == nullptr) {
+        LSTATUS openSt = RegOpenKeyExW(HKEY_CURRENT_USER,
+                                       regSubKey,
+                                       0,
+                                       KEY_NOTIFY | KEY_QUERY_VALUE,
+                                       &hRegKey);
+        if (openSt == ERROR_FILE_NOT_FOUND) {
+            openSt = RegCreateKeyExW(HKEY_CURRENT_USER,
+                                     regSubKey,
+                                     0,
+                                     nullptr,
+                                     REG_OPTION_NON_VOLATILE,
+                                     KEY_NOTIFY | KEY_QUERY_VALUE,
+                                     nullptr,
+                                     &hRegKey,
+                                     nullptr);
+        }
+        if (openSt != ERROR_SUCCESS) {
+            hRegKey = nullptr;
+            return false;
+        }
+    }
+    if (RegNotifyChangeKeyValue(hRegKey,
+                                FALSE,
+                                REG_NOTIFY_CHANGE_LAST_SET,
+                                hRegEvent,
+                                TRUE) != ERROR_SUCCESS) {
+        RegCloseKey(hRegKey);
+        hRegKey = nullptr;
+        return false;
+    }
+    return true;
+}
+
+constexpr bool ShouldExpirePrefBufGrace(bool panelGraceActive,
+                                        bool waitedFullGrace,
+                                        DWORD waitRes,
+                                        uint64_t elapsedMs,
+                                        uint64_t postExitWatchMs) noexcept
+{
+    return panelGraceActive &&
+           ((waitRes == WAIT_TIMEOUT && waitedFullGrace) ||
+            (elapsedMs >= postExitWatchMs));
+}
+
+#if !defined(NUDDC_ASIO_DLL_BUILD)
+struct PrefBufRegWatcherConfig {
+    using CheckChangeFn = bool(*)(void* ctx, uint64_t expectedBufGen) noexcept;
+
+    const wchar_t*               regSubKey;
+    HANDLE                       hProcess;
+    HANDLE                       hCancelEvent;
+    HANDLE                       hArmedEvent;
+    const std::atomic<uint64_t>* bufferGen;
+    uint64_t                     expectedBufGen;
+    std::atomic<bool>*           panelProcessActive;
+    std::atomic<bool>*           playbackWatchActive;
+    uint64_t                     postExitWatchMs;
+    CheckChangeFn                checkChange;
+    void*                        checkCtx;
+    uint32_t*                    outWakeups;
+};
+
+// Unit-test harness mirroring NuddcAsioDriver::PanelWatcherThreadProc() against isolated
+// HKCU subkeys (excluded from DLL builds so PanelWatcherThreadProc compiles directly onto
+// driver state with zero wrapper/struct overhead).
+// Takes ownership of cfg.hProcess (closes it before returning).
+inline void RunPrefBufRegWatcher(const PrefBufRegWatcherConfig& cfg) noexcept
+{
+    HANDLE     hProcess         = cfg.hProcess;
+    const bool startedWithPanel = (hProcess != nullptr);
+    bool       panelActiveOwned = startedWithPanel && (cfg.panelProcessActive != nullptr);
+    HKEY       hRegKey          = nullptr;
+    HANDLE     hRegEvent        = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    bool     regArmed         = ArmPrefBufRegNotifyKey(hRegKey, hRegEvent, cfg.regSubKey);
+    bool     panelGraceActive = false;
+    bool     graceTimedOut    = false;
+    uint64_t exitTick         = 0ULL;
+
+    bool shouldRun = (cfg.hCancelEvent != nullptr) &&
+                     (cfg.bufferGen != nullptr) &&
+                     (cfg.checkChange != nullptr) &&
+                     (cfg.bufferGen->load(std::memory_order_acquire) == cfg.expectedBufGen);
+    // Pure-playback mode: never fall back to polling if HKCU watch could not be armed.
+    if (shouldRun && !startedWithPanel && !regArmed) {
+        shouldRun = false;
+    }
+
+    // R4: Run one initial check AFTER arming and BEFORE signaling hArmedEvent so
+    // PreferredBufferFrames edits made between createBuffers() and start() are never missed.
+    if (shouldRun && cfg.checkChange(cfg.checkCtx, cfg.expectedBufGen)) {
+        shouldRun = false;
+    }
+
+    // Clear panelProcessActive BEFORE signaling hArmedEvent on early exit so an immediate
+    // start() after controlPanel() cannot observe stale panelProcessActive==true.
+    if (!shouldRun && panelActiveOwned) {
+        panelActiveOwned = false;
+        cfg.panelProcessActive->store(false, std::memory_order_seq_cst);
+    }
+
+    // R1: Signal hArmedEvent after initial arm + check (and on every early exit).
+    if (cfg.hArmedEvent != nullptr) {
+        SetEvent(cfg.hArmedEvent);
+    }
+
+    while (shouldRun) {
+        if (cfg.bufferGen->load(std::memory_order_acquire) != cfg.expectedBufGen) {
+            break;
+        }
+
+        // R3: Zero periodic polling whenever regArmed == true:
+        //   - Panel process alive -> INFINITE
+        //   - Panel exited (grace) -> exact remainingMs until postExitWatchMs
+        //   - Pure-playback mode   -> INFINITE
+        DWORD waitTimeoutMs = INFINITE;
+        if (panelGraceActive) {
+            const uint64_t elapsedMs = GetTickCount64() - exitTick;
+            if (ShouldExpirePrefBufGrace(true, graceTimedOut, WAIT_TIMEOUT, elapsedMs, cfg.postExitWatchMs)) {
+                panelGraceActive = false;
+                graceTimedOut    = false;
+                if (panelActiveOwned) {
+                    panelActiveOwned = false;
+                    cfg.panelProcessActive->store(false, std::memory_order_seq_cst);
+                }
+                if (cfg.playbackWatchActive == nullptr ||
+                    !cfg.playbackWatchActive->load(std::memory_order_seq_cst) ||
+                    !regArmed) {
+                    break;
+                }
+            } else {
+                const uint64_t remainingMs = cfg.postExitWatchMs - elapsedMs;
+                if (regArmed) {
+                    waitTimeoutMs = (remainingMs >= static_cast<uint64_t>(INFINITE))
+                        ? (INFINITE - 1U)
+                        : static_cast<DWORD>(remainingMs);
+                } else {
+                    waitTimeoutMs = (remainingMs < 1000ULL)
+                        ? static_cast<DWORD>(remainingMs)
+                        : 1000U;
+                }
+            }
+        } else if (!regArmed) {
+            if (hProcess == nullptr) {
+                break;
+            }
+            waitTimeoutMs = 1000U;
+        }
+
+        HANDLE waitHandles[3] = { cfg.hCancelEvent, nullptr, nullptr };
+        DWORD  handleCount    = 1U;
+        DWORD  procIdx        = 0xFFFFFFFFU;
+        DWORD  regIdx         = 0xFFFFFFFFU;
+
+        if (hProcess != nullptr) {
+            procIdx = handleCount;
+            waitHandles[handleCount++] = hProcess;
+        }
+        if (regArmed && hRegEvent != nullptr) {
+            regIdx = handleCount;
+            waitHandles[handleCount++] = hRegEvent;
+        }
+
+        // Snapshot whether THIS wait covered the full remaining grace period BEFORE waiting,
+        // so a 1 s !regArmed retry recovering regArmed->true cannot truncate the 120 s grace.
+        const bool waitedFullGrace =
+            panelGraceActive && regArmed && (waitTimeoutMs < (INFINITE - 1U));
+
+        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, waitTimeoutMs);
+        if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) {
+            break;
+        }
+        if (cfg.outWakeups != nullptr) {
+            *cfg.outWakeups += 1U;
+        }
+
+        graceTimedOut = (waitRes == WAIT_TIMEOUT && waitedFullGrace);
+
+        if (procIdx != 0xFFFFFFFFU && waitRes == (WAIT_OBJECT_0 + procIdx)) {
+            CloseHandle(hProcess);
+            hProcess         = nullptr;
+            panelGraceActive = true;
+            graceTimedOut    = false;
+            exitTick         = GetTickCount64();
+        }
+        if ((regIdx != 0xFFFFFFFFU && waitRes == (WAIT_OBJECT_0 + regIdx)) || !regArmed) {
+            regArmed = ArmPrefBufRegNotifyKey(hRegKey, hRegEvent, cfg.regSubKey);
+        }
+
+        if (cfg.checkChange(cfg.checkCtx, cfg.expectedBufGen)) {
+            break;
+        }
+    }
+
+    // R5: Clear panelProcessActive on ALL exit paths when startedWithPanel.
+    if (panelActiveOwned) {
+        panelActiveOwned = false;
+        cfg.panelProcessActive->store(false, std::memory_order_seq_cst);
+    }
+
+    if (hRegKey != nullptr) {
+        RegCloseKey(hRegKey);
+    }
+    if (hRegEvent != nullptr) {
+        CloseHandle(hRegEvent);
+    }
+    if (hProcess != nullptr) {
+        CloseHandle(hProcess);
+    }
+}
+#endif // !defined(NUDDC_ASIO_DLL_BUILD)
+
 // Extracts the parent working directory for IASIO::controlPanel() CreateProcessW,
 // preserving the trailing backslash on drive-root paths (e.g. "C:\NuddcPanel.exe" -> "C:\",
 // "\\?\C:\NuddcPanel.exe" -> "\\?\C:\"). Pure scalar scan (zero UCRT wcsrchr pull-in).
@@ -406,7 +724,6 @@ private:
 
     static void  OnUnexpectedKernelStopThunk(void* ctx, AsioMessageFn asioMessage) noexcept;
     static void  OnLatenciesChangedThunk(void* ctx, AsioMessageFn asioMessage) noexcept;
-    static bool  OnPrefBufCheckThunk(void* ctx) noexcept;
     static DWORD WINAPI ResetNotifierThreadProc(LPVOID param) noexcept;
     static DWORD WINAPI LatencyNotifierThreadProc(LPVOID param) noexcept;
     static DWORD WINAPI BufferResetNotifierThreadProc(LPVOID param) noexcept;
@@ -424,6 +741,7 @@ private:
     bool      CheckAndNotifyPreferredBufferChange(uint64_t expectedBufGen) noexcept;
     void      StartPanelWatcherLocked(HANDLE hProcess, uint64_t expectedBufGen) noexcept;
     void      StopPanelWatcherLocked() noexcept;
+    void      ReleasePlaybackWatchLocked() noexcept;
     bool      ProbeAndOpenNuddcDosDevice(HANDLE& outOpenedHandle, DWORD& outOpenErr) noexcept;
     bool      EnumerateDevicePath(HANDLE& outOpenedHandle, DWORD& outOpenErr) noexcept;
     NUDDC_NOINLINE bool EnumerateOpenAndQueryCaps() noexcept;
@@ -440,6 +758,13 @@ private:
     void      ReleaseStreamAndReopenHandle() noexcept;
     void      Shutdown() noexcept;
     void      SignalPendingIoCancel() noexcept;
+    NUDDC_NOINLINE bool IsOnWorkerThreadCold() const noexcept;
+    NUDDC_NOINLINE bool HasActiveStreamOrWorker() const noexcept;
+    NUDDC_NOINLINE bool EnsureIoCancelEventLocked() noexcept;
+    NUDDC_NOINLINE ASIOError AbortStartLocked(bool stopKernel,
+                                              bool setReapply,
+                                              ASIOError code,
+                                              const char* msg) noexcept;
     ASIOError FailCreateBuffersReleaseStream(ASIOError code, const char* msg) noexcept;
 
     bool      QueryCaps() noexcept;
@@ -490,6 +815,7 @@ private:
         uint32_t                 lastRateResetReqTargetBuf;
         HANDLE                   hPanelWatcherThread;
         HANDLE                   hPanelWatcherCancelEvent;
+        HANDLE                   hPanelWatcherArmedEvent;
         int32_t*                 channelBuffers[2][2];
         ASIOCallbacks            callbacks;
         bool                     useTimeInfo;
@@ -535,7 +861,6 @@ private:
     std::atomic<uint64_t>         m_resetGen{0ULL};
     std::atomic<uint64_t>         m_activeStreamResetGen{0ULL};
     std::atomic<uint64_t>         m_bufferGen{0ULL};
-    std::atomic<uint64_t>         m_activeStreamBufGen{0ULL};
     std::atomic<bool>             m_deferredDestroy{false};
     std::atomic<HMODULE>          m_deferredDestroyModule{nullptr};
     std::atomic<uint32_t>         m_bufferSize{0U};
@@ -549,6 +874,8 @@ private:
     std::atomic<bool>             m_hostSupportsResetRequest{false};
     std::atomic<uint64_t>         m_latencyNotifyInFlightGen{0ULL};
     std::atomic<bool>             m_latencyNotifyPending{false};
+    std::atomic<bool>             m_playbackWatchActive{false};
+    std::atomic<bool>             m_panelProcessActive{false};
     std::atomic<bool>             m_channelActive[2]{};
 
     // RAII subobjects (initialized via their own cold POD-zeroing constructors).

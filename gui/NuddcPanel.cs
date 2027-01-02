@@ -700,6 +700,7 @@ namespace NuddcPanel
         public int IirShiftKReq = 6;
         public int IirShiftKEff = 6;
         public string StartMode = "explicit";
+        public int StartMarginFrames;
         public string TargetAsioCpuArg = "auto";
         public string SimdMode = "sse2-nt";
         public int BatchMultiplier = 1;
@@ -747,6 +748,7 @@ namespace NuddcPanel
         public int IirK = 6;
         public string Pacing = "ds";
         public string StartMode = "explicit";
+        public int StartMarginFrames = -1;
         public string SimdMode = "sse2-nt";
         public int BatchRefill = 1;
         public int PpmCache = 1;
@@ -900,6 +902,7 @@ namespace NuddcPanel
             IirK = (IirK >= 0 && IirK <= 7) ? IirK : 6;
             Pacing = NormalizePacing(Pacing);
             StartMode = NormalizeStartMode(StartMode);
+            StartMarginFrames = (StartMarginFrames == -1 || (StartMarginFrames >= 2 && StartMarginFrames <= 16)) ? StartMarginFrames : -1;
             SimdMode = NormalizeSimdMode(SimdMode);
             BatchRefill = NormalizeBatchMultiplier(BatchRefill);
             PpmCache = (PpmCache != 0) ? 1 : 0;
@@ -930,6 +933,7 @@ namespace NuddcPanel
                 d.IirK = t.IirShiftKReq;
                 d.Pacing = t.Pacing;
                 d.StartMode = t.StartMode;
+                d.StartMarginFrames = (t.StartMarginFrames >= 2 && t.StartMarginFrames <= 16) ? t.StartMarginFrames : -1;
                 d.SimdMode = t.SimdMode;
                 d.BatchRefill = NormalizeBatchMultiplier(t.BatchMultiplier);
                 d.PpmCache = (t.PpmCacheReq != 0) ? 1 : 0;
@@ -990,6 +994,7 @@ namespace NuddcPanel
                    IirK == t.IirShiftKReq &&
                    string.Equals(NormalizePacing(Pacing), NormalizePacing(t.Pacing), StringComparison.OrdinalIgnoreCase) &&
                    string.Equals(NormalizeStartMode(StartMode), NormalizeStartMode(t.StartMode), StringComparison.OrdinalIgnoreCase) &&
+                   (StartMarginFrames < 2 || t.StartMarginFrames < 2 || StartMarginFrames == t.StartMarginFrames) &&
                    string.Equals(NormalizeSimdMode(SimdMode), NormalizeSimdMode(t.SimdMode), StringComparison.OrdinalIgnoreCase) &&
                    NormalizeBatchMultiplier(BatchRefill) == NormalizeBatchMultiplier(t.BatchMultiplier) &&
                    ((PpmCache != 0) == (t.PpmCacheReq != 0)) &&
@@ -1006,7 +1011,7 @@ namespace NuddcPanel
         {
             string baseArgs = string.Format(
                 CultureInfo.InvariantCulture,
-                "tune --urb {0} --queue {1} --zerocopy {2} --fb-urb {3} --fb-align {4} --fb-sparse {5} --chained-mdl {6} --fb-filter {7} --k {8} --pacing {9} --start {10} --margin 6 --asio-cpu {15} --simd {11} --batch {12} --telem {13} --ppm-cache {14}",
+                "tune --urb {0} --queue {1} --zerocopy {2} --fb-urb {3} --fb-align {4} --fb-sparse {5} --chained-mdl {6} --fb-filter {7} --k {8} --pacing {9} --start {10} --asio-cpu {15} --simd {11} --batch {12} --telem {13} --ppm-cache {14}",
                 NormalizeUrbMs(UrbMs),
                 (Queue >= 2 && Queue <= 6) ? Queue : 3,
                 (ZeroCopy != 0) ? 1 : 0,
@@ -1023,6 +1028,10 @@ namespace NuddcPanel
                 liveMonitorOn ? 1 : 0,
                 (PpmCache != 0) ? 1 : 0,
                 NormalizeTargetAsioCpu(TargetAsioCpu));
+            if (StartMarginFrames >= 2 && StartMarginFrames <= 16)
+            {
+                baseArgs += string.Format(CultureInfo.InvariantCulture, " --margin {0}", StartMarginFrames);
+            }
             if (PrerollMs >= 0 && PrerollMs <= 500)
             {
                 baseArgs += string.Format(CultureInfo.InvariantCulture, " --preroll {0}", PrerollMs);
@@ -1072,6 +1081,7 @@ namespace NuddcPanel
             t.IirShiftKEff = t.IirShiftKReq;
             t.Pacing = NormalizePacing(Pacing);
             t.StartMode = NormalizeStartMode(StartMode);
+            t.StartMarginFrames = (StartMarginFrames >= 2 && StartMarginFrames <= 16) ? StartMarginFrames : 0;
             t.SimdMode = NormalizeSimdMode(SimdMode);
             t.BatchMultiplier = NormalizeBatchMultiplier(BatchRefill);
             t.PpmCacheReq = (PpmCache != 0) ? 1 : 0;
@@ -1118,6 +1128,7 @@ namespace NuddcPanel
                     d.IirK = ReadInt(key, "IirK", 6);
                     d.Pacing = ReadStr(key, "Pacing", "ds");
                     d.StartMode = ReadStr(key, "StartMode", "explicit");
+                    d.StartMarginFrames = ReadInt(key, "StartMarginFrames", -1);
                     d.SimdMode = ReadStr(key, "SimdMode", "sse2-nt");
                     d.BatchRefill = ReadInt(key, "BatchRefill", 1);
                     d.PpmCache = ReadInt(key, "PpmCache", 1);
@@ -1160,6 +1171,7 @@ namespace NuddcPanel
                     key.SetValue("IirK", data.IirK, RegistryValueKind.DWord);
                     key.SetValue("Pacing", data.Pacing, RegistryValueKind.String);
                     key.SetValue("StartMode", data.StartMode, RegistryValueKind.String);
+                    key.SetValue("StartMarginFrames", data.StartMarginFrames, RegistryValueKind.DWord);
                     key.SetValue("SimdMode", data.SimdMode, RegistryValueKind.String);
                     key.SetValue("BatchRefill", data.BatchRefill, RegistryValueKind.DWord);
                     key.SetValue("PpmCache", data.PpmCache, RegistryValueKind.DWord);
@@ -1183,6 +1195,24 @@ namespace NuddcPanel
             catch (Exception) { }
         }
 
+        public static string GetBuiltInRecommendedBuffer(string builtInId)
+        {
+            if (string.Equals(builtInId, "ultra-quiet", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(builtInId, "balanced", StringComparison.OrdinalIgnoreCase))
+            {
+                return "auto";
+            }
+            if (string.Equals(builtInId, "low-latency", StringComparison.OrdinalIgnoreCase))
+            {
+                return "256";
+            }
+            if (string.Equals(builtInId, "compat", StringComparison.OrdinalIgnoreCase))
+            {
+                return "1024";
+            }
+            return string.Empty;
+        }
+
         public static bool ShouldAutoSaveBeforeBuiltInSwitch(TuningSnapshot currentTuning, int sampleRateHz, CustomPresetData existingSaved)
         {
             if (currentTuning == null || !currentTuning.HasValues) { return false; }
@@ -1193,8 +1223,19 @@ namespace NuddcPanel
             {
                 return false;
             }
-            string existingBuiltIn = DriverService.DetectMatchingPreset(existingSaved.ToTuningSnapshotForMatch(), sampleRateHz);
-            return !string.IsNullOrEmpty(existingBuiltIn);
+            if (existingSaved.PrerollMs < 0)
+            {
+                return false;
+            }
+            // Evaluate existingSaved at canonical 48000 Hz (not live sampleRateHz which may be 0 or 384000)
+            // so saved custom presets like Urb=8 K=4..6, Urb=4 K=4, or Urb=1 K=3 are never misclassified
+            // as built-in ultra-quiet and overwritten.
+            string existingBuiltIn = DriverService.DetectMatchingPreset(existingSaved.ToTuningSnapshotForMatch(), 48000);
+            if (string.IsNullOrEmpty(existingBuiltIn)) { return false; }
+            return string.Equals(
+                CustomPresetData.NormalizeBufferFrames(existingSaved.BufferFrames),
+                GetBuiltInRecommendedBuffer(existingBuiltIn),
+                StringComparison.OrdinalIgnoreCase);
         }
 
         private static int ReadInt(RegistryKey key, string name, int fallback)
@@ -1700,6 +1741,7 @@ namespace NuddcPanel
             if (commonModern &&
                 uqUrbKMatch &&
                 t.QueueReq == 3 &&
+                (t.StartMarginFrames < 2 || t.StartMarginFrames == 6) &&
                 string.Equals(t.SimdMode, "sse2-nt", StringComparison.OrdinalIgnoreCase) &&
                 (prerollClamped || t.RateChangePrerollMs == 40))
             {
@@ -1710,6 +1752,7 @@ namespace NuddcPanel
                 t.UrbMsReq == 4 &&
                 t.QueueReq == 3 &&
                 t.IirShiftKReq == 5 &&
+                (t.StartMarginFrames < 2 || t.StartMarginFrames == 6) &&
                 string.Equals(t.SimdMode, "sse2", StringComparison.OrdinalIgnoreCase) &&
                 (prerollClamped || t.RateChangePrerollMs == 40))
             {
@@ -1720,6 +1763,7 @@ namespace NuddcPanel
                 t.UrbMsReq == 1 &&
                 t.QueueReq == 2 &&
                 t.IirShiftKReq == 3 &&
+                (t.StartMarginFrames < 2 || t.StartMarginFrames == 3) &&
                 string.Equals(t.SimdMode, "avx2", StringComparison.OrdinalIgnoreCase) &&
                 (prerollClamped || t.RateChangePrerollMs == 0))
             {
@@ -1738,6 +1782,7 @@ namespace NuddcPanel
                 string.Equals(normPacing, "simple", StringComparison.OrdinalIgnoreCase) &&
                 t.IirShiftKReq == 2 &&
                 string.Equals(t.StartMode, "asap", StringComparison.OrdinalIgnoreCase) &&
+                (t.StartMarginFrames < 2 || t.StartMarginFrames == 6) &&
                 string.Equals(t.SimdMode, "avx2", StringComparison.OrdinalIgnoreCase) &&
                 (prerollClamped || t.RateChangePrerollMs == 0))
             {
@@ -3089,6 +3134,10 @@ namespace NuddcPanel
                 else if (TryGetKeyValue(line, "Start Mode", out val))
                 {
                     t.StartMode = string.Equals(FirstToken(val), "asap", StringComparison.OrdinalIgnoreCase) ? "asap" : "explicit";
+                    if (TryParseLeadingInt(ExtractAfterMarker(val, "margin "), out n1) && n1 >= 2 && n1 <= 16)
+                    {
+                        t.StartMarginFrames = n1;
+                    }
                 }
                 else if (TryGetKeyValue(line, "Target ASIO CPU", out val))
                 {
@@ -8890,18 +8939,39 @@ namespace NuddcPanel
 
         internal void HandleLivePollFailure(string reason)
         {
+            const string autoStopReadout = "ライブ監視: 自動停止（デバイス応答なし — 接続確認後に再開してください）";
+            bool needLegacyRestore = !_telemetryLeaseActive && (_telemetryEnabledByUser || _stopLiveMonitorInFlight);
+
             if (_liveTimer != null) { _liveTimer.Stop(); }
             if (_telemetryLeaseActive) { ReleaseActiveTelemetryLease(); }
             _liveMonitorAutoStoppedByMinimize = false;
+            AppendOpLog("[WARN] ライブ監視の統計取得に失敗したため自動停止しました: " + (string.IsNullOrEmpty(reason) ? "unknown" : reason));
+
+            Action finishAutoStop = delegate
+            {
+                if (_closing) { return; }
+                _liveMonitorReadout = autoStopReadout;
+                SyncDiagWindowLiveVisual();
+                if (!_headlessMode && !IsBusy && !_switchConfirmOpen)
+                {
+                    StartRefreshStatus(false);
+                }
+            };
+
+            if (needLegacyRestore)
+            {
+                StopLiveMonitoring(true, finishAutoStop);
+                if (!_closing)
+                {
+                    _liveMonitorReadout = autoStopReadout;
+                    SyncDiagWindowLiveVisual();
+                }
+                return;
+            }
+
             _telemetryEnabledByUser = false;
             _pendingTelemetryStopAfterBusy = false;
-            _liveMonitorReadout = "ライブ監視: 自動停止（デバイス応答なし — 接続確認後に再開してください）";
-            AppendOpLog("[WARN] ライブ監視の統計取得に失敗したため自動停止しました: " + (string.IsNullOrEmpty(reason) ? "unknown" : reason));
-            SyncDiagWindowLiveVisual();
-            if (!_headlessMode && !IsBusy && !_closing && !_switchConfirmOpen)
-            {
-                StartRefreshStatus(false);
-            }
+            finishAutoStop();
         }
 
         private void OnLiveTimerTick(object sender, EventArgs e)
@@ -9755,7 +9825,43 @@ namespace NuddcPanel
             {
                 failures.Add("Preset detection must reject Pacing=blk16 for built-in presets.");
             }
-            if (failures.Count == before) { Console.WriteLine("[PASS] Sound Mode preset auto-highlight detector (Preroll clamp + multi-rate + Batch + Blk16) OK"); }
+            // M-6: StartMarginFrames must match built-in defaults (6 for uq/bal/compat, 3 for low-latency; 0=unparsed compat)
+            {
+                TuningSnapshot uqMargin6 = new TuningSnapshot(); uqMargin6.HasValues = true; uqMargin6.StartMarginFrames = 6;
+                TuningSnapshot uqMargin12 = new TuningSnapshot(); uqMargin12.HasValues = true; uqMargin12.StartMarginFrames = 12;
+                TuningSnapshot uqMargin3 = new TuningSnapshot(); uqMargin3.HasValues = true; uqMargin3.StartMarginFrames = 3;
+                TuningSnapshot lowMargin3 = new TuningSnapshot();
+                lowMargin3.HasValues = true; lowMargin3.UrbMsReq = 1; lowMargin3.QueueReq = 2;
+                lowMargin3.IirShiftKReq = 3; lowMargin3.SimdMode = "avx2"; lowMargin3.RateChangePrerollMs = 0;
+                lowMargin3.StartMarginFrames = 3;
+                TuningSnapshot lowMargin6 = lowMargin3.Clone(); lowMargin6.StartMarginFrames = 6;
+                TuningSnapshot balMargin6 = new TuningSnapshot();
+                balMargin6.HasValues = true; balMargin6.UrbMsReq = 4; balMargin6.IirShiftKReq = 5; balMargin6.SimdMode = "sse2";
+                balMargin6.StartMarginFrames = 6;
+                TuningSnapshot balMargin12 = balMargin6.Clone(); balMargin12.StartMarginFrames = 12;
+                TuningSnapshot compatMargin6 = new TuningSnapshot();
+                compatMargin6.HasValues = true; compatMargin6.UrbMsReq = 8; compatMargin6.QueueReq = 4; compatMargin6.ZeroCopy = 0;
+                compatMargin6.FbUrbReq = "4"; compatMargin6.FbAlign = 0; compatMargin6.FbSparseReq = 0;
+                compatMargin6.ChainedMdlReq = 0; compatMargin6.PpmCacheReq = 0;
+                compatMargin6.FbFilter = "legacy"; compatMargin6.Pacing = "simple";
+                compatMargin6.IirShiftKReq = 2; compatMargin6.StartMode = "asap";
+                compatMargin6.SimdMode = "avx2"; compatMargin6.RateChangePrerollMs = 0;
+                compatMargin6.StartMarginFrames = 6;
+                TuningSnapshot compatMargin12 = compatMargin6.Clone(); compatMargin12.StartMarginFrames = 12;
+                if (DriverService.DetectMatchingPreset(uqMargin6, 48000) != "ultra-quiet" ||
+                    DriverService.DetectMatchingPreset(uqMargin12, 48000) != string.Empty ||
+                    DriverService.DetectMatchingPreset(uqMargin3, 48000) != string.Empty ||
+                    DriverService.DetectMatchingPreset(balMargin6, 48000) != "balanced" ||
+                    DriverService.DetectMatchingPreset(balMargin12, 48000) != string.Empty ||
+                    DriverService.DetectMatchingPreset(lowMargin3, 48000) != "low-latency" ||
+                    DriverService.DetectMatchingPreset(lowMargin6, 48000) != string.Empty ||
+                    DriverService.DetectMatchingPreset(compatMargin6, 48000) != "compat" ||
+                    DriverService.DetectMatchingPreset(compatMargin12, 48000) != string.Empty)
+                {
+                    failures.Add("M-6: Preset detection failed StartMarginFrames check (uq/bal/compat=6, low-latency=3, custom=other).");
+                }
+            }
+            if (failures.Count == before) { Console.WriteLine("[PASS] Sound Mode preset auto-highlight detector (Preroll clamp + multi-rate + Batch + Blk16 + Margin) OK"); }
         }
 
         private static void VerifyCustomPresetStoreAndAntiLoss(List<string> failures)
@@ -9864,16 +9970,83 @@ namespace NuddcPanel
                         !tuneArgs.Contains("--pacing simple") || !tuneArgs.Contains("--start asap") || !tuneArgs.Contains("--simd no-simd-nt") ||
                         !tuneArgs.Contains("--batch 4") ||
                         !tuneArgs.Contains("--ppm-cache 0") || !tuneArgs.Contains("--preroll 80") ||
-                        !tuneArgs.Contains("--margin 6") || !tuneArgs.Contains("--asio-cpu keep") || !tuneArgs.Contains("--telem 0"))
+                        tuneArgs.Contains("--margin") || !tuneArgs.Contains("--asio-cpu keep") || !tuneArgs.Contains("--telem 0"))
                     {
-                        failures.Add("CustomPresetData.ToTuneArgs() missing expected flags: " + tuneArgs);
+                        failures.Add("CustomPresetData.ToTuneArgs() missing expected flags or leaked --margin on sentinel -1: " + tuneArgs);
                     }
                     string tuneArgsLive = loaded.ToTuneArgs(true);
-                    if (!tuneArgsLive.Contains("--margin 6") || !tuneArgsLive.Contains("--asio-cpu keep") ||
+                    if (tuneArgsLive.Contains("--margin") || !tuneArgsLive.Contains("--asio-cpu keep") ||
                         !tuneArgsLive.Contains("--batch 4") || !tuneArgsLive.Contains("--telem 1"))
                     {
-                        failures.Add("CustomPresetData.ToTuneArgs(true) missing expected flags: " + tuneArgsLive);
+                        failures.Add("CustomPresetData.ToTuneArgs(true) missing expected flags or leaked --margin on sentinel -1: " + tuneArgsLive);
                     }
+
+                    // M-6: ParseTuningSection margin parsing, StartMarginFrames roundtrip (12 / 3), and legacy missing/-1 omission
+                    DriverStatusSnapshot parsedM12 = new DriverStatusSnapshot();
+                    DriverService.ParseStatsOutput("Tuning (Gen #7)\nStart Mode       : explicit (margin 12 ms)\n", parsedM12);
+                    DriverStatusSnapshot parsedM3 = new DriverStatusSnapshot();
+                    DriverService.ParseStatsOutput("Tuning (Gen #8)\nStart Mode       : asap (margin 3 ms)\n", parsedM3);
+                    DriverStatusSnapshot parsedMNone = new DriverStatusSnapshot();
+                    DriverService.ParseStatsOutput("Tuning (Gen #9)\nStart Mode       : explicit\n", parsedMNone);
+                    DriverStatusSnapshot parsedMBad = new DriverStatusSnapshot();
+                    DriverService.ParseStatsOutput("Tuning (Gen #10)\nStart Mode       : explicit (margin 99 ms)\n", parsedMBad);
+                    if (parsedM12.Tuning.StartMode != "explicit" || parsedM12.Tuning.StartMarginFrames != 12 ||
+                        parsedM3.Tuning.StartMode != "asap" || parsedM3.Tuning.StartMarginFrames != 3 ||
+                        parsedMNone.Tuning.StartMarginFrames != 0 || parsedMBad.Tuning.StartMarginFrames != 0)
+                    {
+                        failures.Add("M-6: ParseTuningSection StartMarginFrames parsing failed (12=" + parsedM12.Tuning.StartMarginFrames +
+                                     ", 3=" + parsedM3.Tuning.StartMarginFrames + ", none=" + parsedMNone.Tuning.StartMarginFrames +
+                                     ", bad=" + parsedMBad.Tuning.StartMarginFrames + ").");
+                    }
+
+                    TuningSnapshot m12Snap = customSnap.Clone(); m12Snap.StartMarginFrames = 12;
+                    CustomPresetData m12Save = CustomPresetData.FromSnapshot(m12Snap, 2048, "auto");
+                    CustomPresetStore.Save(m12Save, testSubKey);
+                    CustomPresetData m12Load = CustomPresetStore.Load(testSubKey);
+                    TuningSnapshot m6Mismatch = m12Snap.Clone(); m6Mismatch.StartMarginFrames = 6;
+                    if (m12Load == null || m12Load.StartMarginFrames != 12 ||
+                        !m12Load.ToTuneArgs().Contains("--margin 12") ||
+                        !m12Load.ToTuneArgs(true).Contains("--margin 12") ||
+                        !m12Load.MatchesTuning(m12Snap) ||
+                        m12Load.MatchesTuning(m6Mismatch) ||
+                        !m12Load.MatchesTuning(customSnap))
+                    {
+                        failures.Add("M-6: StartMarginFrames=12 roundtrip / ToTuneArgs / MatchesTuning failed.");
+                    }
+
+                    TuningSnapshot m3Snap = customSnap.Clone(); m3Snap.StartMarginFrames = 3;
+                    CustomPresetData m3Save = CustomPresetData.FromSnapshot(m3Snap, 256, "auto");
+                    CustomPresetStore.Save(m3Save, testSubKey);
+                    CustomPresetData m3Load = CustomPresetStore.Load(testSubKey);
+                    if (m3Load == null || m3Load.StartMarginFrames != 3 ||
+                        !m3Load.ToTuneArgs().Contains("--margin 3") ||
+                        !m3Load.ToTuneArgs(true).Contains("--margin 3"))
+                    {
+                        failures.Add("M-6: StartMarginFrames=3 roundtrip / ToTuneArgs failed.");
+                    }
+
+                    using (RegistryKey legacyMarginKey = Registry.CurrentUser.OpenSubKey(testSubKey, true))
+                    {
+                        if (legacyMarginKey != null) { legacyMarginKey.DeleteValue("StartMarginFrames", false); }
+                    }
+                    CustomPresetData legacyMarginLoad = CustomPresetStore.Load(testSubKey);
+                    if (legacyMarginLoad == null || legacyMarginLoad.StartMarginFrames != -1 ||
+                        legacyMarginLoad.ToTuneArgs().Contains("--margin") ||
+                        legacyMarginLoad.ToTuneArgs(true).Contains("--margin"))
+                    {
+                        failures.Add("M-6: Legacy HKCU preset lacking StartMarginFrames must load -1 and omit --margin.");
+                    }
+                    using (RegistryKey badMarginKey = Registry.CurrentUser.OpenSubKey(testSubKey, true))
+                    {
+                        if (badMarginKey != null) { badMarginKey.SetValue("StartMarginFrames", 99, RegistryValueKind.DWord); }
+                    }
+                    CustomPresetData badMarginLoad = CustomPresetStore.Load(testSubKey);
+                    if (badMarginLoad == null || badMarginLoad.StartMarginFrames != -1 ||
+                        badMarginLoad.ToTuneArgs().Contains("--margin"))
+                    {
+                        failures.Add("M-6: Out-of-range StartMarginFrames=99 must normalize to -1 and omit --margin.");
+                    }
+                    CustomPresetStore.Save(toSave, testSubKey);
 
                     // Unknown unclamped preroll (fresh launch while WASAPI Shared clamped it) saves -1 and omits --preroll on recall
                     CustomPresetData unknownPrerollSave = CustomPresetData.FromSnapshot(clampedCustom, 2048, "auto", null);
@@ -10136,6 +10309,84 @@ namespace NuddcPanel
                 {
                     failures.Add("Anti-loss should not trigger when TuningSnapshot.HasValues is false.");
                 }
+
+                // M-7: Anti-loss protection for saved Custom Presets (canonical 48000 Hz + buffer + margin + PrerollMs < 0)
+                if (CustomPresetStore.GetBuiltInRecommendedBuffer("ultra-quiet") != "auto" ||
+                    CustomPresetStore.GetBuiltInRecommendedBuffer("balanced") != "auto" ||
+                    CustomPresetStore.GetBuiltInRecommendedBuffer("low-latency") != "256" ||
+                    CustomPresetStore.GetBuiltInRecommendedBuffer("compat") != "1024" ||
+                    CustomPresetStore.GetBuiltInRecommendedBuffer("unknown") != string.Empty)
+                {
+                    failures.Add("M-7: GetBuiltInRecommendedBuffer mapping mismatch.");
+                }
+
+                // (a) Saved ultra-quiet tuning with non-default BufferFrames (harmonic / harmonic-long / 2048 / 3528) MUST be protected
+                string[] protectedBufs = new string[] { "harmonic", "harmonic-long", "2048", "3528" };
+                for (int pb = 0; pb < protectedBufs.Length; pb++)
+                {
+                    CustomPresetData uqWithCustomBuf = CustomPresetData.FromSnapshot(builtInUq, null, protectedBufs[pb]);
+                    if (CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(customSnap, 48000, uqWithCustomBuf))
+                    {
+                        failures.Add("M-7: Anti-loss falsely overwrote saved ultra-quiet CustomPreset with BufferFrames='" + protectedBufs[pb] + "'.");
+                    }
+                }
+                // True built-in mirror with matching recommended buffer CAN be auto-saved over
+                CustomPresetData uqTrueMirror = CustomPresetData.FromSnapshot(builtInUq, 0, "auto");
+                if (!CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(customSnap, 48000, uqTrueMirror))
+                {
+                    failures.Add("M-7: Anti-loss should allow auto-save when existingSaved truly mirrors ultra-quiet + 'auto'.");
+                }
+                TuningSnapshot lowLatBuiltIn = new TuningSnapshot();
+                lowLatBuiltIn.HasValues = true; lowLatBuiltIn.UrbMsReq = 1; lowLatBuiltIn.QueueReq = 2;
+                lowLatBuiltIn.IirShiftKReq = 3; lowLatBuiltIn.SimdMode = "avx2"; lowLatBuiltIn.RateChangePrerollMs = 0;
+                CustomPresetData lowLatCustomBuf = CustomPresetData.FromSnapshot(lowLatBuiltIn, 0, "auto");
+                CustomPresetData lowLatRecBuf = CustomPresetData.FromSnapshot(lowLatBuiltIn, 256, "256");
+                if (CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(customSnap, 48000, lowLatCustomBuf) ||
+                    !CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(customSnap, 48000, lowLatRecBuf))
+                {
+                    failures.Add("M-7: Anti-loss low-latency recommended buffer ('256' vs 'auto') check failed.");
+                }
+
+                // (b) Saved Urb=8 K=4/5/6, Urb=4 K=4, or Urb=1 K=3 MUST be protected even when live rate is 0 Hz or 384/768 kHz
+                int[,] savedHighVariants = new int[,] { { 8, 4 }, { 8, 5 }, { 8, 6 }, { 4, 4 }, { 1, 3 } };
+                int[] liveRatesForM7 = new int[] { 0, 48000, 384000, 768000 };
+                for (int vi = 0; vi < savedHighVariants.GetLength(0); vi++)
+                {
+                    TuningSnapshot sv = builtInUq.Clone();
+                    sv.UrbMsReq = savedHighVariants[vi, 0];
+                    sv.IirShiftKReq = savedHighVariants[vi, 1];
+                    CustomPresetData savedVar = CustomPresetData.FromSnapshot(sv, 0, "auto");
+                    for (int ri = 0; ri < liveRatesForM7.Length; ri++)
+                    {
+                        if (CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(customSnap, liveRatesForM7[ri], savedVar))
+                        {
+                            failures.Add("M-7: Anti-loss falsely overwrote saved Urb=" + sv.UrbMsReq + ",K=" + sv.IirShiftKReq +
+                                         " CustomPreset at live sampleRateHz=" + liveRatesForM7[ri] + ".");
+                        }
+                    }
+                }
+                // Stopped 0 Hz currentTuning matching 384 kHz ultra-quiet (Urb=8, K=5) with existingSaved==null still returns false
+                TuningSnapshot stoppedUq384 = builtInUq.Clone(); stoppedUq384.UrbMsReq = 8; stoppedUq384.IirShiftKReq = 5;
+                if (CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(stoppedUq384, 0, null))
+                {
+                    failures.Add("M-7: Stopped 0 Hz Urb=8 K=5 currentTuning should NOT trigger spurious auto-save when existingSaved==null.");
+                }
+
+                // (c) Saved ultra-quiet + 'auto' + custom StartMarginFrames=12 MUST be protected
+                TuningSnapshot uqMargin12Snap = builtInUq.Clone(); uqMargin12Snap.StartMarginFrames = 12;
+                CustomPresetData uqMargin12Saved = CustomPresetData.FromSnapshot(uqMargin12Snap, 0, "auto");
+                if (CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(customSnap, 48000, uqMargin12Saved))
+                {
+                    failures.Add("M-7: Anti-loss falsely overwrote saved CustomPreset with StartMarginFrames=12.");
+                }
+
+                // (d) Saved ultra-quiet + 'auto' + uncertain PrerollMs=-1 MUST be protected
+                CustomPresetData uqUnknownPreroll = CustomPresetData.FromSnapshot(builtInUq, 0, "auto");
+                uqUnknownPreroll.PrerollMs = -1;
+                if (CustomPresetStore.ShouldAutoSaveBeforeBuiltInSwitch(customSnap, 48000, uqUnknownPreroll))
+                {
+                    failures.Add("M-7: Anti-loss falsely overwrote saved CustomPreset with PrerollMs=-1.");
+                }
             }
             finally
             {
@@ -10226,7 +10477,7 @@ namespace NuddcPanel
                 }
 
                 // Saved custom identical to built-in ultra-quiet must NOT double-highlight both cards!
-                CustomPresetData builtInClone = CustomPresetData.FromSnapshot(hybridAsioSnap.Tuning, 2048, "auto", 40);
+                CustomPresetData builtInClone = CustomPresetData.FromSnapshot(hybridAsioSnap.Tuning, 0, "auto", 40);
                 mw.ApplyStatusToUi(hybridAsioSnap);
                 mw.SetPreferCustomCardHighlightForTest(false);
                 mw.SetSavedCustomPresetForTest(builtInClone);
@@ -12206,16 +12457,61 @@ namespace NuddcPanel
                         failures.Add("Failed StopLiveMonitoring left BusyCount or _telemetryEnabledByUser stuck.");
                     }
 
-                    // (c) HandleLivePollFailure stops live timer and clears _telemetryEnabledByUser cleanly
+                    // (c) M-8: Legacy pre-0x807 HandleLivePollFailure restores tune --telem 0 asynchronously on both
+                    //     transient timeout (ok=true) and disconnect (ok=false), preserves "自動停止" readout,
+                    //     guards _closing cleanly (R1), and leaves modern TelemetryLease at 0 process spawns.
+                    stopRunnerCalls = 0;
+                    capturedFinishStop = null;
+                    snap.Tuning.TelemetryMode = 1;
+                    mw.SetTelemetryEnabledByUserForTest(true);
+                    mw.SetDialogGuardStateForTest(false, false, true);
+                    mw.HandleLivePollFailure("transient poll timeout");
+                    if (mw.IsLiveMonitoringActive || stopRunnerCalls != 1 || !mw.IsStopLiveMonitorInFlight ||
+                        mw.BusyCount != 1 || mw.CurrentLiveMonitorReadout.IndexOf("自動停止", StringComparison.Ordinal) < 0)
+                    {
+                        failures.Add("M-8: Legacy HandleLivePollFailure did not launch async tune --telem 0 cleanly (calls=" +
+                                     stopRunnerCalls + ", inFlight=" + mw.IsStopLiveMonitorInFlight + ", busy=" + mw.BusyCount + ").");
+                    }
+                    if (capturedFinishStop != null) { capturedFinishStop(true); }
+                    if (mw.IsLiveMonitoringActive || mw.IsStopLiveMonitorInFlight || mw.IsTelemetryEnabledByUser ||
+                        mw.BusyCount != 0 || snap.Tuning.TelemetryMode != 0 ||
+                        mw.CurrentLiveMonitorReadout.IndexOf("自動停止", StringComparison.Ordinal) < 0)
+                    {
+                        failures.Add("M-8: Legacy HandleLivePollFailure transient-timeout completion leaked state or lost 自動停止 readout.");
+                    }
+
+                    // (c2) Legacy pre-0x807 genuine disconnect (capturedFinishStop(false))
+                    stopRunnerCalls = 0;
+                    capturedFinishStop = null;
                     mw.SetTelemetryEnabledByUserForTest(true);
                     mw.SetDialogGuardStateForTest(false, false, true);
                     mw.HandleLivePollFailure("device disconnected");
-                    if (mw.IsLiveMonitoringActive || mw.IsTelemetryEnabledByUser || mw.CurrentLiveMonitorReadout.IndexOf("自動停止", StringComparison.Ordinal) < 0)
+                    if (stopRunnerCalls != 1 || !mw.IsStopLiveMonitorInFlight)
                     {
-                        failures.Add("HandleLivePollFailure did not stop live monitor cleanly.");
+                        failures.Add("M-8: Legacy HandleLivePollFailure disconnect did not invoke StopTelemetryRunnerForTest.");
+                    }
+                    if (capturedFinishStop != null) { capturedFinishStop(false); }
+                    if (mw.IsLiveMonitoringActive || mw.IsStopLiveMonitorInFlight || mw.IsTelemetryEnabledByUser ||
+                        mw.BusyCount != 0 || mw.CurrentLiveMonitorReadout.IndexOf("自動停止", StringComparison.Ordinal) < 0)
+                    {
+                        failures.Add("M-8: Legacy HandleLivePollFailure disconnect completion leaked state or lost 自動停止 readout.");
                     }
 
-                    // (d) TelemetryLease: acquires without mutating TelemetryMode=1, releases cleanly on stop, and rejects Acquire after Dispose
+                    // (c3) M-8 R1: Close-safe continuation guard when _closing becomes true before finishStop completes
+                    stopRunnerCalls = 0;
+                    capturedFinishStop = null;
+                    mw.SetTelemetryEnabledByUserForTest(true);
+                    mw.SetDialogGuardStateForTest(false, false, true);
+                    mw.HandleLivePollFailure("closing race timeout");
+                    mw.SetDialogGuardStateForTest(false, true, false);
+                    if (capturedFinishStop != null) { capturedFinishStop(true); }
+                    mw.SetDialogGuardStateForTest(false, false, false);
+                    if (mw.IsStopLiveMonitorInFlight || mw.IsTelemetryEnabledByUser || mw.BusyCount != 0)
+                    {
+                        failures.Add("M-8 R1: Closing-race completion leaked state (inFlight=" + mw.IsStopLiveMonitorInFlight + ", busy=" + mw.BusyCount + ").");
+                    }
+
+                    // (d) TelemetryLease: acquires without mutating TelemetryMode=1, releases cleanly on stop & poll failure (0 ctl spawns), and rejects Acquire after Dispose
                     int leaseReleaseCalls = 0;
                     mw.AcquireTelemetryLeaseForTest = delegate
                     {
@@ -12235,6 +12531,18 @@ namespace NuddcPanel
                     if (mw.IsLiveMonitoringActive || mw.IsTelemetryLeaseActive || leaseReleaseCalls != 1 || !leaseContFired)
                     {
                         failures.Add("TelemetryLease StopLiveMonitoring did not release lease immediately.");
+                    }
+                    // Modern TelemetryLease HandleLivePollFailure: releases lease with 0 StopTelemetryRunnerForTest calls
+                    stopRunnerCalls = 0;
+                    mw.ToggleLiveMonitorFromDiag();
+                    mw.SetDialogGuardStateForTest(false, false, true);
+                    mw.HandleLivePollFailure("modern lease poll timeout");
+                    if (mw.IsLiveMonitoringActive || mw.IsTelemetryLeaseActive || leaseReleaseCalls != 2 ||
+                        stopRunnerCalls != 0 || mw.BusyCount != 0 ||
+                        mw.CurrentLiveMonitorReadout.IndexOf("自動停止", StringComparison.Ordinal) < 0)
+                    {
+                        failures.Add("M-8: Modern TelemetryLease HandleLivePollFailure unexpectedly spawned ctl or leaked lease (rel=" +
+                                     leaseReleaseCalls + ", ctlCalls=" + stopRunnerCalls + ").");
                     }
                     using (TelemetryLeaseHandle disposedLease = new TelemetryLeaseHandle())
                     {
