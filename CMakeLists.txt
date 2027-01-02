@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 cmake_policy(SET CMP0091 NEW)
 
 project(nu_ddc_unofficial_driver
-    VERSION 1.2.8.0
+    VERSION 1.2.9.0
     DESCRIPTION "NU-DDC Unofficial Minimal User-Space Components (Low-Latency Audio DLL, CLI, Unit Tests)"
     LANGUAGES C CXX
 )

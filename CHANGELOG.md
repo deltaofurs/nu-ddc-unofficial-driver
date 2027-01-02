@@ -1,15 +1,35 @@
-# Changelog / パッチノート（`v1.0.0.0` → `v1.2.8`）
+# Changelog / パッチノート（`v1.0.0.0` → `v1.2.9`）
 
-WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.8`）までの全更新履歴です。  
+WATERFALL NU-DDC（XMOS XU208 / `USB\VID_20B1&PID_3066`）向け非公式・個人制作 Windows 10/11 x64 カスタム USB Audio 2.0 ドライバの、初期スクラッチ開発（`v1.0.0.0`）から公開版（`v1.2.9`）までの全更新履歴です。  
 USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0）であり、XMOS / Thesycon / JLsounds 製ドライバのコードやバイナリは一切含みません。
 
 > `v1.0.0.0` 〜 `v1.1.0.21` は個人開発フェーズの更新履歴、`v1.2.0` 以降が一般公開向け **Public Edition** です。
 
 ---
 
-## `[Unreleased]`（`v1.2.8` 以降の検証済みローカル変更）
+## `v1.2.9`（2027-01-02 — 先行版 / Preview）
 
-### Stages 3–5 汎用適合移植 12 項目（カーネル高速化・安定性・導入スクリプト・ASIO/CLI 診断）
+常時 100% ビットパーフェクト再生と従来の設定互換を維持したまま、**ASIO 再生中の 1 Hz レジストリ監視撤廃・カーネル再生／WASAPI／クロック補正ホットパスのさらなる極小化・タイミング同期の厳密原子化・専用コア自動追従強化** による音質・静粛性面の改善と、**スリープ復帰・USB 異常復旧・WASAPI／ASIO 競合解消・導入スクリプト安全化・汎用 PC 向け CPU / USB 診断強化・GUI カスタム設定保護** を行った先行版アップデートです。
+
+### 音質・静粛性への寄与
+- **ASIO 再生中の 1 Hz レジストリ監視を完全撤廃（64-bit / 32-bit 両対応）**：再生中にリアルタイムスレッドが毎秒レジストリを読みに行っていた処理を廃止し、イベント駆動の低優先度監視へ移行しました。定常再生中の不要なシステムコールや定期ウェイクを **0 回** にし、ASIO 再生ループ自体もさらに軽量化しています（常駐ページ増加 0）。
+- **カーネルの再生・WASAPI・クロック補正ホットパスを徹底整理 ＆ 不要バリアを撤去**：
+  - 毎回の USB 送受信で参照していた不要なコールド領域・データ参照・余計な CPU バリア命令（`lfence`）を撤去し、フィードバック補正（62.5 Hz）の中央値計算も分岐なしインライン化して定常時の外部ページ呼び出しを **0** にしました。
+  - WASAPI 定常再生時の位置公開を必要最小限の 5 項目へスリム化して専用ページ（Page 2）へ集約し、親ドライバのホット領域（Pages 0..2）全域で **XMM 0・`lfence` 0・除算 0** を達成しました。
+- **再生位置・時刻の同期を厳密原子化 ＆ ライブ設定反映の同期を強化**：カーネル側の 5 項目同期をロック区間外での事前計算＋単一 Seqlock へ統一し、ASIO 側のライブ設定反映時にも共有メモリをロックしない軽量なメモリ同期を追加して読み取りズレを防ぎます。
+- **専用コア隔離＋制御コア分離アプリへの自動追従を強化**：再生ソフト側で「音声用専用コア＋制御コア」の 2 コア分離（`ProcessDefaultCpuSets`）をしている環境でも、ASIO 再生スレッドが単一の専用コアへ自動追従できるよう対応しました（通常 PC 環境では従来どおり `auto` で追加負荷ゼロ）。
+
+### バグ修正 ＆ 安定性・使いやすさの改善
+- **スリープ復帰・USB 異常・フィードバック欠落からの復旧力を大幅強化**：初期化およびスリープ復帰時の UAC2 制御転送エラー（ショート転送・タイムアウト・復帰後劣化）の検出とリトライを強化。ライブ設定変更時の USB フレーム番号巻き戻し（`BAD_START_FRAME`）や状態遷移競合、フィードバック片側欠落の自動補充、転送間隔（1〜16 ms）に応じた 128 ms 以上の連続エラー耐性、非同期エラー後の全入口自動クリーンアップと WASAPI／ASIO クロスオーナー隔離を実装しました。
+- **WASAPI プリロール保護 ＆ ASIO 待機設定汚染・レイテンシ通知競合を解消**：WASAPI 再生開始直後の短バッファ環境での音切れ防止、WASAPI 再生中に裏で待機している ASIO 設定キャッシュが WASAPI の自動制限で汚染される不具合の修正、切替直後の `ERROR_BUSY` 再試行時の再プライム、DAW 向け非同期レイテンシ変更通知が稀に落ちる競合を修正しました。
+- **導入・切替・アンインストールスクリプトの衝突解消と安全ロールバックを強化**：過去バージョンの同一 INF バインド衝突を自動検出・解消し、失敗時もカスタムドライバを安全に元の状態へ戻すロールバック保護（他社製ドライバ非接触）と、切断済みの古い KS ゴーストデバイスのみの安全掃除を追加しました。
+- **CLI（`nuddc-ctl.exe`）の汎用 PC 向け CPU / USB コントローラ診断を強化**：Intel / AMD / ASMedia / Renesas など汎用 PC の xHCI ホストコントローラの実 IRQ 割り当て（または稼働中 DPC コア）を動的に検出し、ASIO 再生スレッドが OS CPU #0 や USB 処理コアと衝突している場合のみ正確に `[WARN]` 案内するよう改善しました（1〜2 コア環境・停止中・未固定時の誤警告なし、64 コア超環境・省電力コア除外対応）。
+- **コントロールパネル（`NuddcPanel.exe`）のカスタムプリセット保護 ＆ エラー案内を改善**：カスタムプリセット保存時に開始マージン（`--margin`）が `6 ms` へ強制上書きされていた不具合と、標準プリセット切替時に保存済みカスタム設定が意図せず上書きされる不具合を修正。あわせて旧ドライバ環境でのライブ監視タイムアウト時静音復帰漏れや切替時の再起動案内表示も改善しました（常駐タイマー 0 維持）。
+
+<details>
+<summary>技術的な変更詳細を見る（開発者・詳しい方向け）</summary>
+
+#### 1. Stages 3–5 汎用適合移植 12 項目（カーネル高速化・安定性・導入スクリプト・ASIO/CLI 診断）
 
 公開汎用環境版（WDF/USBDI）へ安全に移植可能な Stages 3–5 の 12 項目を音質悪化ゼロで適合移植しました（`driver_ks/*` 変更なし・特定ハードウェア決め打ち記述なし）。
 
@@ -41,13 +61,13 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
   - `nuddc-ctl.exe`（静的 CRT `/MT`）：`.text = 0x21890`（34 pg、汎用 xHCI IRQ Affinity 解決＋CPU トポロジ診断強化、静的 CRT 依存 0、`CET` 有効、`Volatile = 0`）。
   - **全ゲート PASS**：Release/Debug x64・x86 0E/0W、WDK PREfast 12/12 TU 欠陥 0、ユーザー空間本番 8/8 TU MSVC `/analyze /analyze:external- /WX` 欠陥 0、`InfVerif /v /w` & `/v /u` 6/6 VALID、`ApiValidator` 2/2 Universal、CTest x64 Release/Debug ＆ x86 Release 全 6 スイート **148/148 PASS**（`test_pacing` 61/61・`test_asio_core` 53/53・`test_ctl_core` 19/19）、`NuddcPanel.exe` `--self-test` 全 PASS、PS1 全 5 ファイル AST エラー 0 ＆ `TA-T1-5`/`TA-T1-6`/逆方向ロールバック衝突解除単体テスト全 PASS。
 
-### 音質・同期精度・安定性の改善（`S-2` / `A-4` / `B-2` 移植 ＆ `B-4` / `B-5` 実装済み確認）
+#### 2. 音質・同期精度・安定性の改善（`S-2` / `A-4` / `B-2` 移植 ＆ `B-4` / `B-5` 実装済み確認）
 - **`S-2`（カーネル `TimingSeq` Seqlock 原子ブラケット化 — `include/nuddc_abi.h`, `driver/stream_engine.c`, `driver/shm_ring.c`）**：`NuddcPrepareOutSlotLocked` で `TimingSeq` の奇数化を `SubmittedFrameIndex` / `XrunCount` / `ReadFrameIndex` 書込より前へ移動し、`completedFrames == 0U`（キュー拡張時）を含め 5 項目すべてを Seqlock で完全原子化。コールド退職・失敗・フォールバック・開始ロールバック経路を 4 レジスタ引数の `NuddcPublishAsioSafeReadAndTimingSeqLockedCold` へ全件統合し、`NuddcShmResetRingIndices` の 5 項目リセットも単一 `TimingSeq` 内へ統一。
 - **`A-4`（ASIO 2-bit 分離 `ProcessDefaultCpuSets` 自動追従 — `asio/mmcss_thread.{h,cpp}`, `tests/test_asio_core.cpp`）**：専用 RT コア＋制御コア（`ProcessDefaultCpuSets`）の 2-bit 分離構成を持つ再生アプリでも、単一専用 RT コアへ自動追従して制御コア汚染および `NoMmcssDedicatedCore` Guard #2 失敗を防止（`GetProcessDefaultCpuSets` は `ResolveKernel32Proc` による遅延動的解決で新規静的インポート 0、`SYSTEM_CPU_SET_INFORMATION` サイズ境界防御付き、単一コア固定アプリでは追加 syscall 0、通常マルチコア環境では既定 `auto` を完全維持）。
 - **`B-2`（WASAPI WaveRT `NuddcKsIsPacketModeLocked` 安全側 `2U` 返し — `driver/driver.h`, `driver/stream_logic.h`, `driver/stream_engine.c`, `tests/test_pacing.cpp`）**：初回 `SetWritePacket` 到達前でも `NotificationCount >= 2` なら安全側 `2U`（`< 20 ms` の Shared 経路で 20 ms プリロール飢餓を防止）を返すよう強化。公開版固有の `NuddcKernelResolveWasapiEffPacketMode`（`NuddcResolveWasapiEffPacketModeV2` で `2U` を `< 20 ms` 判定へ整合・凍結 `pacing_core.h` 0 行変更）および `NuddcPrepareOutSlotLocked` のプリロール中断条件（確定 `SetWritePacket` の `== 1U` 限定で `>= 20 ms` 排他イベントのプリロールを保護）も併せて整合。
 - **`B-4` / `B-5`（公開版実装済み確認）**：`B-4`（`externalRunningFlag` による `ResumeThread` 前 `m_running=true` 公開＋単体テスト `AuditFixes_ExternalRunningFlagStartupRaceAndQpcEdgeCases`）および `B-5`（`DetectMatchingPreset` 停止時 352.8/384 kHz `Urb=8, K=4..6` の `ultra-quiet` 一致＋`--self-test`）はいずれも公開版に実装済みであることを確認。
 
-### ゼロ劣化オーディオ堅牢化バグ修正 11 件（`H-1`〜`H-4`・`M-1`〜`M-4`・`M-6`〜`M-8`／`M-5` 意図的見送り）
+#### 3. ゼロ劣化オーディオ堅牢化バグ修正 11 件（`H-1`〜`H-4`・`M-1`〜`M-4`・`M-6`〜`M-8`／`M-5` 意図的見送り）
 
 定常再生パスおよび常駐 PE ページ数（Locked PE `+0 pg`）を一切悪化させずに、ASIO・カーネル・GUI に残存していた 11 件の不具合を修正しました（凍結 `driver/pacing_core.h`・`include/`・`driver_ks/`・`ctl/` すべて差分 0 行）。
 
@@ -68,7 +88,9 @@ USB Audio Class 2.0（UAC2）標準仕様に基づく独自実装（GNU GPL v3.0
   - `nuddc_ks.sys`：`.text = 0x007BE`（**`+0 B`**）、`.rdata = 0x00F34`（**`+0 B`**）、0 XMM / 0 `memset`。
   - `nuddc_asio64.dll`：`.text = 0x17F90`（24 pg ≤ 24, `+336 B`, 余白 `112 B`）、`.rdata = 0x0B8F4`（`+0 B`）、`.data = 0x01C10`（`+0 B`）、**Locked PE = 38 pg（`+0 pg`）**、**`RunLoop` = `1,024 B / 241 命令`（`-48 B / -9 命令`）**、`outputReady` `gs:[48h]` インライン、`ReadInterpolatedPositionInto` 0 XMM / 0 STLF、Page 0 0 hot `lfence`・0 `RegGetValueW`/`GetTickCount64`、`std::_Atomic_* = 0`、新規静的 DLL インポート **0**。
   - `nuddc_asio32.dll`：`.text = 0x16FEC`（23 pg ≤ 23, `+208 B`, 余白 `20 B`）、`.rdata = 0x07588`（`+0 B`）、`.data = 0x01300`（`+0 B`）、**Locked PE = 33 pg（`+0 pg`）**、**`RunLoop` = `1,296 B / 390 命令`（`-64 B / -13 命令`）**、`outputReady` `fs:[24h]` インライン、Page 0 0 hot `lfence`・0 `RegGetValueW`/`GetTickCount64`、新規静的 DLL インポート **0**。
-  - **QA ゲート全通過**：`build_public.ps1 -Clean` 0E/0W（`InfVerif` 6/6 VALID、`ApiValidator` 2/2 Universal、静的 CRT 3/3、VersionInfo `1.2.8.0`・パス漏洩 0 6/6、GUI `/warnaserror+` ＆ `--self-test` 全 PASS［100/125/150% DPI 0 クリップ］）、**WDK PREfast 12/12 TU 欠陥 0**（`nuddc_drv` 8/8 + `nuddc_ks` 4/4）、**MSVC `/analyze /analyze:external- /WX` 欠陥 0**、CTest Debug x64（6/6）・`/analyze` x64（6/6）・Release x86（6/6）・**x64 Release 5 周連続ソーク（5/5・フレーク 0）**全 PASS（`test_abi_layout` 5/5・`test_pacing` 54/54・`test_uac2_desc` 4/4・`test_spsc_ring` 6/6・`test_asio_core` 52/52・`test_ctl_core` 18/18）、独立レッドチーム再監査 **0 欠陥 / 0 リグレッション**。
+  - **QA ゲート全通過**：`build_public.ps1 -Clean` 0E/0W（`InfVerif` 6/6 VALID、`ApiValidator` 2/2 Universal、静的 CRT 3/3、VersionInfo `1.2.9.0`・パス漏洩 0 6/6、GUI `/warnaserror+` ＆ `--self-test` 全 PASS［100/125/150% DPI 0 クリップ］）、**WDK PREfast 12/12 TU 欠陥 0**（`nuddc_drv` 8/8 + `nuddc_ks` 4/4）、**MSVC `/analyze /analyze:external- /WX` 欠陥 0**、CTest Debug x64（6/6）・`/analyze` x64（6/6）・Release x86（6/6）・**x64 Release ソーク全 PASS**、独立レッドチーム再監査 **0 欠陥 / 0 リグレッション**。
+
+</details>
 
 ---
 
