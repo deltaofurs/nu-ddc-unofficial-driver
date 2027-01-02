@@ -1577,6 +1577,11 @@ __declspec(noinline) void MmcssAudioThread::SyncLiveTuningCold(uint32_t tuningGe
         if (st.lowWaterMark != st.lastNotifyThreshold) {
             st.lastNotifyThreshold = st.lowWaterMark;
             ShmStoreRelease32(&m_pod.cfg.shmHeader->Producer.NotifyThreshold, st.lowWaterMark);
+            // CU-T1-1: Close x86-TSO store-buffer reordering window in post-Dekker
+            // SyncLiveTuningCold so updated Producer.NotifyThreshold is globally visible
+            // before reading Consumer.SubmittedFrameIndex (matches FallbackEnrollMmcssCold;
+            // stack-local lock or [rsp], 0 SHM LOCK, 0 mfence, +0 B Page 0).
+            ShmStoreLoadFenceStackLocal();
         }
         if (curUrbMs != prevUrbMs ||
             curQueueCount != prevQueueCount ||

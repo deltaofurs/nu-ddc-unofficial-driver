@@ -36,6 +36,7 @@ extern "C" {
 #endif
 
 #define NUDDC_HS_MICROFRAMES_PER_SEC       8000U
+#define NUDDC_OUT_URB_POOL_VARIANTS        5U    /* OUT UrbMs in {1, 2, 4, 8, 16} => poolIdx in [0..4] */
 #define NUDDC_MAX_FRAMES_PER_UFRAME_HW     97U   /* 776 B / 8 B = 97 frames/uFrame */
 #define NUDDC_FB_OUTLIER_DIVISOR           200U  /* +/-0.5% (+/-5000 ppm) sanity band */
 #define NUDDC_FB_RECAPTURE_CONSEC_LIMIT    3U    /* 3 consecutive same-sign >244ppm deviations trigger recapture */
@@ -358,6 +359,39 @@ NUDDC_FORCEINLINE uint32_t NuddcUrbMsToPoolIndex(uint32_t urbMs)
     default:  return 1U;
     }
 #endif
+}
+
+/*
+ * TA-T2-3: Resolve cached EffectiveOutPoolIdx in [0..4] from EffectiveUrbMs and PoolOutVariants.
+ * Always returns a value strictly in [0 .. NUDDC_OUT_URB_POOL_VARIANTS - 1] and strictly
+ * < poolOutVariants whenever poolOutVariants > 0.
+ */
+NUDDC_FORCEINLINE uint8_t NuddcResolveEffectiveOutPoolIdx(
+    uint32_t effectiveUrbMs,
+    uint8_t poolOutVariants)
+{
+    uint32_t idx    = NuddcUrbMsToPoolIndex(effectiveUrbMs);
+    uint32_t maxVar = (uint32_t)poolOutVariants;
+
+    if (maxVar > NUDDC_OUT_URB_POOL_VARIANTS) {
+        maxVar = NUDDC_OUT_URB_POOL_VARIANTS;
+    }
+    if (maxVar > 0U && idx >= maxVar) {
+        idx = maxVar - 1U;
+    }
+    return (uint8_t)idx;
+}
+
+/*
+ * TA-T1-3: Scale consecutive OUT URB error threshold by UrbMs to enforce a uniform
+ * >= 128 ms fault window across {1, 2, 4, 8, 16} ms URBs
+ * ({1->128, 2->64, 4->32, 8->16, 16->8}; pure 0-DIV shift, floor >= 8).
+ */
+NUDDC_FORCEINLINE uint32_t NuddcCalcMaxConsecOutErrors(uint32_t urbMs)
+{
+    uint32_t poolIdx = NuddcUrbMsToPoolIndex(urbMs);
+    uint32_t limit   = 128U >> poolIdx;
+    return (limit < 8U) ? 8U : limit;
 }
 
 /* Quantize requested Feedback IN URB length to valid set {4, 8, 16} (round down) */
@@ -1588,43 +1622,131 @@ NUDDC_NOINLINE_KM void NuddcPacingCaptureStep(
     s->EffectiveActiveShiftK    = (uint8_t)effectiveIirShiftK;
 }
 
-/* Cold startup helper: 2-sample PpmCache seed verification (>45 ppm same-sign rejects in 32 ms) */
-NUDDC_NOINLINE_KM uint8_t NuddcPacingVerifySeedCold(
+/*
+ * TA-T2-4: Cold helpers in default non-paged .text (/Os in Release).
+ * - NuddcPacingColdPath: 2-sample PpmCache seed verification + startup capture + Legacy 1st-order mode.
+ *   Called BEFORE the steady-state sanity-gate range branch so steady-state UltraPure
+ *   NuddcPacingUpdateFeedbackEx executes 0 cold calls and 0 lfence under /Qspectre.
+ *   Returns: 0 = outlier rejected, 1 = handled (caller updates telemetry & returns 1),
+ *            2 = seed verify passed with CaptureRemaining==0 & UltraPure (fall through).
+ * - NuddcPacingOnLargeDevCold: same-sign >244 ppm streak tracking & Auto-Recapture reset.
+ */
+#if defined(_KERNEL_MODE) && defined(_MSC_VER) && !defined(DBG)
+#pragma optimize("s", on)
+#endif
+NUDDC_NOINLINE_KM int NuddcPacingColdPath(
     NUDDC_PACING_STATE* s,
     uint32_t fb16_16,
     int64_t fb16_48,
+    uint32_t effectiveIirShiftK,
+    uint32_t filterMode)
+{
+    uint8_t seedRejectedNow = 0U;
+
+    /* 1. Sanity Gate (+/-0.5% = +/-5000 ppm) */
+    if (fb16_16 < s->FbMinValid16_16 || fb16_16 > s->FbMaxValid16_16) {
+        s->RateDot16_48 = 0LL;
+        s->FeedbackOutlierCount++;
+        return 0;
+    }
+
+    /* Always push valid-range sample into 3-point history before CaptureStep/Hampel */
+    s->FbHist16_16[s->FbHistPos] = fb16_16;
+    {
+        uint8_t nextPos = (uint8_t)(s->FbHistPos + 1U);
+        s->FbHistPos = (nextPos >= 3U) ? 0U : nextPos;
+    }
+    if (s->FbHistCount < 3U) {
+        s->FbHistCount++;
+    }
+
+    if (s->SeedVerifyPending != 0U) {
+        int64_t seedDiff    = fb16_48 - s->SeedRate16_48;
+        int64_t absSeedDiff = (seedDiff >= 0) ? seedDiff : -seedDiff;
+        int8_t  seedSign    = (seedDiff >= 0) ? (int8_t)1 : (int8_t)(-1);
+
+        if (s->SeedVerifyRemaining > 0U) {
+            s->SeedVerifyRemaining--;
+        }
+
+        if (absSeedDiff > s->SeedVerifyThresh16_48) {
+            if (s->SeedDeviateCount == 0U || s->SeedDeviateSign == seedSign) {
+                s->SeedDeviateCount++;
+                s->SeedDeviateSign = seedSign;
+            }
+        }
+
+        if (s->SeedDeviateCount >= 2U) {
+            s->SeedVerifyPending   = 0U;
+            s->SeedVerifyRemaining = 0U;
+            s->SeedDeviateCount    = 0U;
+            s->SeedDeviateSign     = 0;
+            s->SeedRejected        = 1U;
+            NuddcPacingSnapAndRecapture(s, fb16_16, fb16_48, effectiveIirShiftK, 1U);
+            seedRejectedNow        = 1U;
+        } else if (s->SeedVerifyRemaining == 0U) {
+            s->SeedVerifyPending = 0U;
+            s->SeedDeviateCount  = 0U;
+            s->SeedDeviateSign   = 0;
+        }
+    }
+
+    if (seedRejectedNow == 0U) {
+        if (s->CaptureRemaining > 0U) {
+            NuddcPacingCaptureStep(s, fb16_16, fb16_48, effectiveIirShiftK);
+        } else if (filterMode != NUDDC_FB_FILTER_ULTRAPURE_2) {
+            s->Rate16_48               += NuddcRoundShift64(fb16_48 - s->Rate16_48, effectiveIirShiftK);
+            s->Stage1_16_48             = s->Rate16_48;
+            s->FastMon_16_48            = s->Rate16_48;
+            s->ConsecutiveLargeDevCount = 0U;
+            s->LargeDevSign             = 0;
+            NuddcPacingClearCrystalLock(s);
+            s->EffectiveActiveShiftK    = (uint8_t)effectiveIirShiftK;
+            s->Rate32_32                = (uint64_t)((s->Rate16_48 + 0x8000LL) >> 16);
+        } else {
+            return 2;
+        }
+    }
+
+    return 1;
+}
+
+NUDDC_NOINLINE_KM int NuddcPacingOnLargeDevCold(
+    NUDDC_PACING_STATE* s,
+    uint32_t fb16_16,
+    int64_t fb16_48,
+    uint32_t curRate16_16,
+    uint32_t rateDev,
     uint32_t effectiveIirShiftK)
 {
-    int64_t seedDiff    = fb16_48 - s->SeedRate16_48;
-    int64_t absSeedDiff = (seedDiff >= 0) ? seedDiff : -seedDiff;
-    int8_t  seedSign    = (seedDiff >= 0) ? (int8_t)1 : (int8_t)(-1);
+    int8_t devSign;
 
-    if (s->SeedVerifyRemaining > 0U) {
-        s->SeedVerifyRemaining--;
+    if (rateDev <= s->FbRecaptureThreshold16_16) {
+        s->ConsecutiveLargeDevCount = 0U;
+        s->LargeDevSign             = 0;
+        return 0;
     }
 
-    if (absSeedDiff > s->SeedVerifyThresh16_48) {
-        if (s->SeedDeviateCount == 0U || s->SeedDeviateSign == seedSign) {
-            s->SeedDeviateCount++;
-            s->SeedDeviateSign = seedSign;
+    devSign = (fb16_16 >= curRate16_16) ? (int8_t)1 : (int8_t)(-1);
+
+    if (s->ConsecutiveLargeDevCount == 0U || s->LargeDevSign == devSign) {
+        if (s->ConsecutiveLargeDevCount < NUDDC_FB_RECAPTURE_CONSEC_LIMIT) {
+            s->ConsecutiveLargeDevCount++;
         }
+    } else {
+        s->ConsecutiveLargeDevCount = 1U;
     }
+    s->LargeDevSign = devSign;
 
-    if (s->SeedDeviateCount >= 2U || s->SeedVerifyRemaining == 0U) {
-        uint8_t rejected       = (s->SeedDeviateCount >= 2U) ? 1U : 0U;
-        s->SeedVerifyPending   = 0U;
-        s->SeedVerifyRemaining = 0U;
-        s->SeedDeviateCount    = 0U;
-        s->SeedDeviateSign     = 0;
-        if (rejected != 0U) {
-            /* Stale PpmCache seed confirmed: invalidate cache, snap to fb16_48 & reset Capture */
-            s->SeedRejected = 1U;
-            NuddcPacingSnapAndRecapture(s, fb16_16, fb16_48, effectiveIirShiftK, 1U);
-            return 1U;
-        }
+    if (s->ConsecutiveLargeDevCount >= NUDDC_FB_RECAPTURE_CONSEC_LIMIT) {
+        NuddcPacingSnapAndRecapture(s, fb16_16, fb16_48, effectiveIirShiftK, 0U);
+        return 1;
     }
-    return 0U;
+    return 0;
 }
+#if defined(_KERNEL_MODE) && defined(_MSC_VER) && !defined(DBG)
+#pragma optimize("", on)
+#endif
 
 /*
  * Two-stage Capture + Q16.48 Feedback filter (pure 64-bit integer, zero FPU).
@@ -1655,17 +1777,9 @@ static __inline int NuddcPacingUpdateFeedbackEx(
     int64_t  fb16_48;
     uint32_t curRate16_16;
     uint32_t rateDev;
-    int8_t   devSign;
-    uint8_t  seedRejectedNow = 0U;
+    uint32_t activeK;
 
     if (s == NULL) {
-        return 0;
-    }
-
-    /* 1. Sanity Gate (+/-0.5% = +/-5000 ppm) */
-    if (fb16_16 < s->FbMinValid16_16 || fb16_16 > s->FbMaxValid16_16) {
-        s->RateDot16_48 = 0LL;
-        s->FeedbackOutlierCount++;
         return 0;
     }
 
@@ -1674,6 +1788,27 @@ static __inline int NuddcPacingUpdateFeedbackEx(
     }
 
     fb16_48 = (int64_t)(((uint64_t)fb16_16) << 32);
+
+    /* Startup SeedVerify / Capture & Legacy 1st-order mode (checked before range gate -> 0 hot lfence) */
+    if ((s->SeedVerifyPending |
+         (uint8_t)(s->CaptureRemaining != 0U) |
+         (uint8_t)(filterMode != NUDDC_FB_FILTER_ULTRAPURE_2)) != 0U) {
+        int coldRc = NuddcPacingColdPath(s, fb16_16, fb16_48, effectiveIirShiftK, filterMode);
+        if (coldRc == 0) {
+            return 0;
+        }
+        if (coldRc == 1) {
+            goto update_telemetry;
+        }
+        goto steady_filter;
+    }
+
+    /* 1. Sanity Gate (+/-0.5% = +/-5000 ppm) */
+    if (fb16_16 < s->FbMinValid16_16 || fb16_16 > s->FbMaxValid16_16) {
+        s->RateDot16_48 = 0LL;
+        s->FeedbackOutlierCount++;
+        return 0;
+    }
 
     /* Always push valid-range sample into 3-point history so Hampel gate & live switching stay warm */
     s->FbHist16_16[s->FbHistPos] = fb16_16;
@@ -1685,168 +1820,131 @@ static __inline int NuddcPacingUpdateFeedbackEx(
         s->FbHistCount++;
     }
 
-    /* 1b. Verify PpmCache seed on first 2 valid-range updates (outlined startup-only helper) */
-    if (s->SeedVerifyPending != 0U) {
-        seedRejectedNow = NuddcPacingVerifySeedCold(s, fb16_16, fb16_48, effectiveIirShiftK);
+steady_filter:
+    /* 3. Steady-state same-sign Auto-Recapture check (>244 ppm for 3 consecutive same-sign) */
+    curRate16_16 = (uint32_t)((s->Rate16_48 + 0x80000000LL) >> 32);
+    rateDev      = (fb16_16 >= curRate16_16)
+                 ? (fb16_16 - curRate16_16)
+                 : (curRate16_16 - fb16_16);
+
+    if ((((rateDev > s->FbRecaptureThreshold16_16) ? 1U : 0U) |
+         (uint32_t)s->ConsecutiveLargeDevCount) != 0U) {
+        if (NuddcPacingOnLargeDevCold(
+                s, fb16_16, fb16_48, curRate16_16, rateDev, effectiveIirShiftK) != 0) {
+            goto update_telemetry;
+        }
     }
 
-    if (seedRejectedNow != 0U) {
-        /* Already snapped & re-entered Capture above; proceed to accepted telemetry */
-    } else if (s->CaptureRemaining > 0U) {
-        /* 2. 0-DIV 3-point Med3-Hampel Inlier Mean Capture (+/-100 ppm startup glitch guard) */
-        NuddcPacingCaptureStep(s, fb16_16, fb16_48, effectiveIirShiftK);
-    } else if (filterMode == NUDDC_FB_FILTER_ULTRAPURE_2) {
-        /* 3. Steady-state same-sign Auto-Recapture check (>244 ppm for 3 consecutive same-sign) */
-        curRate16_16 = (uint32_t)((s->Rate16_48 + 0x80000000LL) >> 32);
-        if (fb16_16 >= curRate16_16) {
-            rateDev = fb16_16 - curRate16_16;
-            devSign = (int8_t)1;
-        } else {
-            rateDev = curRate16_16 - fb16_16;
-            devSign = (int8_t)(-1);
+    /* 4. Zero-bias Hampel 3-point spike gate (rejects single & bipolar SOF slips) */
+    if (s->FbHistCount >= 3U) {
+        uint32_t med = NuddcMedian3U32(
+            s->FbHist16_16[0],
+            s->FbHist16_16[1],
+            s->FbHist16_16[2]
+        );
+        uint32_t dev = (fb16_16 >= med) ? (fb16_16 - med) : (med - fb16_16);
+        if (dev > s->FbSpikeThreshold16_16) {
+            s->RateDot16_48 = 0LL;
+            s->FeedbackSpikeRejectedCount++;
+            return 0;
+        }
+    }
+
+    /*
+     * 5. Dual-Stage Adaptive Crystal Lock (UltraPure mode with k > 0 ONLY):
+     *    - Explicit raw bypass (effectiveIirShiftK == 0) never locks.
+     *    - 1st-order FastMon (k_mon = 4, 2 integer ops) watches for clock steps.
+     *    - 256 consecutive valid updates within <= 12 ppm lock to k_lock = min(k_track + 2, 8/6/5).
+     *    - |FastMon - Rate| > 25 ppm unlocks immediately back to k_track; > 60 ppm snaps Stage1.
+     */
+    if (effectiveIirShiftK != 0U) {
+        int64_t monDiff;
+        int64_t absMonDiff;
+
+        s->FastMon_16_48 += NuddcRoundShift64(
+            fb16_48 - s->FastMon_16_48,
+            NUDDC_FB_FASTMON_SHIFT_K
+        );
+        monDiff    = s->FastMon_16_48 - s->Rate16_48;
+        absMonDiff = (monDiff >= 0) ? monDiff : -monDiff;
+
+        if (absMonDiff > s->LockEscapeThresh16_48) {
+            s->CrystalLocked      = 0U;
+            s->CrystalStableCount = 0U;
+            if (absMonDiff > s->LockSnapThresh16_48) {
+                s->Stage1_16_48 = s->FastMon_16_48;
+            }
+        } else if (absMonDiff <= s->LockEnterThresh16_48) {
+            if (s->CrystalLocked == 0U) {
+                s->CrystalStableCount++;
+                if (s->CrystalStableCount >= NUDDC_FB_CRYSTAL_LOCK_TICKS) {
+                    s->CrystalLocked = 1U;
+                }
+            }
+        } else if (s->CrystalLocked == 0U) {
+            s->CrystalStableCount = 0U;
         }
 
-        if (rateDev > s->FbRecaptureThreshold16_16) {
-            if (s->ConsecutiveLargeDevCount == 0U || s->LargeDevSign == devSign) {
-                if (s->ConsecutiveLargeDevCount < NUDDC_FB_RECAPTURE_CONSEC_LIMIT) {
-                    s->ConsecutiveLargeDevCount++;
-                }
-            } else {
-                /* Opposite-sign bipolar spike: reset streak to 1 instead of triggering recapture */
-                s->ConsecutiveLargeDevCount = 1U;
+        activeK = effectiveIirShiftK;
+        if (s->CrystalLocked != 0U) {
+            uint32_t maxLockK = NuddcPacingMaxLockShiftK(s->SampleRateHz);
+            uint32_t lockK    = effectiveIirShiftK + 2U;
+            if (lockK > maxLockK) {
+                lockK = maxLockK;
             }
-            s->LargeDevSign = devSign;
-        } else {
-            s->ConsecutiveLargeDevCount = 0U;
-            s->LargeDevSign             = 0;
-        }
-
-        if (s->ConsecutiveLargeDevCount >= NUDDC_FB_RECAPTURE_CONSEC_LIMIT) {
-            /* Real clock step detected (e.g. external 10 MHz reference switch): re-capture */
-            NuddcPacingSnapAndRecapture(s, fb16_16, fb16_48, effectiveIirShiftK, 0U);
-        } else {
-            uint32_t activeK;
-
-            /* 4. Zero-bias Hampel 3-point spike gate (rejects single & bipolar SOF slips) */
-            if (s->FbHistCount >= 3U) {
-                uint32_t med = NuddcMedian3U32(
-                    s->FbHist16_16[0],
-                    s->FbHist16_16[1],
-                    s->FbHist16_16[2]
-                );
-                uint32_t dev = (fb16_16 >= med) ? (fb16_16 - med) : (med - fb16_16);
-                if (dev > s->FbSpikeThreshold16_16) {
-                    s->RateDot16_48 = 0LL;
-                    s->FeedbackSpikeRejectedCount++;
-                    return 0;
-                }
-            }
-
-            /*
-             * 5. Dual-Stage Adaptive Crystal Lock (UltraPure mode with k > 0 ONLY):
-             *    - Explicit raw bypass (effectiveIirShiftK == 0) never locks.
-             *    - 1st-order FastMon (k_mon = 4, 2 integer ops) watches for clock steps.
-             *    - 256 consecutive valid updates within <= 12 ppm lock to k_lock = min(k_track + 2, 8/6/5).
-             *    - |FastMon - Rate| > 25 ppm unlocks immediately back to k_track; > 60 ppm snaps Stage1.
-             */
-            if (effectiveIirShiftK > 0U) {
-                int64_t monDiff;
-                int64_t absMonDiff;
-
-                s->FastMon_16_48 += NuddcRoundShift64(
-                    fb16_48 - s->FastMon_16_48,
-                    NUDDC_FB_FASTMON_SHIFT_K
-                );
-                monDiff    = s->FastMon_16_48 - s->Rate16_48;
-                absMonDiff = (monDiff >= 0) ? monDiff : -monDiff;
-
-                if (absMonDiff > s->LockEscapeThresh16_48) {
-                    s->CrystalLocked      = 0U;
-                    s->CrystalStableCount = 0U;
-                    if (absMonDiff > s->LockSnapThresh16_48) {
-                        s->Stage1_16_48 = s->FastMon_16_48;
-                    }
-                } else if (s->CrystalLocked == 0U) {
-                    if (absMonDiff <= s->LockEnterThresh16_48) {
-                        s->CrystalStableCount++;
-                        if (s->CrystalStableCount >= NUDDC_FB_CRYSTAL_LOCK_TICKS) {
-                            s->CrystalLocked = 1U;
-                        }
-                    } else {
-                        s->CrystalStableCount = 0U;
-                    }
-                }
-
-                activeK = effectiveIirShiftK;
-                if (s->CrystalLocked != 0U) {
-                    uint32_t maxLockK = NuddcPacingMaxLockShiftK(s->SampleRateHz);
-                    uint32_t lockK    = effectiveIirShiftK + 2U;
-                    if (lockK > maxLockK) {
-                        lockK = maxLockK;
-                    }
-                    if (lockK > activeK) {
-                        activeK = lockK;
-                    }
-                }
-                s->EffectiveActiveShiftK = (uint8_t)activeK;
-            } else {
-                NuddcPacingClearCrystalLock(s);
-                s->EffectiveActiveShiftK = 0U;
-                s->FastMon_16_48         = fb16_48;
-                activeK                  = 0U;
-            }
-
-            /*
-             * 6. Type-2 critically damped Alpha-Beta tracker (active ONLY when
-             *    CrystalLocked in ULTRAPURE_2 with activeK >= 5):
-             *      - Stage 1 (Stage1_16_48, RateDot16_48): exact critically damped
-             *        k_alpha = (k_lock >= 8 ? 7 : (k_lock >= 6 ? 6 : k_lock)),
-             *        k_beta = 2 * k_alpha + 2 (k_alpha=7 -> k_beta=16; k_alpha=6 -> k_beta=14),
-             *        0 DIV, 0 FPU, |RateDot| <= 0.5 ppm/s (MaxRateDot16_48).
-             *      - Stage 2 (Rate16_48): velocity-feedforward smoothing pole (k_alpha)
-             *        preserving both zero steady-state ramp lag (Type-2) and -40 dB/dec
-             *        2nd-order quantization beat ripple rejection.
-             *    Unlocked / low-k / Legacy paths zero RateDot16_48 strictly (rdot == 0).
-             */
-            {
-                uint32_t kStage = activeK;
-                int64_t  pred1  = s->Stage1_16_48;
-                int64_t  err1;
-                int64_t  rdot   = 0LL;
-                int64_t  pred2;
-
-                if (s->CrystalLocked != 0U && activeK >= 5U) {
-                    int64_t cap = s->MaxRateDot16_48;
-                    kStage = (activeK >= 8U) ? 7U : ((activeK >= 6U) ? 6U : activeK);
-                    pred1 += s->RateDot16_48;
-                    err1   = fb16_48 - pred1;
-                    rdot   = s->RateDot16_48 + NuddcRoundShift64(err1, (kStage << 1) + 2U);
-                    if (rdot > cap) {
-                        rdot = cap;
-                    } else if (rdot < -cap) {
-                        rdot = -cap;
-                    }
-                } else {
-                    err1 = fb16_48 - pred1;
-                }
-                s->RateDot16_48 = rdot;
-                s->Stage1_16_48 = pred1 + NuddcRoundShift64(err1, kStage);
-                pred2           = s->Rate16_48 + rdot;
-                s->Rate16_48    = pred2 + NuddcRoundShift64(s->Stage1_16_48 - pred2, kStage);
+            if (lockK > activeK) {
+                activeK = lockK;
             }
         }
+        s->EffectiveActiveShiftK = (uint8_t)activeK;
     } else {
-        /* Legacy 1st-order symmetric-rounded IIR (Dual-Stage Crystal Lock & Type-2 strictly disabled) */
-        s->Rate16_48               += NuddcRoundShift64(fb16_48 - s->Rate16_48, effectiveIirShiftK);
-        s->Stage1_16_48             = s->Rate16_48;
-        s->FastMon_16_48            = s->Rate16_48;
-        s->ConsecutiveLargeDevCount = 0U;
-        s->LargeDevSign             = 0;
         NuddcPacingClearCrystalLock(s);
-        s->EffectiveActiveShiftK    = (uint8_t)effectiveIirShiftK;
+        s->EffectiveActiveShiftK = 0U;
+        s->FastMon_16_48         = fb16_48;
+        activeK                  = 0U;
     }
-    s->Rate32_32 = (uint64_t)((s->Rate16_48 + 0x8000LL) >> 16);
 
+    /*
+     * 6. Type-2 critically damped Alpha-Beta tracker (active ONLY when
+     *    CrystalLocked in ULTRAPURE_2 with activeK >= 5):
+     *      - Stage 1 (Stage1_16_48, RateDot16_48): exact critically damped
+     *        k_alpha = (k_lock >= 8 ? 7 : (k_lock >= 6 ? 6 : k_lock)),
+     *        k_beta = 2 * k_alpha + 2 (k_alpha=7 -> k_beta=16; k_alpha=6 -> k_beta=14),
+     *        0 DIV, 0 FPU, |RateDot| <= 0.5 ppm/s (MaxRateDot16_48).
+     *      - Stage 2 (Rate16_48): velocity-feedforward smoothing pole (k_alpha)
+     *        preserving both zero steady-state ramp lag (Type-2) and -40 dB/dec
+     *        2nd-order quantization beat ripple rejection.
+     *    Unlocked / low-k / Legacy paths zero RateDot16_48 strictly (rdot == 0).
+     */
+    {
+        uint32_t kStage = activeK;
+        int64_t  pred1  = s->Stage1_16_48;
+        int64_t  err1;
+        int64_t  rdot   = 0LL;
+        int64_t  pred2;
+
+        if (s->CrystalLocked != 0U && activeK >= 5U) {
+            int64_t cap = s->MaxRateDot16_48;
+            kStage = (activeK >= 8U) ? 7U : ((activeK >= 6U) ? 6U : activeK);
+            pred1 += s->RateDot16_48;
+            err1   = fb16_48 - pred1;
+            rdot   = s->RateDot16_48 + NuddcRoundShift64(err1, (kStage << 1) + 2U);
+            if (rdot > cap) {
+                rdot = cap;
+            } else if (rdot < -cap) {
+                rdot = -cap;
+            }
+        } else {
+            err1 = fb16_48 - pred1;
+        }
+        s->RateDot16_48 = rdot;
+        s->Stage1_16_48 = pred1 + NuddcRoundShift64(err1, kStage);
+        pred2           = s->Rate16_48 + rdot;
+        s->Rate16_48    = pred2 + NuddcRoundShift64(s->Stage1_16_48 - pred2, kStage);
+        s->Rate32_32    = (uint64_t)((s->Rate16_48 + 0x8000LL) >> 16);
+    }
+
+update_telemetry:
     /* Update accepted-sample feedback telemetry */
     if (s->HasLastFeedback != 0U) {
         uint32_t delta = (fb16_16 >= s->FbLast16_16)

@@ -56,6 +56,7 @@ $transcriptStarted = Start-NuddcOptionalTranscript -LogPath $resolvedLogPath
 $exitCode = 0
 $rebootRequired = $false
 $bindRebootRequired = $false
+$parentCollisionRebootRequired = $false
 $preSwitchState = $null
 $parentIds = @()
 $driverBindingMutated = $false
@@ -126,11 +127,71 @@ try {
     }
     Write-Host ("[INFO] Baseline SWD\MMDEVAPI (NUDDC_ENUM): Active={0}, Present={1}, Total={2}, ActiveGuids={3}" -f $baselineMmdevapi.ActiveCount, $baselineMmdevapi.PresentCount, $baselineMmdevapi.TotalCount, $baseActiveGuidText) -ForegroundColor DarkGray
 
-    # 6. Pre-clean ONLY stale unbound custom packages (/force only, NO /uninstall; never blanket Remove-All)
-    $preCleanRes = Remove-NuddcPublicStaleUnboundPackages -ExpectedInfPaths $expectedInfPaths
-    if ($preCleanRes.RebootRequired) { $rebootRequired = $true }
-    if (@($preCleanRes.RemovedOemInfs).Count -gt 0) {
-        Write-Host ("[OK] Pre-cleaned stale unbound custom package(s): {0}" -f ($preCleanRes.RemovedOemInfs -join ', ')) -ForegroundColor DarkGray
+    # 6. Pre-stage Zero-Zombie hygiene (TA-T1-6 + TA-T1-5):
+    #    (a) Detect same-INF bound collision (identical .inf SHA-256 with different .sys SHA-256).
+    #        Releases ONLY bound parent package (/uninstall /force, NEVER nuddc_ks.inf), clears
+    #        disconnected KS phantoms & stale unbound packages, and re-scans oem*.inf.
+    #        On 3010 or unresolved collision, abort BEFORE staging; set $rebootRequired ONLY on
+    #        ParentRebootRequired so catch-block rollback stays active if parent was already released.
+    #    (b) Otherwise clear disconnected KS phantoms and purge ONLY stale unbound custom packages
+    #        (/force only, NO /uninstall; never blanket Remove-All).
+    $expectedPkgMap = if ($Edition -eq 'Hybrid') {
+        @{
+            'nuddc_ks.inf' = @{
+                SysFileName       = $script:NuddcKsSysName
+                ExpectedSysSha256 = $pkgHashes.KsSysSha256
+                ExpectedInfSha256 = $pkgHashes.KsInfSha256
+            }
+            'nuddc_hybrid.inf' = @{
+                SysFileName       = $script:NuddcParentSysName
+                ExpectedSysSha256 = $pkgHashes.ParentSysSha256
+                ExpectedInfSha256 = $pkgHashes.ParentInfSha256
+            }
+            'nuddc_direct.inf'    = @{ SysFileName = $script:NuddcParentSysName; ExpectedSysSha256 = ''; ExpectedInfSha256 = '' }
+            'nuddc_asio_only.inf' = @{ SysFileName = $script:NuddcParentSysName; ExpectedSysSha256 = ''; ExpectedInfSha256 = '' }
+            'nuddc_drv.inf'       = @{ SysFileName = $script:NuddcParentSysName; ExpectedSysSha256 = ''; ExpectedInfSha256 = '' }
+        }
+    } else {
+        @{
+            'nuddc_direct.inf' = @{
+                SysFileName       = $script:NuddcParentSysName
+                ExpectedSysSha256 = $pkgHashes.ParentSysSha256
+                ExpectedInfSha256 = $pkgHashes.ParentInfSha256
+            }
+            'nuddc_hybrid.inf'    = @{ SysFileName = $script:NuddcParentSysName; ExpectedSysSha256 = ''; ExpectedInfSha256 = '' }
+            'nuddc_asio_only.inf' = @{ SysFileName = $script:NuddcParentSysName; ExpectedSysSha256 = ''; ExpectedInfSha256 = '' }
+            'nuddc_drv.inf'       = @{ SysFileName = $script:NuddcParentSysName; ExpectedSysSha256 = ''; ExpectedInfSha256 = '' }
+        }
+    }
+    $collisionRes = Clear-NuddcPublicSameInfBoundCollision `
+        -ExpectedByInfName $expectedPkgMap `
+        -ExpectedInfPaths $expectedInfPaths `
+        -DriverModified ([ref]$driverBindingMutated)
+    if ($collisionRes.CollisionDetected -and ($collisionRes.RebootRequired -or (-not $collisionRes.CollisionCleared))) {
+        if ($collisionRes.ParentRebootRequired) {
+            $rebootRequired = $true
+            $parentCollisionRebootRequired = $true
+        }
+        $remCollisions = @($collisionRes.RemainingCollisions)
+        $remText = if ($remCollisions.Count -gt 0) {
+            ($remCollisions | ForEach-Object { "{0} ({1})" -f $_.OemInf, $_.OriginalInf }) -join ', '
+        } else {
+            'active driver handle still held'
+        }
+        if ($collisionRes.RebootRequired) {
+            throw ("Same-INF bound collision release returned RebootRequired (3010) before staging {0} package ({1}). Close all audio apps (foobar2000/Qobuz/Spotify/browsers) or reboot Windows and retry." -f $Edition, $remText)
+        }
+        throw ("Same-INF bound collision could not be cleared before staging {0} package ({1}). Close all audio apps or reboot Windows and retry." -f $Edition, $remText)
+    }
+    if ($collisionRes.RebootRequired) { $rebootRequired = $true }
+    if (-not $collisionRes.CollisionCleared) {
+        $prePhRes = Remove-NuddcPublicDisconnectedStaleKsPhantoms
+        if ($prePhRes.RebootRequired) { $rebootRequired = $true }
+        $preCleanRes = Remove-NuddcPublicStaleUnboundPackages -ExpectedInfPaths $expectedInfPaths
+        if ($preCleanRes.RebootRequired) { $rebootRequired = $true }
+        if (@($preCleanRes.RemovedOemInfs).Count -gt 0) {
+            Write-Host ("[OK] Pre-cleaned stale unbound custom package(s): {0}" -f ($preCleanRes.RemovedOemInfs -join ', ')) -ForegroundColor DarkGray
+        }
     }
 
     # 7. Stage signed INF(s) and resolve staged oem*.inf via SHA-256 (exit-259 safe; abort before bind on mismatch)
@@ -364,6 +425,10 @@ try {
                         if (-not $excludeList.Contains($normOem)) { $excludeList.Add($normOem) }
                     }
                 }
+                $postPhRes = Remove-NuddcPublicDisconnectedStaleKsPhantoms -ExcludeOemInfs @($excludeList.ToArray())
+                if ($postPhRes.RebootRequired) {
+                    Write-Warning 'Post-bind removal of disconnected NUDDC_ENUM KS phantoms reported exit code 3010.'
+                }
                 $postPurgeRes = Remove-NuddcPublicPublishedCustomInfsOrdered `
                     -Scope 'ParentThenChild' `
                     -ExcludeOemInfs @($excludeList.ToArray())
@@ -433,6 +498,10 @@ try {
                         if (-not $excludeList.Contains($normOem)) { $excludeList.Add($normOem) }
                     }
                 }
+                $postPhRes = Remove-NuddcPublicDisconnectedStaleKsPhantoms
+                if ($postPhRes.RebootRequired) {
+                    Write-Warning 'Post-bind removal of disconnected NUDDC_ENUM KS phantoms reported exit code 3010.'
+                }
                 $postPurgeRes = Remove-NuddcPublicPublishedCustomInfsOrdered `
                     -Scope 'ChildThenParent' `
                     -ExcludeOemInfs @($excludeList.ToArray())
@@ -477,7 +546,7 @@ try {
     Write-Host '======================================================================' -ForegroundColor Red
     Write-Host ("Error: {0}" -f $errMsg) -ForegroundColor Red
 
-    if ($driverBindingMutated -and $null -ne $preSwitchState -and $preSwitchState.ParentWasNuddcDrv) {
+    if ($driverBindingMutated -and (-not $parentCollisionRebootRequired) -and $null -ne $preSwitchState -and $preSwitchState.ParentWasNuddcDrv) {
         try {
             $rbRes = Invoke-NuddcPublicSafeRollbackRestore -PreSwitchState $preSwitchState -ParentInstanceIds $parentIds
             if ($null -ne $rbRes -and $rbRes.Attempted) {

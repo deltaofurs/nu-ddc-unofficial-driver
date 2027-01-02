@@ -264,7 +264,7 @@ NuddcShmOpenStreamInCallerContext(
         }
     }
 
-    if (ReadAcquire(&DevCtx->HardwarePresent) == 0) {
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(DevCtx)) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
     }

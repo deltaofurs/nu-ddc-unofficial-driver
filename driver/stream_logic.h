@@ -37,6 +37,40 @@ extern "C" {
 #endif
 #endif
 
+#if defined(_MSC_VER)
+#define NUDDC_SL_COMPILER_BARRIER() _ReadWriteBarrier()
+#else
+#define NUDDC_SL_COMPILER_BARRIER() __asm__ __volatile__("" ::: "memory")
+#endif
+
+NUDDC_STREAM_FORCEINLINE void NuddcSlWrite32NoFence(volatile uint32_t* dst, uint32_t val)
+{
+#ifdef _KERNEL_MODE
+    WriteNoFence((volatile LONG*)dst, (LONG)val);
+#else
+    *dst = val;
+#endif
+}
+
+NUDDC_STREAM_FORCEINLINE void NuddcSlWrite64NoFence(volatile uint64_t* dst, uint64_t val)
+{
+#ifdef _KERNEL_MODE
+    WriteNoFence64((volatile LONG64*)dst, (LONG64)val);
+#else
+    *dst = val;
+#endif
+}
+
+NUDDC_STREAM_FORCEINLINE void NuddcSlWrite32Release(volatile uint32_t* dst, uint32_t val)
+{
+#ifdef _KERNEL_MODE
+    WriteRelease((volatile LONG*)dst, (LONG)val);
+#else
+    NUDDC_SL_COMPILER_BARRIER();
+    *dst = val;
+#endif
+}
+
 /*
  * Rate-based hard pool limits matching NuddcTuningApplyClamp:
  *   - <= 192 kHz     : maxUrbMs = 16, maxSlots = 6, maxFbMs = 16
@@ -182,6 +216,113 @@ static __inline void NuddcSyncShmUrbMetaAndClearDirty(
     }
     if (ioDirty != NULL) {
         *ioDirty = 0U;
+    }
+}
+
+/*
+ * TA-T2-2: Pure branchless 6-slot SafeReadFrameIndex advance computation.
+ * Advances *ioSafeReadFrameIndex monotonically to min(submittedFrameIndex, zcStartFrames[0..5])
+ * and returns 1 (writing *outSafeRead) iff the frontier advanced, 0 otherwise.
+ * Called strictly BEFORE opening odd TimingSeq so the odd..even seqlock window executes
+ * zero function calls and zero Engine/ZcLine loads.
+ */
+NUDDC_STREAM_FORCEINLINE int NuddcComputeSafeReadAdvance(
+    uint64_t       submittedFrameIndex,
+    const uint64_t zcStartFrames[6],
+    uint64_t*      ioSafeReadFrameIndex,
+    uint64_t*      outSafeRead)
+{
+    uint64_t safeRead = submittedFrameIndex;
+    uint64_t v;
+
+    v = zcStartFrames[0]; if (v < safeRead) { safeRead = v; }
+    v = zcStartFrames[1]; if (v < safeRead) { safeRead = v; }
+    v = zcStartFrames[2]; if (v < safeRead) { safeRead = v; }
+    v = zcStartFrames[3]; if (v < safeRead) { safeRead = v; }
+    v = zcStartFrames[4]; if (v < safeRead) { safeRead = v; }
+    v = zcStartFrames[5]; if (v < safeRead) { safeRead = v; }
+
+    if (safeRead > *ioSafeReadFrameIndex) {
+        *ioSafeReadFrameIndex = safeRead;
+        *outSafeRead          = safeRead;
+        return 1;
+    }
+    *outSafeRead = *ioSafeReadFrameIndex;
+    return 0;
+}
+
+/*
+ * TA-T2-2: Pure register-to-SHM atomic 5-tuple TimingSeq seqlock publish.
+ * Caller computes SafeReadFrameIndex and preloads all tuple values strictly BEFORE
+ * invoking this helper so the odd..even TimingSeq bracket performs ONLY SHM CL 2
+ * stores (0 calls, 0 Engine/ZcLine loads) while keeping ReadFrameIndex,
+ * SubmittedFrameIndex, XrunCount, PresentedFrames, and LastDpcQpcTicks atomic.
+ */
+NUDDC_STREAM_FORCEINLINE uint32_t NuddcPublishAsio5TupleTimingSeq(
+    NUDDC_SHM_HEADER* hdr,
+    uint32_t          prevSeq,
+    int               writeSubIdx,
+    uint64_t          subIdx,
+    uint32_t          xrunCount,
+    int               writeSafeRead,
+    uint64_t          safeRead,
+    int               writePresented,
+    uint64_t          presentedFrames,
+    uint64_t          qpcTicks)
+{
+    uint32_t oddSeq  = prevSeq + 1U;
+    uint32_t evenSeq = prevSeq + 2U;
+
+    NuddcSlWrite32NoFence(&hdr->Consumer.TimingSeq, oddSeq);
+    NUDDC_SL_COMPILER_BARRIER();
+    if (writeSubIdx != 0) {
+        NuddcSlWrite64NoFence(&hdr->Consumer.SubmittedFrameIndex, subIdx);
+    }
+    NuddcSlWrite32NoFence(&hdr->Consumer.XrunCount, xrunCount);
+    if (writeSafeRead != 0) {
+        NuddcSlWrite64NoFence(&hdr->Consumer.ReadFrameIndex, safeRead);
+    }
+    if (writePresented != 0) {
+        NuddcSlWrite64NoFence(&hdr->Consumer.PresentedFrames, presentedFrames);
+        NuddcSlWrite64NoFence(&hdr->Consumer.LastDpcQpcTicks, qpcTicks);
+    }
+    NUDDC_SL_COMPILER_BARRIER();
+    NuddcSlWrite32Release(&hdr->Consumer.TimingSeq, evenSeq);
+    return evenSeq;
+}
+
+/*
+ * TA-T1-1: Strict StreamState CAS match for NuddcStreamLiveTuningCommitLocked +
+ * pool-ceiling clamp shared between ApplyLiveTuning and NuddcStreamStartPrepOutBatchLocked.
+ */
+static __inline int NuddcLiveTuningCasStateMatches(
+    int32_t curStreamState,
+    int32_t expectedStreamState)
+{
+    return (curStreamState == expectedStreamState) ? 1 : 0;
+}
+
+static __inline void NuddcClampTuningToPoolCeiling(
+    NUDDC_TUNING_PARAMS* tuning,
+    uint8_t poolAllocated,
+    uint8_t poolMaxUrbMs,
+    uint8_t poolOutSlots,
+    uint8_t poolMaxFbUrbMs)
+{
+    if (tuning == NULL || poolAllocated == 0U) {
+        return;
+    }
+    if (poolMaxUrbMs > 0U && tuning->EffectiveUrbMs > (uint32_t)poolMaxUrbMs) {
+        tuning->EffectiveUrbMs = (uint32_t)poolMaxUrbMs;
+        tuning->ClampedFlags  |= NUDDC_CLAMP_URB_MS;
+    }
+    if (poolOutSlots > 0U && tuning->EffectiveQueueCount > (uint32_t)poolOutSlots) {
+        tuning->EffectiveQueueCount = (uint32_t)poolOutSlots;
+        tuning->ClampedFlags       |= NUDDC_CLAMP_QUEUE_COUNT;
+    }
+    if (poolMaxFbUrbMs > 0U && tuning->EffectiveFbUrbMs > (uint32_t)poolMaxFbUrbMs) {
+        tuning->EffectiveFbUrbMs = (uint32_t)poolMaxFbUrbMs;
+        tuning->ClampedFlags    |= NUDDC_CLAMP_FB_URB_MS;
     }
 }
 

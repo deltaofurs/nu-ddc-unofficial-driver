@@ -13,6 +13,10 @@
 #include <cwchar>
 #include <vector>
 
+#ifndef SYSTEM_CPU_SET_INFORMATION_PARKED
+#define SYSTEM_CPU_SET_INFORMATION_PARKED 0x1U
+#endif
+
 namespace nuddc {
 
 std::atomic<bool> g_cancelRequested{false};
@@ -2274,6 +2278,487 @@ TuningClampsDiagResult ClassifyTuningClampsDiag(uint32_t streamOwner,
     res.status  = TuningClampsDiagStatus::UnexpectedWarn;
     res.isWarn  = true;
     res.message = formatClampMsg("Active tuning clamps");
+    return res;
+}
+
+/* =========================================================================
+ * CU-T1-2: Live ASIO CPU & OS4-1 CPU Topology Diagnostics (Generic xHCI)
+ * ========================================================================= */
+
+namespace {
+
+void PutCpuMaskHex(StrBuf& sb, uint64_t mask, uint32_t logicalCpuCount) noexcept {
+    uint32_t width = 1U;
+    if (logicalCpuCount > 0U) {
+        width = (logicalCpuCount + 3U) / 4U;
+        if (width < 1U) width = 1U;
+        if (width > 16U) width = 16U;
+    }
+    sb.PutStr("0x").PutHex(mask, true, width);
+}
+
+void PutCpuIndexList(StrBuf& sb, uint64_t mask) noexcept {
+    bool first = true;
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        if ((mask & (1ULL << i)) != 0ULL) {
+            if (!first) {
+                sb.PutStr(", ");
+            }
+            sb.PutChar('#').PutU32(i);
+            first = false;
+        }
+    }
+}
+
+void PutTargetCpuTag(StrBuf& sb, uint32_t targetCpu) noexcept {
+    if (targetCpu == NUDDC_CPU_UNCHANGED) {
+        sb.PutStr("auto");
+    } else {
+        sb.PutChar('#').PutU32(targetCpu);
+    }
+}
+
+}  // namespace
+
+AsioCpuDiagSeverity ClassifyLiveAsioCpuDiag(bool streamRunning,
+                                            bool activeOwner,
+                                            uint32_t activeCpu,
+                                            uint32_t targetCpu,
+                                            uint32_t expectedDpcCore) noexcept {
+    if (!streamRunning || !activeOwner) {
+        return AsioCpuDiagSeverity::Ok;
+    }
+    if (activeCpu >= 64U) {
+        return AsioCpuDiagSeverity::Warn;
+    }
+    /* Trap 2A: OS #0 / xHCI DPC collision ALWAYS precedes activeCpu == targetCpu. */
+    if (activeCpu == 0U ||
+        (expectedDpcCore < 64U && activeCpu == expectedDpcCore)) {
+        return AsioCpuDiagSeverity::Warn;
+    }
+    if (targetCpu == NUDDC_CPU_UNCHANGED || activeCpu == targetCpu) {
+        return AsioCpuDiagSeverity::Ok;
+    }
+    return AsioCpuDiagSeverity::Info;
+}
+
+bool TryResolvePinnedSingleCpuFromMask(uint64_t affinityMask,
+                                       uint32_t& outCpuIndex) noexcept {
+    outCpuIndex = 0U;
+    if (affinityMask == 0ULL || (affinityMask & (affinityMask - 1ULL)) != 0ULL) {
+        return false;
+    }
+    uint32_t idx = 0U;
+    uint64_t m   = affinityMask;
+    while ((m & 1ULL) == 0ULL) {
+        m >>= 1;
+        ++idx;
+    }
+    if (idx >= 64U) {
+        return false;
+    }
+    outCpuIndex = idx;
+    return true;
+}
+
+CpuTopologySnapshot QueryCpuTopologySnapshot() {
+    CpuTopologySnapshot snap{};
+
+    /* 1. Process / system affinity masks (Group 0; multi-group >64 CPU returns procMask == 0) */
+    DWORD_PTR procMask = 0;
+    DWORD_PTR sysMask  = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != FALSE &&
+        procMask != 0) {
+        snap.affinityOk       = true;
+        snap.procAffinityMask = static_cast<uint64_t>(procMask);
+        snap.sysAffinityMask  = static_cast<uint64_t>(sysMask);
+    }
+
+    const DWORD activeGrp0 = GetActiveProcessorCount(static_cast<WORD>(0));
+    if (activeGrp0 > 0U) {
+        snap.logicalCpuCount = (activeGrp0 > 64U) ? 64U : static_cast<uint32_t>(activeGrp0);
+    }
+
+    /* 2. Dynamically resolve GetSystemCpuSetInformation (Win10+) for hybrid classes & Parked=1 */
+    using FnGetSystemCpuSetInformation = BOOL(WINAPI*)(
+        PSYSTEM_CPU_SET_INFORMATION Information,
+        ULONG BufferLength,
+        PULONG ReturnedLength,
+        HANDLE Process,
+        ULONG Flags);
+
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    const FnGetSystemCpuSetInformation pGetCpuSets =
+        (hKernel32 != nullptr)
+            ? reinterpret_cast<FnGetSystemCpuSetInformation>(
+                  GetProcAddress(hKernel32, "GetSystemCpuSetInformation"))
+            : nullptr;
+
+    if (pGetCpuSets != nullptr) {
+        ULONG            retLen = 0U;
+        HeapBuf<uint8_t> buf;
+        BOOL             ok = FALSE;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            retLen = 0U;
+            (void)pGetCpuSets(nullptr, 0U, &retLen, GetCurrentProcess(), 0U);
+            if (retLen == 0U || retLen > (4U * 1024U * 1024U) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+                break;
+            }
+            if (!buf.AllocZero(retLen)) {
+                break;
+            }
+            ok = pGetCpuSets(
+                reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.Data()),
+                retLen,
+                &retLen,
+                GetCurrentProcess(),
+                0U);
+            if (ok != FALSE || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+                break;
+            }
+        }
+
+        if (ok != FALSE && retLen > 0U && retLen <= buf.Size()) {
+            struct CpuRec {
+                uint8_t logicalIdx;
+                uint8_t effClass;
+                bool    parked;
+            };
+            CpuRec  recs[64]{};
+            size_t  recCount = 0U;
+            uint8_t minEff   = 0xFFU;
+            uint8_t maxEff   = 0x00U;
+
+            size_t offset = 0U;
+            while (offset + sizeof(DWORD) <= static_cast<size_t>(retLen)) {
+                const auto* entry = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.Data() + offset);
+                if (entry->Size < sizeof(SYSTEM_CPU_SET_INFORMATION) ||
+                    offset + static_cast<size_t>(entry->Size) > static_cast<size_t>(retLen)) {
+                    break;
+                }
+                if (entry->Type == CpuSetInformation &&
+                    entry->CpuSet.Group == 0U &&
+                    entry->CpuSet.LogicalProcessorIndex < 64U &&
+                    recCount < 64U) {
+                    CpuRec& r    = recs[recCount++];
+                    r.logicalIdx = entry->CpuSet.LogicalProcessorIndex;
+                    r.effClass   = entry->CpuSet.EfficiencyClass;
+                    r.parked     = (entry->CpuSet.AllFlags & SYSTEM_CPU_SET_INFORMATION_PARKED) != 0U;
+                    if (r.effClass < minEff) minEff = r.effClass;
+                    if (r.effClass > maxEff) maxEff = r.effClass;
+                }
+                offset += static_cast<size_t>(entry->Size);
+            }
+
+            if (recCount > 0U) {
+                snap.cpuSetQueryOk = true;
+                snap.isHybrid      = (maxEff > minEff);
+                uint32_t maxIdxPlus1 = 0U;
+                for (size_t i = 0U; i < recCount; ++i) {
+                    const CpuRec&  r   = recs[i];
+                    const uint64_t bit = 1ULL << static_cast<unsigned>(r.logicalIdx);
+                    if (static_cast<uint32_t>(r.logicalIdx) + 1U > maxIdxPlus1) {
+                        maxIdxPlus1 = static_cast<uint32_t>(r.logicalIdx) + 1U;
+                    }
+                    if (!snap.isHybrid || r.effClass == maxEff) {
+                        snap.pCoreMask |= bit;
+                    } else {
+                        snap.eCoreMask |= bit;
+                    }
+                    if (r.parked) {
+                        snap.parkedMask |= bit;
+                    }
+                }
+                if (snap.logicalCpuCount == 0U || maxIdxPlus1 > snap.logicalCpuCount) {
+                    snap.logicalCpuCount = (maxIdxPlus1 > 64U) ? 64U : maxIdxPlus1;
+                }
+            }
+        }
+    }
+
+    if (!snap.cpuSetQueryOk && snap.affinityOk && snap.sysAffinityMask != 0ULL) {
+        snap.pCoreMask = snap.sysAffinityMask;
+    }
+
+    /* 3. Query GetLogicalProcessorInformationEx(RelationCache) for Group 0 L2 cache clusters */
+    DWORD            cacheBytes = 0U;
+    HeapBuf<uint8_t> cacheBuf;
+    BOOL             cacheOk = FALSE;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        cacheBytes = 0U;
+        (void)GetLogicalProcessorInformationEx(RelationCache, nullptr, &cacheBytes);
+        if (cacheBytes == 0U || cacheBytes > (4U * 1024U * 1024U) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            break;
+        }
+        if (!cacheBuf.AllocZero(cacheBytes)) {
+            break;
+        }
+        cacheOk = GetLogicalProcessorInformationEx(
+            RelationCache,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cacheBuf.Data()),
+            &cacheBytes);
+        if (cacheOk != FALSE || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            break;
+        }
+    }
+
+    if (cacheOk != FALSE && cacheBytes > 0U && cacheBytes <= cacheBuf.Size()) {
+        snap.cacheQueryOk = true;
+        uint64_t allL2Masks[64]{};
+        size_t   allL2Count = 0U;
+        uint64_t eCoreL2Masks[64]{};
+        size_t   eCoreL2Count = 0U;
+        const size_t minCacheHdrSize =
+            offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache) +
+            offsetof(CACHE_RELATIONSHIP, GroupMask) +
+            sizeof(GROUP_AFFINITY);
+
+        size_t offset = 0U;
+        while (offset + sizeof(DWORD) * 2U <= static_cast<size_t>(cacheBytes)) {
+            const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+                cacheBuf.Data() + offset);
+            if (info->Size < sizeof(DWORD) * 2U ||
+                offset + static_cast<size_t>(info->Size) > static_cast<size_t>(cacheBytes)) {
+                break;
+            }
+            if (info->Relationship == RelationCache &&
+                info->Size >= minCacheHdrSize &&
+                info->Cache.Level == 2U &&
+                (info->Cache.Type == CacheUnified || info->Cache.Type == CacheData)) {
+                const WORD   grpCount   = (info->Cache.GroupCount == 0U) ? 1U : info->Cache.GroupCount;
+                const size_t baseOffset =
+                    offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache) +
+                    offsetof(CACHE_RELATIONSHIP, GroupMask);
+                for (WORD g = 0U; g < grpCount; ++g) {
+                    const size_t maskEnd = baseOffset + (static_cast<size_t>(g) + 1U) * sizeof(GROUP_AFFINITY);
+                    if (maskEnd > static_cast<size_t>(info->Size)) {
+                        break;
+                    }
+                    const GROUP_AFFINITY& ga = (info->Cache.GroupCount == 0U)
+                                                   ? info->Cache.GroupMask
+                                                   : info->Cache.GroupMasks[g];
+                    if (ga.Group == 0U && ga.Mask != 0U) {
+                        const uint64_t m = static_cast<uint64_t>(ga.Mask);
+                        (void)InsertSortedUniqueU64(allL2Masks, allL2Count, 64U, m);
+                        if (snap.isHybrid && (m & snap.eCoreMask) != 0ULL) {
+                            (void)InsertSortedUniqueU64(eCoreL2Masks, eCoreL2Count, 64U, m);
+                        }
+                    }
+                }
+            }
+            offset += static_cast<size_t>(info->Size);
+        }
+
+        snap.totalL2Clusters = static_cast<uint32_t>(allL2Count);
+        snap.eCoreL2Clusters.assign(eCoreL2Masks, eCoreL2Masks + eCoreL2Count);
+    }
+
+    return snap;
+}
+
+CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
+                                              uint32_t targetAsioCpu,
+                                              bool hasLiveAsioCpu,
+                                              uint32_t liveAsioCpu,
+                                              bool procMaskIsAsioHost,
+                                              uint32_t expectedDpcCore) {
+    CpuTopologyDiagResult res{};
+
+    const bool     hasExplicitTarget = (targetAsioCpu != NUDDC_CPU_UNCHANGED);
+    const uint32_t effTarget         = targetAsioCpu;
+    const uint64_t targetBit         = (hasExplicitTarget && effTarget < 64U) ? (1ULL << effTarget) : 0ULL;
+    const uint64_t liveBit           = (hasLiveAsioCpu && liveAsioCpu < 64U) ? (1ULL << liveAsioCpu) : 0ULL;
+
+    /* Build concise Pure 7-bit ASCII topology descriptor */
+    StackBuf<384> topoDesc;
+    if (topo.isHybrid) {
+        topoDesc.PutStr("Hybrid (P=");
+        PutCpuMaskHex(topoDesc, topo.pCoreMask, topo.logicalCpuCount);
+        topoDesc.PutStr(", E=");
+        PutCpuMaskHex(topoDesc, topo.eCoreMask, topo.logicalCpuCount);
+        if (!topo.eCoreL2Clusters.empty()) {
+            topoDesc.PutStr(", E-L2=");
+            for (size_t i = 0U; i < topo.eCoreL2Clusters.size(); ++i) {
+                if (i > 0U) {
+                    topoDesc.PutChar('/');
+                }
+                PutCpuMaskHex(topoDesc, topo.eCoreL2Clusters[i], topo.logicalCpuCount);
+            }
+        }
+    } else {
+        topoDesc.PutStr("Uniform (").PutU32(topo.logicalCpuCount).PutStr(" CPUs");
+        if (topo.cacheQueryOk && topo.totalL2Clusters > 0U) {
+            topoDesc.PutStr(", ").PutU32(topo.totalL2Clusters).PutStr(" L2 clusters");
+        }
+    }
+    if (topo.parkedMask != 0ULL) {
+        topoDesc.PutStr(" | parked: ");
+        PutCpuIndexList(topoDesc, topo.parkedMask);
+        const bool targetHitsParked = (targetBit != 0ULL) && ((topo.parkedMask & targetBit) != 0ULL);
+        const bool liveHitsParked   = (liveBit != 0ULL) && ((topo.parkedMask & liveBit) != 0ULL);
+        if (!targetHitsParked && !liveHitsParked) {
+            topoDesc.PutStr(", avoided");
+        }
+    }
+    topoDesc.PutChar(')');
+
+    StackBuf<640> msg;
+    msg.PutStr("CPU Topology (OS4-1): ").PutStr(topoDesc.CStr()).PutStr(" | ");
+
+    /* 1. Explicit target ASIO CPU unavailable in system active affinity mask */
+    if (hasExplicitTarget &&
+        topo.affinityOk &&
+        topo.sysAffinityMask != 0ULL &&
+        (targetBit == 0ULL || (topo.sysAffinityMask & targetBit) == 0ULL)) {
+        res.status = CpuTopologyDiagStatus::TargetUnavailableInSystem;
+        res.isWarn = true;
+        msg.PutStr("Target ASIO CPU #").PutU32(effTarget).PutStr(" is unavailable in SysMask=");
+        PutCpuMaskHex(msg, topo.sysAffinityMask, topo.logicalCpuCount);
+        msg.PutChar('!');
+        res.summary = msg.ToString();
+        return res;
+    }
+
+    /* 2. Explicit target ASIO CPU is parked */
+    if (hasExplicitTarget &&
+        topo.cpuSetQueryOk &&
+        targetBit != 0ULL &&
+        (topo.parkedMask & targetBit) != 0ULL) {
+        res.status = CpuTopologyDiagStatus::TargetParked;
+        res.isWarn = true;
+        const bool isDarkPCore = topo.isHybrid && ((topo.pCoreMask & targetBit) != 0ULL);
+        msg.PutStr("Target ASIO CPU #").PutU32(effTarget)
+           .PutStr(" is PARKED (")
+           .PutStr(isDarkPCore ? "dark P-Core" : "parked core")
+           .PutStr("); select an unparked core!");
+        res.summary = msg.ToString();
+        return res;
+    }
+
+    /* 3. Live ASIO worker on parked core, E-Core, OS CPU #0, or xHCI DPC core.
+     *    Evaluated strictly BEFORE Step 6 CliShellMaskExcluded so inherited CLI
+     *    ProcMask (e.g. 0xFF0) never masks a real live audio-core collision. */
+    if (hasLiveAsioCpu && liveBit != 0ULL) {
+        if (topo.cpuSetQueryOk && (topo.parkedMask & liveBit) != 0ULL) {
+            res.status = CpuTopologyDiagStatus::TargetParked;
+            res.isWarn = true;
+            msg.PutStr("Live ASIO worker running on PARKED CPU #").PutU32(liveAsioCpu)
+               .PutStr(" (target ");
+            PutTargetCpuTag(msg, targetAsioCpu);
+            msg.PutStr(")!");
+            res.summary = msg.ToString();
+            return res;
+        }
+        if (topo.isHybrid && (topo.eCoreMask & liveBit) != 0ULL) {
+            res.status = CpuTopologyDiagStatus::TargetOnECore;
+            res.isWarn = true;
+            msg.PutStr("Live ASIO worker silently demoted to E-Core CPU #").PutU32(liveAsioCpu)
+               .PutStr(" (target ");
+            PutTargetCpuTag(msg, targetAsioCpu);
+            msg.PutStr(")!");
+            res.summary = msg.ToString();
+            return res;
+        }
+        if (topo.logicalCpuCount >= 3U &&
+            (liveAsioCpu == 0U || (expectedDpcCore < 64U && liveAsioCpu == expectedDpcCore))) {
+            res.status = CpuTopologyDiagStatus::TargetCollidesOsOrXhci;
+            res.isWarn = true;
+            if (liveAsioCpu == 0U) {
+                msg.PutStr("Live ASIO worker running on OS timer CPU #0 (target ");
+                PutTargetCpuTag(msg, targetAsioCpu);
+                msg.PutStr("; collides with OS/xHCI DPC #").PutU32(expectedDpcCore).PutStr(")!");
+            } else {
+                msg.PutStr("Live ASIO worker running on CPU #").PutU32(liveAsioCpu)
+                   .PutStr(" collides with xHCI DPC core #").PutU32(expectedDpcCore)
+                   .PutStr(" (target ");
+                PutTargetCpuTag(msg, targetAsioCpu);
+                msg.PutStr(")!");
+            }
+            res.summary = msg.ToString();
+            return res;
+        }
+    }
+
+    /* 4. Explicit target ASIO CPU configured on an E-Core */
+    if (hasExplicitTarget &&
+        topo.isHybrid &&
+        targetBit != 0ULL &&
+        (topo.eCoreMask & targetBit) != 0ULL) {
+        res.status = CpuTopologyDiagStatus::TargetOnECore;
+        res.isWarn = true;
+        msg.PutStr("Target ASIO CPU #").PutU32(effTarget)
+           .PutStr(" is on an E-Core (prefer unparked P-Core #2).");
+        res.summary = msg.ToString();
+        return res;
+    }
+
+    /* 5. Explicit target ASIO CPU collides with OS timer (#0) or xHCI DPC core on >=3-CPU systems */
+    if (hasExplicitTarget &&
+        topo.logicalCpuCount >= 3U &&
+        (effTarget == 0U || (expectedDpcCore < 64U && effTarget == expectedDpcCore))) {
+        constexpr uint32_t kPreferredSeparatedCpu = 2U;
+        const uint32_t     preferCpu =
+            (expectedDpcCore == kPreferredSeparatedCpu) ? 3U : kPreferredSeparatedCpu;
+        res.status = CpuTopologyDiagStatus::TargetCollidesOsOrXhci;
+        res.isWarn = true;
+        msg.PutStr("Target ASIO CPU #").PutU32(effTarget)
+           .PutStr(" collides with OS/xHCI core (#0/#").PutU32(expectedDpcCore)
+           .PutStr("; prefer CPU #").PutU32(preferCpu).PutStr(").");
+        res.summary = msg.ToString();
+        return res;
+    }
+
+    const char* targetNote =
+        (hasExplicitTarget && topo.isHybrid && targetBit != 0ULL && (topo.pCoreMask & targetBit) != 0ULL)
+            ? " (unparked P-Core)"
+            : "";
+
+    /* 6. Process affinity mask excludes explicit target ASIO CPU */
+    if (hasExplicitTarget &&
+        topo.affinityOk &&
+        topo.procAffinityMask != 0ULL &&
+        targetBit != 0ULL &&
+        (topo.procAffinityMask & targetBit) == 0ULL) {
+        if (procMaskIsAsioHost) {
+            const bool eCoreOnlyMask =
+                topo.isHybrid && topo.pCoreMask != 0ULL && ((topo.procAffinityMask & topo.pCoreMask) == 0ULL);
+            res.status = CpuTopologyDiagStatus::TargetExcludedByProcMask;
+            res.isWarn = true;
+            msg.PutStr("Target ASIO CPU #").PutU32(effTarget).PutStr(" excluded by ProcMask=");
+            PutCpuMaskHex(msg, topo.procAffinityMask, topo.logicalCpuCount);
+            if (eCoreOnlyMask) {
+                msg.PutStr(" (silent E-Core process affinity demotion)");
+            }
+            msg.PutChar('!');
+            res.summary = msg.ToString();
+            return res;
+        }
+
+        res.status = CpuTopologyDiagStatus::CliShellMaskExcluded;
+        res.isWarn = false;
+        res.isInfo = true;
+        msg.PutStr("Target=CPU #").PutU32(effTarget).PutStr(targetNote)
+           .PutStr(" | CLI shell ProcMask=");
+        PutCpuMaskHex(msg, topo.procAffinityMask, topo.logicalCpuCount);
+        msg.PutStr(" (inherited from parent shell/GUI; live ASIO host affinity is enforced/verified inside player process).");
+        res.summary = msg.ToString();
+        return res;
+    }
+
+    /* 7. Healthy */
+    res.status = CpuTopologyDiagStatus::Healthy;
+    res.isWarn = false;
+    res.isInfo = false;
+    if (hasExplicitTarget) {
+        msg.PutStr("Target=CPU #").PutU32(effTarget).PutStr(targetNote);
+    } else {
+        msg.PutStr("Target=auto (OS scheduler)");
+    }
+    if (hasLiveAsioCpu && liveBit != 0ULL) {
+        msg.PutStr(" | Live=CPU #").PutU32(liveAsioCpu);
+    }
+    msg.PutChar('.');
+    res.summary = msg.ToString();
     return res;
 }
 

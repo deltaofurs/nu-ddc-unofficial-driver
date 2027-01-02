@@ -124,7 +124,12 @@ NuddcKsCopyPosSnapLocked(
 /*
  * Lock-free seqlock reader for 64B PosSnap (hot GetPosition & SetWritePacket).
  * Enforces mandatory compiler barrier BEFORE closing Seq read.
+ * TA-T1-4: Placed in .text$05wasapi2 (strictly inside Page 2 with GetPosition/SetWritePacket).
  */
+#pragma code_seg(".text$05wasapi2")
+#ifndef DBG
+#pragma optimize("t", on)
+#endif
 _Success_(return != FALSE)
 static __declspec(noinline) BOOLEAN
 NuddcKsReadPosSnapLockFree(
@@ -170,6 +175,62 @@ NuddcKsReadPosSnapLockFree(
 
     return FALSE;
 }
+#ifndef DBG
+#pragma optimize("", on)
+#endif
+#pragma code_seg()
+
+/*
+ * TA-T1-4: 5-field dynamic PosSnap seqlock publish (.text$04wasapi1).
+ * Preloads all 5 dynamic fields into GPRs BEFORE opening odd Seq (0 DevCtx->Ks loads inside
+ * odd window, ~85% shorter contention window, unsigned Seq arithmetic -> 0 signed-overflow UB).
+ * Caller MUST hold DevCtx->Hot->LockLine.SpinLock with StreamState == NUDDC_STATE_RUNNING
+ * (all static fields including StreamFaulted==0 were seeded by full NuddcKsPublishPosSnapLocked
+ * before URB submission; non-RUNNING/error paths use full NuddcKsPublishPosSnapLocked).
+ */
+#pragma code_seg(".text$04wasapi1")
+#ifndef DBG
+#pragma optimize("t", on)
+#endif
+_Use_decl_annotations_
+__declspec(noinline) void
+NuddcKsPublishPosSnapDynamicLocked(
+    PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    PNUDDC_KS_POS_SNAPSHOT snap       = &DevCtx->Hot->PosSnap;
+    const NUDDC_KS_STATE*  ks         = &DevCtx->Ks;
+    uint64_t               compFrames = ks->CompletedFrames;
+    uint64_t               compPkts   = ks->CompletedPackets;
+    uint64_t               lastQpc    = ks->LastCompletedQpcTicks;
+    uint32_t               playCur    = ks->PlayRingCursorFrames;
+    uint32_t               writeCur   = ks->SubmitRingCursorFrames;
+    ULONG                  seq        = (ULONG)ReadNoFence(&snap->Seq);
+    LONG                   oddSeq     = (LONG)(seq + 1UL);
+    LONG                   evenSeq    = (LONG)(seq + 2UL);
+
+    NT_ASSERT(snap->IsRunning == 1U &&
+              snap->StreamOpen == 1U &&
+              snap->BufferAttached == 1U &&
+              snap->StreamFaulted == 0U &&
+              snap->StreamToken == ks->StreamToken);
+
+    WriteNoFence(&snap->Seq, oddSeq);
+    _ReadWriteBarrier();
+
+    snap->CompletedFrames       = compFrames;
+    snap->CompletedPackets      = compPkts;
+    snap->LastCompletedQpcTicks = lastQpc;
+    snap->PlayRingCursorFrames  = playCur;
+    snap->WriteRingCursorFrames = writeCur;
+
+    _ReadWriteBarrier();
+    WriteRelease(&snap->Seq, evenSeq);
+}
+#ifndef DBG
+#pragma optimize("", on)
+#endif
+#pragma code_seg()
 
 /*
  * Publish consistent 64B WASAPI PosSnap cache line for lock-free audio-thread readers.
@@ -187,14 +248,14 @@ NuddcKsPublishPosSnapLocked(
 {
     PNUDDC_KS_POS_SNAPSHOT snap = &DevCtx->Hot->PosSnap;
     const NUDDC_KS_STATE*  ks   = &DevCtx->Ks;
-    LONG                   seq  = ReadNoFence(&snap->Seq);
+    ULONG                  seq  = (ULONG)ReadNoFence(&snap->Seq);
     uint32_t               playCur;
     uint32_t               writeCur;
 
     playCur  = ks->PlayRingCursorFrames;
     writeCur = IsRunning ? ks->SubmitRingCursorFrames : playCur;
 
-    WriteNoFence(&snap->Seq, seq + 1L);
+    WriteNoFence(&snap->Seq, (LONG)(seq + 1UL));
     _ReadWriteBarrier();
 
     snap->StreamToken           = ks->StreamToken;
@@ -215,7 +276,8 @@ NuddcKsPublishPosSnapLocked(
                                 : (uint8_t)NUDDC_FRAME_STRIDE_BYTES;
     snap->StreamFaulted         = ks->StreamFaulted;
 
-    WriteRelease(&snap->Seq, seq + 2L);
+    _ReadWriteBarrier();
+    WriteRelease(&snap->Seq, (LONG)(seq + 2UL));
 }
 
 /*
@@ -599,8 +661,16 @@ FailInit:
 
 /* =========================================================================
  * Helper: Signal All Registered WaveRT Notification Events Safely
+ * TA-T1-4: Placed in .text$04wasapi1 (Page 2) with 0 jump tables / 0 lfence.
  * ========================================================================= */
 
+C_ASSERT(NUDDC_KS_MAX_NOTIFY_EVENTS == 8U);
+C_ASSERT(FIELD_OFFSET(NUDDC_WAVERT_EVENT_PACK, E7) == (7U * sizeof(PKEVENT)));
+
+#pragma code_seg(".text$04wasapi1")
+#ifndef DBG
+#pragma optimize("t", on)
+#endif
 _Use_decl_annotations_
 __declspec(noinline) void
 NuddcCaptureWaveRtEventsLocked(
@@ -608,6 +678,7 @@ NuddcCaptureWaveRtEventsLocked(
     NUDDC_WAVERT_EVENT_PACK* Pack
 )
 {
+    PKEVENT* dst   = &Pack->E0;
     uint32_t limit = Ks->NotifyEventCount;
     uint32_t i;
 
@@ -615,20 +686,10 @@ NuddcCaptureWaveRtEventsLocked(
         limit = NUDDC_KS_MAX_NOTIFY_EVENTS;
     }
     for (i = 0U; i < limit; ++i) {
-        PKEVENT ev = Ks->NotifyEvents[i];
+        PKEVENT ev = Ks->NotifyEvents[i & 7U];
         if (ev != NULL && Pack->Count < NUDDC_KS_MAX_NOTIFY_EVENTS) {
             ObReferenceObject(ev);
-            switch (Pack->Count) {
-            case 0U: Pack->E0 = ev; break;
-            case 1U: Pack->E1 = ev; break;
-            case 2U: Pack->E2 = ev; break;
-            case 3U: Pack->E3 = ev; break;
-            case 4U: Pack->E4 = ev; break;
-            case 5U: Pack->E5 = ev; break;
-            case 6U: Pack->E6 = ev; break;
-            case 7U: Pack->E7 = ev; break;
-            default: break;
-            }
+            dst[Pack->Count & 7U] = ev;
             Pack->Count++;
         }
     }
@@ -640,31 +701,25 @@ NuddcSignalWaveRtEventPack(
     const NUDDC_WAVERT_EVENT_PACK* Pack
 )
 {
-    uint32_t cnt = Pack->Count;
-    uint32_t i;
+    const PKEVENT* src = &Pack->E0;
+    uint32_t       cnt = Pack->Count;
+    uint32_t       i;
 
     if (cnt > NUDDC_KS_MAX_NOTIFY_EVENTS) {
         cnt = NUDDC_KS_MAX_NOTIFY_EVENTS;
     }
     for (i = 0U; i < cnt; ++i) {
-        PKEVENT ev = NULL;
-        switch (i) {
-        case 0U: ev = Pack->E0; break;
-        case 1U: ev = Pack->E1; break;
-        case 2U: ev = Pack->E2; break;
-        case 3U: ev = Pack->E3; break;
-        case 4U: ev = Pack->E4; break;
-        case 5U: ev = Pack->E5; break;
-        case 6U: ev = Pack->E6; break;
-        case 7U: ev = Pack->E7; break;
-        default: break;
-        }
+        PKEVENT ev = src[i & 7U];
         if (ev != NULL) {
             KeSetEvent(ev, IO_NO_INCREMENT, FALSE);
             ObDereferenceObjectDeferDelete(ev);
         }
     }
 }
+#ifndef DBG
+#pragma optimize("", on)
+#endif
+#pragma code_seg()
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
@@ -805,7 +860,7 @@ NuddcKsOpenWaveRtStream(
 
     NuddcAcquireControlLock(devCtx);
 
-    if (ReadAcquire(&devCtx->HardwarePresent) == 0 ||
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx) ||
         ReadAcquire(&devCtx->Ks.KsChildConnected) == 0) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
@@ -890,6 +945,11 @@ NuddcKsAttachWaveRtBuffer(
 
     if (!NuddcKsValidateHandleLocked(&devCtx->Ks, StreamHandle)) {
         status = STATUS_INVALID_HANDLE;
+        goto Exit;
+    }
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx) ||
+        ReadAcquire(&devCtx->Ks.KsChildConnected) == 0) {
+        status = STATUS_DEVICE_REMOVED;
         goto Exit;
     }
     {
@@ -1075,8 +1135,7 @@ NuddcKsStartWaveRtStream(
 
     NuddcAcquireControlLock(devCtx);
 
-    if (ReadAcquire(&devCtx->HardwarePresent) == 0 ||
-        ReadAcquire(&devCtx->DeviceInD0) == 0 ||
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx) ||
         ReadAcquire(&devCtx->Ks.KsChildConnected) == 0) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
@@ -1335,6 +1394,10 @@ NuddcKsReadPosSnapLockedCold(
  * writes all 48 output bytes directly on success (dropping redundant RtlZeroMemory).
  * Always reads HardwarePresent live so SurpriseRemoval reports removal immediately.
  */
+#pragma code_seg(".text$05wasapi2")
+#ifndef DBG
+#pragma optimize("t", on)
+#endif
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static NTSTATUS
 NuddcKsGetPosition(
@@ -1461,6 +1524,10 @@ NuddcKsValidateAndPackWritePacket(
                          (newValidFrames & NUDDC_KS_WSTATE_FRAMES_MASK);
     return STATUS_SUCCESS;
 }
+#ifndef DBG
+#pragma optimize("", on)
+#endif
+#pragma code_seg()
 
 /* Shared epoch-matched WriteStatePacked monotonicity/EOS guard */
 static __forceinline NTSTATUS
@@ -1539,9 +1606,15 @@ FallbackExit:
  * Lock-free epoch-checked 64-bit CAS SetWritePacket (audio-thread fast path, 0 DIV).
  * Reads PosSnap via seqlock into 8B-aligned NUDDC_KS_POS_SNAP_COPY (zero 64B stack
  * realignment) and updates ProdLine.WriteStatePacked via CAS matching snap.ResetEpoch.
+ * Zero array/pointer indexing controlled by untrusted indices -> spectre(nomitigation)
+ * eliminates 2 spurious cold-exit /Qspectre lfence instructions so Pages 0..2 stay 0 lfence.
  */
+#pragma code_seg(".text$05wasapi2")
+#ifndef DBG
+#pragma optimize("t", on)
+#endif
 _IRQL_requires_max_(DISPATCH_LEVEL)
-static NTSTATUS
+static __declspec(spectre(nomitigation)) NTSTATUS
 NuddcKsSetWritePacket(
     _In_ PVOID Context,
     _In_ PVOID StreamHandle,
@@ -1623,6 +1696,10 @@ NuddcKsSetWritePacket(
         EosPacketLength
     );
 }
+#ifndef DBG
+#pragma optimize("", on)
+#endif
+#pragma code_seg()
 
 /*
  * Cold child-driven WaveRT notification wakeup (Item 7 Path A):

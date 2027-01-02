@@ -7285,4 +7285,157 @@ NUDDC_TEST(M4_LatencyNotifierDekkerSeqCstCoalescingStress) {
     NUDDC_EXPECT_TRUE(wakeCount.load(std::memory_order_acquire) > 0U);
 }
 
+namespace {
+
+struct CuT11FenceStressCtx {
+    std::atomic<uint64_t> callbacks{ 0ULL };
+};
+
+static CuT11FenceStressCtx* g_cuT11Ctx = nullptr;
+
+static void MockCuT11BufferSwitch(ASIOInt32, ASIOBool) {
+    if (g_cuT11Ctx != nullptr) {
+        g_cuT11Ctx->callbacks.fetch_add(1ULL, std::memory_order_release);
+    }
+}
+
+}  // namespace
+
+NUDDC_TEST(Stage5_CU_T1_1_PostDekkerLiveTuningNotifyThresholdFenceStress) {
+    /*
+     * CU-T1-1: Verify post-Dekker SyncLiveTuningCold updates Producer.NotifyThreshold
+     * and enforces StoreLoad visibility (ShmStoreLoadFenceStackLocal) across live
+     * URB/Queue step-up & step-down races while WAITING is armed:
+     *   - Initial sync publishes expected lowWaterMark for 4 ms x Q2 @ 48 kHz
+     *   - Consumer thread repeatedly steps ActiveUrbMs/ActiveQueueCount up (4xQ2 -> 16xQ4)
+     *     and back down (16xQ4 -> 4xQ2) while concurrently draining frames and executing
+     *     exact kernel Dekker wakeup checks (KeMemoryBarrier equivalent -> read WAITING &
+     *     NotifyThreshold -> SetEvent when ringFill <= NotifyThreshold).
+     *   - Zero missed wakeups, zero stalls, and final NotifyThreshold matches stepped-up watermark.
+     */
+    TestShm shm;
+    NUDDC_ASSERT_TRUE(shm.raw != nullptr);
+    HANDLE hNotify = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    NUDDC_ASSERT_TRUE(hNotify != nullptr);
+
+    constexpr uint32_t kRateHz    = 48000U;
+    constexpr uint32_t kBufFrames = 256U;
+    constexpr uint32_t kRingCap   = NUDDC_RING_CAPACITY_FRAMES;
+
+    const RingWatermarks wmLow  = ComputeRingWatermarks(kBufFrames, 4U, kRateHz, kRingCap, 2U, 1U);
+    const RingWatermarks wmHigh = ComputeRingWatermarks(kBufFrames, 16U, kRateHz, kRingCap, 4U, 1U);
+    NUDDC_EXPECT_LT(wmLow.lowWaterMark, wmHigh.lowWaterMark);
+    NUDDC_EXPECT_LT(wmLow.targetFill, wmHigh.targetFill);
+
+    shm.hdr->Consumer.StreamState       = NUDDC_STATE_RUNNING;
+    shm.hdr->Consumer.ActiveUrbMs       = 4U;
+    shm.hdr->Consumer.ActiveQueueCount  = 2U;
+    shm.hdr->Consumer.ActiveTuningGen   = 1U;
+    shm.hdr->Consumer.RequestedAsioCpu  = NUDDC_CPU_UNCHANGED;
+    shm.hdr->Consumer.RequestedSimdMode = NUDDC_SHM_PACK_ASIO_MODE(NUDDC_SIMD_SSE2_NT, 0U);
+
+    int32_t ch0[2][kBufFrames]{};
+    int32_t ch1[2][kBufFrames]{};
+    CuT11FenceStressCtx ctx{};
+    g_cuT11Ctx = &ctx;
+
+    MmcssThreadConfig cfg{};
+    cfg.shmHeader              = shm.hdr;
+    cfg.ringBase               = shm.ring;
+    cfg.ringCapacityFrames     = kRingCap;
+    cfg.asioBufferFrames       = kBufFrames;
+    cfg.sampleRateHz           = kRateHz;
+    cfg.initialUrbMs           = 4U;
+    cfg.initialQueueCount      = 2U;
+    cfg.hNotifyEvent           = hNotify;
+    cfg.interleaveFn           = &InterleavePcmS32_Sse2;
+    cfg.channelBuffers[0][0]   = ch0[0];
+    cfg.channelBuffers[0][1]   = ch0[1];
+    cfg.channelBuffers[1][0]   = ch1[0];
+    cfg.channelBuffers[1][1]   = ch1[1];
+    cfg.callbacks.bufferSwitch = &MockCuT11BufferSwitch;
+
+    MmcssAudioThread worker;
+    NUDDC_ASSERT_TRUE(worker.Start(cfg));
+
+    /* Wait for InitRunLoopCold to populate NotifyThreshold == wmLow.lowWaterMark and arm WAITING */
+    const uint64_t tInit = GetTickCount64();
+    while ((ShmLoadAcquire32(&shm.hdr->Producer.NotifyThreshold) != wmLow.lowWaterMark ||
+            (ShmLoadAcquire32(&shm.hdr->Producer.ProducerFlags) & NUDDC_PROD_FLAG_WAITING) == 0U) &&
+           (GetTickCount64() - tInit) < 2000ULL) {
+        Sleep(1U);
+    }
+    NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.NotifyThreshold), wmLow.lowWaterMark);
+    NUDDC_EXPECT_GE(ctx.callbacks.load(std::memory_order_acquire), 1ULL);
+
+    /*
+     * Stress loop: race live tuning step-up (4xQ2 -> 16xQ4) and step-down (16xQ4 -> 4xQ2)
+     * against the armed Dekker wait while advancing SubmittedFrameIndex / ReadFrameIndex
+     * with exact kernel Dekker protocol (MemoryBarrier -> read ProducerFlags & NotifyThreshold).
+     */
+    uint64_t consumed    = 0ULL;
+    uint32_t gen         = 1U;
+    uint32_t highSeenCnt = 0U;
+    uint32_t lowSeenCnt  = 0U;
+
+    for (uint32_t round = 0U; round < 32U; ++round) {
+        const bool     stepUp = ((round & 1U) == 0U);
+        const uint32_t newUrb = stepUp ? 16U : 4U;
+        const uint32_t newQ   = stepUp ? 4U  : 2U;
+        const uint32_t expLwm = stepUp ? wmHigh.lowWaterMark : wmLow.lowWaterMark;
+
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveUrbMs, newUrb);
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveQueueCount, newQ);
+        ShmStoreRelease32(&shm.hdr->Consumer.ActiveTuningGen, ++gen);
+        /* Wake worker so SyncLiveTuningCold runs (both refill and post-Dekker paths exercised) */
+        SetEvent(hNotify);
+
+        const uint64_t prevCb = ctx.callbacks.load(std::memory_order_acquire);
+        const uint64_t tStart = GetTickCount64();
+        bool converged = false;
+
+        while ((GetTickCount64() - tStart) < 1500ULL) {
+            const uint64_t wIdx = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
+            if (wIdx > consumed) {
+                const uint64_t step = ((wIdx - consumed) >= 192ULL) ? 192ULL : (wIdx - consumed);
+                consumed += step;
+                ShmStoreRelease64(&shm.hdr->Consumer.SubmittedFrameIndex, consumed);
+                ShmStoreRelease64(&shm.hdr->Consumer.ReadFrameIndex, consumed);
+                /* Kernel Dekker full barrier before checking WAITING + NotifyThreshold */
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                const uint32_t pFlags = ShmLoadAcquire32(&shm.hdr->Producer.ProducerFlags);
+                if ((pFlags & NUDDC_PROD_FLAG_WAITING) != 0U) {
+                    const uint64_t wAfter = ShmLoadAcquire64(&shm.hdr->Producer.WriteFrameIndex);
+                    const uint64_t fill   = (wAfter >= consumed) ? (wAfter - consumed) : 0ULL;
+                    const uint32_t lwm    = ShmLoadAcquire32(&shm.hdr->Producer.NotifyThreshold);
+                    if (fill <= static_cast<uint64_t>(lwm)) {
+                        SetEvent(hNotify);
+                    }
+                }
+            }
+            const uint32_t curLwm = ShmLoadAcquire32(&shm.hdr->Producer.NotifyThreshold);
+            if (curLwm == expLwm && ctx.callbacks.load(std::memory_order_acquire) > prevCb) {
+                converged = true;
+                break;
+            }
+            SwitchToThread();
+        }
+
+        NUDDC_EXPECT_TRUE(converged);
+        if (stepUp) {
+            ++highSeenCnt;
+        } else {
+            ++lowSeenCnt;
+        }
+    }
+
+    NUDDC_EXPECT_EQ(highSeenCnt, 16U);
+    NUDDC_EXPECT_EQ(lowSeenCnt, 16U);
+    NUDDC_EXPECT_EQ(ShmLoadAcquire32(&shm.hdr->Producer.NotifyThreshold), wmLow.lowWaterMark);
+
+    worker.Stop();
+    g_cuT11Ctx = nullptr;
+    CloseHandle(hNotify);
+}
+
 NUDDC_TEST_MAIN("test_asio_core")

@@ -78,6 +78,9 @@ try {
     #             Never delete nuddc_ks.inf if parent detachment did not complete!
     if ($detachWait.Satisfied) {
         Write-Host ("[OK] Parent detached from nuddc_drv and NUDDC_ENUM child absent ({0} ms)." -f $detachWait.ElapsedMs) -ForegroundColor Green
+        # TA-T1-5: Remove disconnected NUDDC_ENUM KS phantoms right before -NoUninstall (/force only) nuddc_ks.inf purge
+        $phRes = Remove-NuddcPublicDisconnectedStaleKsPhantoms
+        if ($phRes.RebootRequired) { $rebootRequired = $true }
         $childCleanRes = Remove-NuddcPublicPublishedCustomInfsOrdered -Scope 'ChildOnly'
         if ($childCleanRes.RebootRequired) { $rebootRequired = $true }
         if (@($childCleanRes.SkippedBoundOemInfs).Count -gt 0) {

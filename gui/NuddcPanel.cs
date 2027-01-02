@@ -1840,6 +1840,12 @@ namespace NuddcPanel
                 body = "接続されている USB 機器（VID_20B1&PID_3066）が WATERFALL NU-DDC 以外の他社製 DAC/DDC と判定されたため、誤導入防止の安全ブロックが作動しました。\n" +
                        "本ドライバは WATERFALL NU-DDC 専用です。他社製品には使用しないでください。";
             }
+            else if (ContainsCI(combined, "returned RebootRequired") ||
+                     ContainsCI(combined, "Same-INF bound collision"))
+            {
+                body = "他のアプリがデバイスまたは音声出力を使用中のため、再起動なしで切り替えできませんでした。\n" +
+                       "foobar2000・Qobuz・Spotify・ブラウザ等をすべて閉じてから、もう一度お試しください。";
+            }
             else if (ContainsCI(combined, "Hybrid KS child") ||
                 ContainsCI(combined, "KS child PDO not present") ||
                 ContainsCI(combined, "Hybrid verification failed"))

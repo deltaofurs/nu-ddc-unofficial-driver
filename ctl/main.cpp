@@ -1118,6 +1118,8 @@ int PrintDiagReport(uint32_t deviceIndex,
     FlushOut(sb);
 
     /* 0. Live kernel version, IOCTL parity, TESTSIGNING, COM & stale-DLL audit */
+    uint32_t expectedDpcCore  = 1U;
+    bool     hasPinnedXhciIrq = false;
     {
         const KernelIoctlProbeResult ioctlProbe = ClassifyKernelIoctlProbes(
             leaseProbeOk, leaseProbeWinErr, leaseProbeErr,
@@ -1311,13 +1313,23 @@ int PrintDiagReport(uint32_t deviceIndex,
                   .PutStr(" | Hub siblings=").PutU32(siblingCount)
                   .PutStr(" | IRQ Affinity=");
                 if (hasDevPolicy && devPolicy == 4U && hasAffMask) {
-                    sb.PutStr("Pinned (Policy=4, Mask=0x").PutHex(affMask, true).PutStr(").");
+                    uint32_t pinnedCore = 0U;
+                    sb.PutStr("Pinned (Policy=4, Mask=0x").PutHex(affMask, true);
+                    if (TryResolvePinnedSingleCpuFromMask(affMask, pinnedCore)) {
+                        expectedDpcCore  = pinnedCore;
+                        hasPinnedXhciIrq = true;
+                        sb.PutStr(", CPU #").PutU32(pinnedCore);
+                    }
+                    sb.PutStr(").");
                 } else {
                     sb.PutStr("Default (OS scheduler).");
                 }
                 ok(sb.CStr());
             }
         }
+    }
+    if (!hasPinnedXhciIrq && stats.DpcCount > 0ULL && stats.LastDpcCpuCore < 64U) {
+        expectedDpcCore = stats.LastDpcCpuCore;
     }
 
     /* 1. Hardware, edition & descriptor topology checks */
@@ -1639,27 +1651,71 @@ int PrintDiagReport(uint32_t deviceIndex,
                 } else {
                     workerCpuStr.PutStr("CPU #").PutU32(asioInfo.ActiveAsioCpuIndex);
                 }
-                const bool cpuMismatch =
-                    streamRunning && activeOwner &&
-                    (targetAsioCpu != NUDDC_CPU_UNCHANGED) &&
-                    (asioInfo.ActiveAsioCpuIndex != NUDDC_CPU_UNCHANGED) &&
-                    (asioInfo.ActiveAsioCpuIndex != targetAsioCpu);
+                const AsioCpuDiagSeverity cpuDiag = ClassifyLiveAsioCpuDiag(
+                    streamRunning, activeOwner, asioInfo.ActiveAsioCpuIndex, targetAsioCpu, expectedDpcCore);
+                const char* cpuNote = "";
+                if (cpuDiag == AsioCpuDiagSeverity::Info) {
+                    cpuNote = "; auto-follow";
+                } else if (cpuDiag == AsioCpuDiagSeverity::Warn) {
+                    if (asioInfo.ActiveAsioCpuIndex >= 64U) {
+                        cpuNote = "; invalid CPU";
+                    } else if (asioInfo.ActiveAsioCpuIndex == 0U) {
+                        cpuNote = "; COLLIDES with OS CPU #0";
+                    } else if (asioInfo.ActiveAsioCpuIndex == expectedDpcCore) {
+                        cpuNote = "; COLLIDES with xHCI DPC core";
+                    } else {
+                        cpuNote = "; CPU mismatch";
+                    }
+                }
                 const bool noMmcssActive = (asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_NO_MMCSS_ACTIVE) != 0U;
                 sb.Reset();
                 sb.PutStr("ASIO Runtime (IOCTL 0x808): ")
                   .PutStr(activeOwner ? "ACTIVE_OWNER" : "SHM_MAPPED")
                   .PutStr(" | Worker=").PutStr(workerCpuStr.CStr())
-                  .PutStr(" (target ").PutStr(targetStr.CStr())
+                  .PutStr(" (target ").PutStr(targetStr.CStr()).PutStr(cpuNote)
                   .PutStr(") | Sched=").PutStr(noMmcssActive ? "NO-MMCSS" : "MMCSS")
                   .PutStr(" | Buf=").PutU32(asioInfo.AsioBufferFrames)
                   .PutStr(" fr | RingCap=").PutU32(asioInfo.RingCapacityFrames)
                   .PutStr(" fr | LowWater=").PutU32(asioInfo.NotifyThresholdFrames).PutStr(" fr.");
-                if (cpuMismatch) { warn(sb.CStr()); } else { ok(sb.CStr()); }
+                if (cpuDiag == AsioCpuDiagSeverity::Warn) {
+                    warn(sb.CStr());
+                } else if (cpuDiag == AsioCpuDiagSeverity::Info) {
+                    info(sb.CStr());
+                } else {
+                    ok(sb.CStr());
+                }
             } else {
                 sb.Reset();
                 sb.PutStr("ASIO Runtime (IOCTL 0x808): idle (SHM unmapped; target ")
                   .PutStr(targetStr.CStr()).PutStr(").");
                 ok(sb.CStr());
+            }
+        }
+
+        /* OS4-1 CPU topology & dynamic xHCI DPC / ASIO core separation diagnostic */
+        {
+            const CpuTopologySnapshot cpuTopo = QueryCpuTopologySnapshot();
+            const bool hasLiveAsioCpuForTopo =
+                hasAsioInfo &&
+                streamRunning &&
+                ((asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_SHM_MAPPED) != 0U) &&
+                ((asioInfo.Flags & NUDDC_ASIO_INFO_FLAG_ACTIVE_OWNER) != 0U) &&
+                (asioInfo.ActiveAsioCpuIndex < 64U);
+            const uint32_t targetAsioCpuForTopo =
+                hasAsioInfo ? asioInfo.RequestedAsioCpu : t.TargetAsioCpuIndex;
+            const CpuTopologyDiagResult topoDiag = EvaluateCpuTopologyDiag(
+                cpuTopo,
+                targetAsioCpuForTopo,
+                hasLiveAsioCpuForTopo,
+                hasLiveAsioCpuForTopo ? asioInfo.ActiveAsioCpuIndex : 0U,
+                false,
+                expectedDpcCore);
+            if (topoDiag.isWarn) {
+                warn(topoDiag.summary.c_str());
+            } else if (topoDiag.isInfo) {
+                info(topoDiag.summary.c_str());
+            } else {
+                ok(topoDiag.summary.c_str());
             }
         }
     }

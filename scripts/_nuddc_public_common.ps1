@@ -459,6 +459,91 @@ public static class NuddcPublicInterop
         return QueryDevices(enumerator, hwIdFilter, prefixMatch, true);
     }
 
+    private static NuddcPnpDeviceInfo QueryDisconnectedDeviceInternal(string instanceId, byte[] scratch)
+    {
+        if (string.IsNullOrEmpty(instanceId)) return null;
+        uint devInst = 0;
+        // Strictly reject any present DevNode (NEVER return a present device).
+        if (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS)
+        {
+            return null;
+        }
+        // Strictly require a real disconnected phantom DevNode in PnP manager.
+        if (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS || devInst == 0)
+        {
+            return null;
+        }
+        string canonicalId = GetCanonicalDeviceId(devInst, instanceId);
+        string devDesc = GetDevNodeStringProperty(devInst, DEVPKEY_Device_DeviceDesc, scratch);
+        string friendly = GetDevNodeStringProperty(devInst, DEVPKEY_Device_FriendlyName, scratch);
+        if (string.IsNullOrEmpty(friendly)) { friendly = devDesc; }
+        return new NuddcPnpDeviceInfo
+        {
+            InstanceId = canonicalId,
+            Present = false,
+            Status = "Disconnected",
+            ProblemCode = -2,
+            IsStarted = false,
+            NeedRestart = false,
+            DevNodeStatus = 0u,
+            Service = GetDevNodeStringProperty(devInst, DEVPKEY_Device_Service, scratch).Trim(),
+            Class = GetDevNodeStringProperty(devInst, DEVPKEY_Device_Class, scratch),
+            FriendlyName = friendly,
+            DeviceDesc = devDesc,
+            Manufacturer = GetDevNodeStringProperty(devInst, DEVPKEY_Device_Manufacturer, scratch),
+            BusReportedDeviceDesc = GetDevNodeStringProperty(devInst, DEVPKEY_Device_BusReportedDeviceDesc, scratch),
+            DriverInfPath = GetDevNodeStringProperty(devInst, DEVPKEY_Device_DriverInfPath, scratch)
+        };
+    }
+
+    public static NuddcPnpDeviceInfo[] QueryDisconnectedDevices(string enumerator, string hwIdFilter, bool prefixMatch)
+    {
+        List<NuddcPnpDeviceInfo> list = new List<NuddcPnpDeviceInfo>();
+        if (string.IsNullOrEmpty(enumerator))
+        {
+            return list.ToArray();
+        }
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        byte[] scratch = new byte[1024];
+        try
+        {
+            using (RegistryKey enumRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + enumerator, false))
+            {
+                if (enumRoot == null) { return list.ToArray(); }
+                bool enumerateAll = string.IsNullOrEmpty(hwIdFilter);
+                string[] hwKeys = (enumerateAll || prefixMatch) ? enumRoot.GetSubKeyNames() : new string[] { hwIdFilter };
+                for (int h = 0; h < hwKeys.Length; h++)
+                {
+                    string hwName = hwKeys[h];
+                    if (!enumerateAll && prefixMatch && !hwName.StartsWith(hwIdFilter, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        using (RegistryKey hwKey = enumRoot.OpenSubKey(hwName, false))
+                        {
+                            if (hwKey == null) { continue; }
+                            string[] instNames = hwKey.GetSubKeyNames();
+                            for (int i = 0; i < instNames.Length; i++)
+                            {
+                                string fullId = enumerator + "\\" + hwName + "\\" + instNames[i];
+                                NuddcPnpDeviceInfo info = QueryDisconnectedDeviceInternal(fullId, scratch);
+                                if (info != null && seen.Add(info.InstanceId))
+                                {
+                                    list.Add(info);
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception) { }
+                }
+            }
+        }
+        catch (Exception) { }
+        return list.ToArray();
+    }
+
     public static NuddcPnpDeviceInfo[] QueryDevices(string enumerator, string hwIdFilter, bool prefixMatch, bool presentOnly)
     {
         List<NuddcPnpDeviceInfo> list = new List<NuddcPnpDeviceInfo>();
@@ -1382,6 +1467,367 @@ function Remove-NuddcPublicStaleUnboundPackages {
         PreservedMatchingOemInfs = @($preservedMatching.ToArray())
         SkippedBoundOemInfs      = $remRes.SkippedBoundOemInfs
         FailedOemInfs            = $remRes.FailedOemInfs
+    }
+}
+
+function Remove-NuddcPublicDisconnectedStaleKsPhantoms {
+    <#
+    .SYNOPSIS
+        TA-T1-5: Removes strictly NON-PRESENT disconnected phantom DevNodes under
+        NUDDC_ENUM\VID_20B1* via 'pnputil /remove-device <InstanceId>' so
+        subsequent 'pnputil /delete-driver <ks_oem> /force' (NO /uninstall)
+        never fails with 0xE000023D (INF still in use by phantom device).
+        NEVER touches any present device and NEVER runs /uninstall on nuddc_ks.inf.
+    #>
+    param(
+        [string[]]$OnlyMatchingOemInfs = @(),
+        [string[]]$ExcludeOemInfs      = @(),
+        [object[]]$PhantomDevices      = $null,
+        [scriptblock]$LiveProblemCodeResolver = $null,
+        [scriptblock]$RemoveCommandRunner     = $null
+    )
+
+    $useSyntheticPhantoms = $PSBoundParameters.ContainsKey('PhantomDevices')
+    if (-not $useSyntheticPhantoms) {
+        Ensure-NuddcNativeInterops
+    }
+
+    $onlySet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($o in @($OnlyMatchingOemInfs)) {
+        if (-not [string]::IsNullOrWhiteSpace($o)) {
+            [void]$onlySet.Add((Split-Path -Leaf $o.Trim()).ToLowerInvariant())
+        }
+    }
+
+    $exclSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in @($ExcludeOemInfs)) {
+        if (-not [string]::IsNullOrWhiteSpace($e)) {
+            [void]$exclSet.Add((Split-Path -Leaf $e.Trim()).ToLowerInvariant())
+        }
+    }
+
+    $removedIds     = New-Object System.Collections.Generic.List[string]
+    $rebootRequired = $false
+
+    $phantoms = if ($useSyntheticPhantoms) {
+        if ($null -eq $PhantomDevices) { @() } else { @($PhantomDevices | Where-Object { $null -ne $_ }) }
+    } else {
+        @([NuddcPublicInterop]::QueryDisconnectedDevices('NUDDC_ENUM', 'VID_20B1', $true))
+    }
+
+    foreach ($p in @($phantoms)) {
+        if ($null -eq $p) { continue }
+        # Guard #1: strictly non-present phantom records only
+        if ($p.PSObject.Properties['Present'] -and [bool]$p.Present) { continue }
+        $instId = if ($p.PSObject.Properties['InstanceId'] -and -not [string]::IsNullOrWhiteSpace([string]$p.InstanceId)) { ([string]$p.InstanceId).Trim() } else { '' }
+        # Guard #2: strictly NUDDC_ENUM\VID_20B1* only (never USB parent, never TUSBAUDIO_ENUM, never SWD)
+        if ($instId -notmatch '(?i)^NUDDC_ENUM\\VID_20B1') { continue }
+
+        $rawInf = if ($p.PSObject.Properties['DriverInfPath'] -and -not [string]::IsNullOrWhiteSpace([string]$p.DriverInfPath)) { ([string]$p.DriverInfPath).Trim() } else { '' }
+        $oemLeaf = if (-not [string]::IsNullOrWhiteSpace($rawInf)) {
+            (Split-Path -Leaf $rawInf).ToLowerInvariant()
+        } else {
+            ''
+        }
+        if ($onlySet.Count -gt 0) {
+            if ([string]::IsNullOrWhiteSpace($oemLeaf) -or (-not $onlySet.Contains($oemLeaf))) {
+                continue
+            }
+        }
+        if ($exclSet.Count -gt 0 -and (-not [string]::IsNullOrWhiteSpace($oemLeaf)) -and $exclSet.Contains($oemLeaf)) {
+            continue
+        }
+
+        # Guard #3: live non-presence double-check immediately prior to removal (ProblemCode == -2 iff absent)
+        $liveProb = if ($null -ne $LiveProblemCodeResolver) {
+            [int](& $LiveProblemCodeResolver $instId)
+        } else {
+            [NuddcPublicInterop]::GetProblemCode($instId)
+        }
+        if ($liveProb -ne -2) {
+            Write-Warning ("Skipping phantom removal for {0}: DevNode is currently present (ProblemCode={1})." -f $instId, $liveProb)
+            continue
+        }
+
+        Write-Host ("[CLEAN] Removing disconnected NUDDC_ENUM KS phantom DevNode: {0} (Inf='{1}')..." -f $instId, $oemLeaf) -ForegroundColor Yellow
+        $rmRes = if ($null -ne $RemoveCommandRunner) {
+            & $RemoveCommandRunner $instId
+        } else {
+            Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/remove-device', $instId)
+        }
+        if ($null -ne $rmRes -and $rmRes.PSObject.Properties['Combined'] -and $rmRes.Combined) {
+            Write-Host ([string]$rmRes.Combined).TrimEnd()
+        }
+        $rmExit = if ($null -ne $rmRes -and $rmRes.PSObject.Properties['ExitCode']) { [int]$rmRes.ExitCode } else { 1 }
+        if ($rmExit -eq 3010) {
+            $rebootRequired = $true
+            $removedIds.Add($instId)
+            Write-Warning ("pnputil /remove-device {0} returned exit code 3010." -f $instId)
+        } elseif ($rmExit -eq 0) {
+            $removedIds.Add($instId)
+        } else {
+            Write-Warning ("pnputil /remove-device {0} returned exit code {1}." -f $instId, $rmExit)
+        }
+    }
+
+    return [PSCustomObject]@{
+        RemovedInstanceIds = @($removedIds.ToArray())
+        RemovedCount       = $removedIds.Count
+        RebootRequired     = $rebootRequired
+    }
+}
+
+function Clear-NuddcPublicSameInfBoundCollision {
+    <#
+    .SYNOPSIS
+        TA-T1-6: Resolves Windows DriverStore same-INF strong-name deduplication deadlock
+        for in-place Public Edition upgrades (Hybrid -> Hybrid or Direct -> Direct):
+        when ANY currently bound custom OEM package (nuddc_hybrid.inf, nuddc_direct.inf,
+        nuddc_asio_only.inf, nuddc_drv.inf, or nuddc_ks.inf) has identical INF SHA-256 to
+        the staged INF while its DriverStore .sys SHA-256 differs, releases ONLY the bound
+        parent custom OEM package via 'pnputil /delete-driver <parent_oem> /uninstall /force'
+        (NEVER /uninstall on nuddc_ks.inf!), waits for NUDDC_ENUM to disconnect, removes
+        disconnected KS phantoms & stale unbound packages, re-scans DriverStore oem*.inf,
+        and returns ParentRebootRequired / RemainingCollisions / CollisionCleared.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$ExpectedByInfName,
+        [string[]]$ExpectedInfPaths          = @(),
+        [ref]$DriverModified,
+        [string[]]$BoundOemInfs              = $null,
+        [object[]]$ParentDevices             = $null,
+        [object[]]$PostScanPackages          = $null,
+        [hashtable]$DriverStorePackageMap    = $null,
+        [scriptblock]$ParentDeleteRunner     = $null,
+        [scriptblock]$WaitKsAbsentRunner     = $null,
+        [scriptblock]$PhantomCleanRunner     = $null,
+        [scriptblock]$StaleCleanRunner       = $null
+    )
+
+    $useSyntheticMap = $PSBoundParameters.ContainsKey('DriverStorePackageMap') -and ($null -ne $DriverStorePackageMap)
+    if (-not $useSyntheticMap) {
+        Ensure-NuddcNativeInterops
+    }
+
+    $resolveStorePkg = {
+        param([string]$OemKey, [string]$SysFile)
+        if ($useSyntheticMap) {
+            if ($DriverStorePackageMap.ContainsKey($OemKey)) {
+                return $DriverStorePackageMap[$OemKey]
+            }
+            foreach ($mk in @($DriverStorePackageMap.Keys)) {
+                if ([string]$mk -ieq $OemKey) { return $DriverStorePackageMap[$mk] }
+            }
+            return $null
+        }
+        return (Get-NuddcPublicDriverStorePackageInfo -OemInf $OemKey -ExpectedSysFileName $SysFile)
+    }
+
+    $boundOems = if ($PSBoundParameters.ContainsKey('BoundOemInfs')) {
+        if ($null -eq $BoundOemInfs) { @() } else { @($BoundOemInfs | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }) }
+    } else {
+        @((Get-NuddcPublicBoundCustomOemInfSet).AllOemInfs)
+    }
+
+    $collisions = New-Object System.Collections.Generic.List[object]
+    foreach ($rawOem in @($boundOems)) {
+        $oemLower = (Split-Path -Leaf ([string]$rawOem).Trim()).ToLowerInvariant()
+        if ($oemLower -notmatch '(?i)^oem\d+\.inf$') { continue }
+        $dsInfo = & $resolveStorePkg $oemLower ''
+        if ($null -eq $dsInfo -or [string]::IsNullOrWhiteSpace([string]$dsInfo.OriginalInf)) { continue }
+        $origLeaf = ([string]$dsInfo.OriginalInf).ToLowerInvariant()
+        if (-not $ExpectedByInfName.ContainsKey($origLeaf)) { continue }
+
+        $spec = $ExpectedByInfName[$origLeaf]
+        $sysFileName = if ($spec.ContainsKey('SysFileName') -and -not [string]::IsNullOrWhiteSpace([string]$spec.SysFileName)) { [string]$spec.SysFileName } else { $script:NuddcParentSysName }
+        $expSysHash  = if ($spec.ContainsKey('ExpectedSysSha256') -and $null -ne $spec.ExpectedSysSha256) { [string]$spec.ExpectedSysSha256 } else { '' }
+        $expInfHash  = if ($spec.ContainsKey('ExpectedInfSha256') -and $null -ne $spec.ExpectedInfSha256) { [string]$spec.ExpectedInfSha256 } else { '' }
+        if ([string]::IsNullOrWhiteSpace($expSysHash) -or [string]::IsNullOrWhiteSpace($expInfHash)) {
+            continue
+        }
+
+        if (-not $useSyntheticMap) {
+            $dsInfo = Get-NuddcPublicDriverStorePackageInfo -OemInf $oemLower -ExpectedSysFileName $sysFileName
+            if ($null -eq $dsInfo) { continue }
+        }
+
+        $infMatches = (-not [string]::IsNullOrWhiteSpace([string]$dsInfo.InfSha256)) -and ([string]$dsInfo.InfSha256 -ieq $expInfHash)
+        $sysMatches = ([bool]$dsInfo.SysExists) -and (-not [string]::IsNullOrWhiteSpace([string]$dsInfo.SysSha256)) -and ([string]$dsInfo.SysSha256 -ieq $expSysHash)
+
+        if ($infMatches -and (-not $sysMatches)) {
+            $collisions.Add([PSCustomObject]@{
+                OemInf      = $oemLower
+                OriginalInf = $origLeaf
+                SysFileName = $sysFileName
+                StoreSysSha = if ($dsInfo.SysSha256) { [string]$dsInfo.SysSha256 } else { '' }
+                ExpSysSha   = $expSysHash
+            })
+        }
+    }
+
+    if ($collisions.Count -eq 0) {
+        return [PSCustomObject]@{
+            CollisionDetected    = $false
+            CollisionCleared     = $false
+            RemainingCollisions  = @()
+            ReleasedParents      = @()
+            RebootRequired       = $false
+            ParentRebootRequired = $false
+        }
+    }
+
+    foreach ($c in @($collisions.ToArray())) {
+        $storeShort = if ([string]::IsNullOrWhiteSpace($c.StoreSysSha)) { '<missing>' } else { $c.StoreSysSha.Substring(0, [Math]::Min(16, $c.StoreSysSha.Length)) }
+        $expShort   = $c.ExpSysSha.Substring(0, [Math]::Min(16, $c.ExpSysSha.Length))
+        Write-Host ("[COLLISION] Bound {0} ({1}) shares identical INF SHA-256 with staged build while {2} differs (store={3}.., staged={4}..)." -f `
+            $c.OemInf, $c.OriginalInf, $c.SysFileName, $storeShort, $expShort) -ForegroundColor Yellow
+    }
+
+    # Locate ONLY bound parent custom OEM packages (nuddc_hybrid.inf / nuddc_direct.inf / nuddc_asio_only.inf / nuddc_drv.inf).
+    # NEVER pass /uninstall on nuddc_ks.inf!
+    $boundParentOems = New-Object System.Collections.Generic.List[object]
+    $seenParent = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $usbParents = if ($PSBoundParameters.ContainsKey('ParentDevices')) {
+        if ($null -eq $ParentDevices) { @() } else { @($ParentDevices | Where-Object { $null -ne $_ }) }
+    } else {
+        @(Get-NuddcPresentTargetDevices | Where-Object { $null -ne $_ })
+    }
+    foreach ($p in @($usbParents)) {
+        if (-not $p.PSObject.Properties['DriverInfPath'] -or [string]::IsNullOrWhiteSpace([string]$p.DriverInfPath)) { continue }
+        $pOem = (Split-Path -Leaf ([string]$p.DriverInfPath).Trim()).ToLowerInvariant()
+        if ($pOem -notmatch '(?i)^oem\d+\.inf$') { continue }
+        if ($seenParent.Contains($pOem)) { continue }
+        $pPkg = & $resolveStorePkg $pOem $script:NuddcParentSysName
+        if ($null -eq $pPkg -or [string]::IsNullOrWhiteSpace([string]$pPkg.OriginalInf)) { continue }
+        $pOrig = ([string]$pPkg.OriginalInf).ToLowerInvariant()
+        if (@($script:NuddcCustomParentInfNames) -contains $pOrig) {
+            [void]$seenParent.Add($pOem)
+            $boundParentOems.Add([PSCustomObject]@{ OemInf = $pOem; OriginalInf = $pOrig })
+        }
+    }
+
+    $rebootRequired       = $false
+    $parentRebootRequired = $false
+    $releasedParents      = New-Object System.Collections.Generic.List[string]
+
+    if ($boundParentOems.Count -gt 0) {
+        # Arm rollback protection BEFORE modifying the active bound driver.
+        if ($null -ne $DriverModified) {
+            $DriverModified.Value = $true
+        }
+        foreach ($bp in @($boundParentOems.ToArray())) {
+            if (@($script:NuddcCustomChildInfNames) -contains $bp.OriginalInf) {
+                throw ("Internal safety violation: /uninstall is strictly forbidden for child INF {0} ({1})." -f $bp.OemInf, $bp.OriginalInf)
+            }
+            Write-Host ("[COLLISION] Releasing bound parent custom package {0} ({1}) via /delete-driver /uninstall /force (never /uninstall nuddc_ks.inf)..." -f $bp.OemInf, $bp.OriginalInf) -ForegroundColor Yellow
+            $delRes = if ($null -ne $ParentDeleteRunner) {
+                & $ParentDeleteRunner $bp.OemInf
+            } else {
+                Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/delete-driver', $bp.OemInf, '/uninstall', '/force')
+            }
+            if ($null -ne $delRes -and $delRes.PSObject.Properties['Combined'] -and $delRes.Combined) {
+                Write-Host ([string]$delRes.Combined).TrimEnd()
+            }
+            $delExit = if ($null -ne $delRes -and $delRes.PSObject.Properties['ExitCode']) { [int]$delRes.ExitCode } else { 1 }
+            if ($delExit -eq 3010) {
+                $rebootRequired       = $true
+                $parentRebootRequired = $true
+                $releasedParents.Add($bp.OemInf)
+                Write-Warning ("pnputil /delete-driver {0} /uninstall /force returned exit code 3010." -f $bp.OemInf)
+            } elseif ($delExit -eq 0) {
+                $releasedParents.Add($bp.OemInf)
+            } else {
+                Write-Warning ("pnputil /delete-driver {0} /uninstall /force returned exit code {1}." -f $bp.OemInf, $delExit)
+            }
+        }
+
+        $waitRes = if ($null -ne $WaitKsAbsentRunner) {
+            & $WaitKsAbsentRunner
+        } else {
+            Wait-NuddcPublicKsChildAbsent -TimeoutSeconds 8 -RequireParentOffNuddcDrv
+        }
+        if ($null -ne $waitRes -and (-not $waitRes.KsChildAbsent -or -not $waitRes.ParentOffNuddcDrv)) {
+            Write-Warning ("Same-INF collision release wait timed out: ParentsOnNuddcDrv={0}, RemainingKsChild={1}." -f $waitRes.ParentsOnNuddcDrvCount, $waitRes.RemainingKsChildCount)
+        }
+    } else {
+        Write-Warning 'Same-INF bound collision detected but no bound custom parent OEM package found on USB\VID_20B1&PID_3066; proceeding with phantom and unbound DriverStore cleanup.'
+    }
+
+    $phRes = if ($null -ne $PhantomCleanRunner) {
+        & $PhantomCleanRunner
+    } else {
+        Remove-NuddcPublicDisconnectedStaleKsPhantoms
+    }
+    if ($null -ne $phRes -and $phRes.RebootRequired) { $rebootRequired = $true }
+
+    $staleRes = if ($null -ne $StaleCleanRunner) {
+        & $StaleCleanRunner
+    } else {
+        Remove-NuddcPublicStaleUnboundPackages -ExpectedInfPaths $ExpectedInfPaths
+    }
+    if ($null -ne $staleRes -and $staleRes.RebootRequired) { $rebootRequired = $true }
+
+    # TA-T1-6: Re-scan DriverStore oem*.inf after release/cleanup to verify whether any same-INF mismatch still blocks staging
+    $remainingCollisions = New-Object System.Collections.Generic.List[object]
+    if ($PSBoundParameters.ContainsKey('PostScanPackages')) {
+        $postPkgs = if ($null -eq $PostScanPackages) { @() } else { @($PostScanPackages | Where-Object { $null -ne $_ }) }
+        foreach ($dsPostInfo in @($postPkgs)) {
+            $postOem  = if ($dsPostInfo.PSObject.Properties['OemInf'] -and $dsPostInfo.OemInf) { (Split-Path -Leaf ([string]$dsPostInfo.OemInf).Trim()).ToLowerInvariant() } else { '' }
+            $postOrig = if ($dsPostInfo.PSObject.Properties['OriginalInf'] -and $dsPostInfo.OriginalInf) { ([string]$dsPostInfo.OriginalInf).ToLowerInvariant() } else { '' }
+            if ($postOem -notmatch '(?i)^oem\d+\.inf$' -or (-not $ExpectedByInfName.ContainsKey($postOrig))) { continue }
+            $specPost = $ExpectedByInfName[$postOrig]
+            $sysFilePost = if ($specPost.ContainsKey('SysFileName') -and -not [string]::IsNullOrWhiteSpace([string]$specPost.SysFileName)) { [string]$specPost.SysFileName } else { $script:NuddcParentSysName }
+            $expSysPost  = if ($specPost.ContainsKey('ExpectedSysSha256') -and $null -ne $specPost.ExpectedSysSha256) { [string]$specPost.ExpectedSysSha256 } else { '' }
+            $expInfPost  = if ($specPost.ContainsKey('ExpectedInfSha256') -and $null -ne $specPost.ExpectedInfSha256) { [string]$specPost.ExpectedInfSha256 } else { '' }
+            if ([string]::IsNullOrWhiteSpace($expSysPost) -or [string]::IsNullOrWhiteSpace($expInfPost)) { continue }
+            $infPostMatch = (-not [string]::IsNullOrWhiteSpace([string]$dsPostInfo.InfSha256)) -and ([string]$dsPostInfo.InfSha256 -ieq $expInfPost)
+            $sysPostMatch = ([bool]$dsPostInfo.SysExists) -and (-not [string]::IsNullOrWhiteSpace([string]$dsPostInfo.SysSha256)) -and ([string]$dsPostInfo.SysSha256 -ieq $expSysPost)
+            if ($infPostMatch -and (-not $sysPostMatch)) {
+                $remainingCollisions.Add([PSCustomObject]@{
+                    OemInf      = $postOem
+                    OriginalInf = $postOrig
+                    SysFileName = $sysFilePost
+                })
+            }
+        }
+    } else {
+        $infDirPost = Join-Path $env:SystemRoot 'inf'
+        if (Test-Path -LiteralPath $infDirPost) {
+            $postOemFiles = @(Get-ChildItem -LiteralPath $infDirPost -Filter 'oem*.inf' -File -ErrorAction SilentlyContinue)
+            foreach ($f in @($postOemFiles)) {
+                $postOem = $f.Name.ToLowerInvariant()
+                if ($postOem -notmatch '(?i)^oem\d+\.inf$') { continue }
+                $postDs = [NuddcPublicInterop]::GetDriverStoreLocation($postOem)
+                if ([string]::IsNullOrWhiteSpace($postDs)) { continue }
+                $postOrig = (Split-Path -Leaf $postDs).ToLowerInvariant()
+                if (-not $ExpectedByInfName.ContainsKey($postOrig)) { continue }
+
+                $specPost = $ExpectedByInfName[$postOrig]
+                $sysFilePost = if ($specPost.ContainsKey('SysFileName') -and -not [string]::IsNullOrWhiteSpace([string]$specPost.SysFileName)) { [string]$specPost.SysFileName } else { $script:NuddcParentSysName }
+                $expSysPost  = if ($specPost.ContainsKey('ExpectedSysSha256') -and $null -ne $specPost.ExpectedSysSha256) { [string]$specPost.ExpectedSysSha256 } else { '' }
+                $expInfPost  = if ($specPost.ContainsKey('ExpectedInfSha256') -and $null -ne $specPost.ExpectedInfSha256) { [string]$specPost.ExpectedInfSha256 } else { '' }
+                if ([string]::IsNullOrWhiteSpace($expSysPost) -or [string]::IsNullOrWhiteSpace($expInfPost)) { continue }
+
+                $dsPostInfo = Get-NuddcPublicDriverStorePackageInfo -OemInf $postOem -ExpectedSysFileName $sysFilePost
+                if ($null -ne $dsPostInfo -and (-not [string]::IsNullOrWhiteSpace([string]$dsPostInfo.InfSha256)) -and ($dsPostInfo.InfSha256 -ieq $expInfPost) -and (-not ($dsPostInfo.SysExists -and ($dsPostInfo.SysSha256 -ieq $expSysPost)))) {
+                    $remainingCollisions.Add([PSCustomObject]@{
+                        OemInf      = $postOem
+                        OriginalInf = $postOrig
+                        SysFileName = $sysFilePost
+                    })
+                }
+            }
+        }
+    }
+
+    $remArr = @($remainingCollisions.ToArray())
+    return [PSCustomObject]@{
+        CollisionDetected    = $true
+        CollisionCleared     = ($remArr.Count -eq 0)
+        RemainingCollisions  = $remArr
+        ReleasedParents      = @($releasedParents.ToArray())
+        RebootRequired       = $rebootRequired
+        ParentRebootRequired = $parentRebootRequired
     }
 }
 
@@ -2622,6 +3068,18 @@ function Invoke-NuddcPublicSafeRollbackRestore {
                         $childFailReason = 'Rollback restored parent Hybrid driver, but WaveRT KS child did not finish re-binding within timeout.'
                         Write-Warning $childFailReason
                     }
+                } else {
+                    # TA-T1-5: Clear disconnected stale KS phantoms excluding restored KS OEM (never /uninstall nuddc_ks.inf)
+                    $rbExcludes = New-Object System.Collections.Generic.List[string]
+                    if (-not [string]::IsNullOrWhiteSpace($targetKsOem)) { $rbExcludes.Add($targetKsOem) }
+                    foreach ($rkLive in @(Get-NuddcPresentKsChildDevices | Where-Object { $null -ne $_ })) {
+                        if ($rkLive.PSObject.Properties['DriverInfPath'] -and -not [string]::IsNullOrWhiteSpace([string]$rkLive.DriverInfPath)) {
+                            $rkLiveOem = (Split-Path -Leaf ([string]$rkLive.DriverInfPath).Trim()).ToLowerInvariant()
+                            if (-not $rbExcludes.Contains($rkLiveOem)) { $rbExcludes.Add($rkLiveOem) }
+                        }
+                    }
+                    $rbPhRes = Remove-NuddcPublicDisconnectedStaleKsPhantoms -ExcludeOemInfs @($rbExcludes.ToArray())
+                    if ($rbPhRes.RebootRequired) { $reboot = $true }
                 }
             } elseif ($PreSwitchState.PreviousEdition -eq 'Direct') {
                 $rbWait = Wait-NuddcPublicKsChildAbsent -TimeoutSeconds 6
@@ -2630,6 +3088,10 @@ function Invoke-NuddcPublicSafeRollbackRestore {
                     $reboot = $true
                     $childFailReason = ("Rollback restored parent Direct driver, but NUDDC_ENUM child remained present ({0}); reboot or USB replug required." -f ($rbWait.RemainingKsChildIds -join ', '))
                     Write-Warning $childFailReason
+                } else {
+                    # TA-T1-5: Clear disconnected stale KS phantoms after Direct rollback confirms NUDDC_ENUM absent
+                    $rbPhRes = Remove-NuddcPublicDisconnectedStaleKsPhantoms
+                    if ($rbPhRes.RebootRequired) { $reboot = $true }
                 }
             }
         } elseif (-not $reboot -and (-not $parentVerified)) {
@@ -2690,6 +3152,9 @@ function Remove-AllNuddcCustomDriversPublic {
     $childSkipped = @()
     $childFailed  = @()
     if ($waitRes.Satisfied) {
+        # TA-T1-5: Remove disconnected NUDDC_ENUM KS phantoms right before -NoUninstall (/force only) nuddc_ks.inf purge
+        $phRes = Remove-NuddcPublicDisconnectedStaleKsPhantoms
+        if ($phRes.RebootRequired) { $rebootRequired = $true }
         $childRes = Remove-NuddcPublicPublishedCustomInfsOrdered -Scope 'ChildOnly'
         if ($childRes.RebootRequired) { $rebootRequired = $true }
         $childRemoved = @($childRes.RemovedOemInfs)

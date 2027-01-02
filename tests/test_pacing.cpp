@@ -20,10 +20,13 @@
 #include "test_framework.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -5860,6 +5863,910 @@ NUDDC_TEST(M3StopDrainSuppressWakePredicatesExhaustive) {
     NUDDC_EXPECT_EQ(NuddcShouldSignalWaveRtOnStopEx(NUDDC_OWNER_WASAPI, 0U, 1U, 1U), 0);
     NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStopEx(0U, NUDDC_OWNER_ASIO, 0U, 0U, 1U), 0);
     NUDDC_EXPECT_EQ(NuddcShouldSignalAsioOnStopEx(0U, NUDDC_OWNER_ASIO, 0U, 1U, 1U), 0);
+}
+
+/* =========================================================================
+ * Stage 3 (Track A Tier 1): TA-T1-1, TA-T1-2, TA-T1-3, TA-T1-4 Unit Tests
+ * ========================================================================= */
+
+NUDDC_TEST(Stage3_TA_T1_1_LiveTuningCasStreamStateAndStartPoolClamp) {
+    /* 1. Strict StreamState CAS matrix (READY/OPENED/STOPPING/ERROR vs RUNNING with PoolAllocated==1) */
+    const int32_t states[] = {
+        NUDDC_STATE_CLOSED,
+        NUDDC_STATE_OPENED,
+        NUDDC_STATE_READY,
+        NUDDC_STATE_RUNNING,
+        NUDDC_STATE_STOPPING,
+        NUDDC_STATE_ERROR,
+        NUDDC_STATE_SUSPENDED
+    };
+    for (int32_t cur : states) {
+        for (int32_t exp : states) {
+            NUDDC_EXPECT_EQ(
+                NuddcLiveTuningCasStateMatches(cur, exp),
+                (cur == exp) ? 1 : 0);
+        }
+    }
+
+    /* 2. Start-batch & ApplyLiveTuning pool-ceiling clamp (closes Trap 1B PoSetPowerRequest window) */
+    {
+        NUDDC_TUNING_PARAMS t{};
+        NuddcTuningInitDefaults(&t, 384000U);
+        t.EffectiveUrbMs      = 4U;
+        t.EffectiveQueueCount = 6U;
+        t.EffectiveFbUrbMs    = 16U;
+        t.ClampedFlags        = 0U;
+
+        /* Unallocated pool (PoolAllocated==0): untouched */
+        NuddcClampTuningToPoolCeiling(&t, 0U, 2U, 3U, 8U);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
+        NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 6U);
+        NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 16U);
+        NUDDC_EXPECT_EQ(t.ClampedFlags, 0U);
+
+        /* Allocated retained pool (PoolMaxUrbMs=2, PoolOutSlots=3, PoolMaxFbUrbMs=8): all 3 clamped + flags */
+        NuddcClampTuningToPoolCeiling(&t, 1U, 2U, 3U, 8U);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 2U);
+        NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
+        NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 8U);
+        NUDDC_EXPECT_EQ(
+            t.ClampedFlags,
+            static_cast<uint32_t>(NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_QUEUE_COUNT | NUDDC_CLAMP_FB_URB_MS));
+
+        /* Values already within pool ceiling: 0 extra clamp flags */
+        t.ClampedFlags = 0U;
+        NuddcClampTuningToPoolCeiling(&t, 1U, 4U, 4U, 16U);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 2U);
+        NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
+        NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 8U);
+        NUDDC_EXPECT_EQ(t.ClampedFlags, 0U);
+    }
+}
+
+NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
+    struct GateModel {
+        int32_t  StreamState;
+        int32_t  ActiveStreamOwner;
+        uint8_t  RunningBiasActive;
+        uint8_t  PowerReqActive;
+        uint8_t  HwPresent;
+        uint8_t  DevInD0;
+        uint8_t  KsChildConnected;
+        uint8_t  CurrentAlt;
+        int32_t  AsioShmState;
+        uint32_t TeardownCalls;
+        uint8_t  DropHwDuringDrain;
+        uint8_t  DropD0DuringDrain;
+    };
+
+    auto cleanupStaleLocked = [](GateModel& m) -> bool {
+        const uint8_t canTalk = (m.HwPresent != 0U && m.DevInD0 != 0U) ? 1U : 0U;
+        if (NuddcShouldRunErrorCleanupTeardown(
+                m.StreamState,
+                m.ActiveStreamOwner,
+                m.RunningBiasActive,
+                m.PowerReqActive,
+                m.HwPresent,
+                m.DevInD0,
+                m.CurrentAlt) != 0) {
+            const int32_t prevOwner = m.ActiveStreamOwner;
+            m.TeardownCalls++;
+            if (NuddcShouldMarkAsioShmErrorOnStop(prevOwner, (canTalk == 0U) ? 1U : 0U) != 0) {
+                m.AsioShmState = NUDDC_STATE_ERROR;
+            }
+            /* MarkErrorState=TRUE preserves ERROR while freeing owner/bias/powerReq/Alt0 */
+            m.ActiveStreamOwner = NUDDC_OWNER_NONE;
+            m.RunningBiasActive = 0U;
+            m.PowerReqActive    = 0U;
+            if (canTalk != 0U) {
+                m.CurrentAlt = 0U;
+            }
+            m.StreamState = NUDDC_STATE_ERROR;
+            if (m.DropHwDuringDrain != 0U) {
+                m.HwPresent = 0U;
+            }
+            if (m.DropD0DuringDrain != 0U) {
+                m.DevInD0 = 0U;
+            }
+        }
+        return (m.HwPresent != 0U && m.DevInD0 != 0U);
+    };
+
+    /* 1. ASIO faulted into ERROR (workitem not yet run): WASAPI Open/Attach/Start MUST succeed (not BUSY!) */
+    {
+        GateModel m{};
+        m.StreamState       = NUDDC_STATE_ERROR;
+        m.ActiveStreamOwner = NUDDC_OWNER_ASIO;
+        m.RunningBiasActive = 1U;
+        m.PowerReqActive    = 1U;
+        m.HwPresent         = 1U;
+        m.DevInD0           = 1U;
+        m.KsChildConnected  = 1U;
+        m.CurrentAlt        = 1U;
+        m.AsioShmState      = NUDDC_STATE_RUNNING;
+
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
+        NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_NONE);
+        NUDDC_EXPECT_EQ(m.StreamState, NUDDC_STATE_ERROR);
+        NUDDC_EXPECT_EQ(m.AsioShmState, NUDDC_STATE_ERROR); /* Faulted ASIO still observes ERROR */
+        NUDDC_EXPECT_EQ(m.CurrentAlt, static_cast<uint8_t>(0));
+        NUDDC_EXPECT_EQ(m.PowerReqActive, static_cast<uint8_t>(0));
+        /* Second call is strictly idempotent (0 redundant teardowns) */
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
+    }
+
+    /* 2. WASAPI faulted into ERROR: ASIO Open/SetFormat/Start + WASAPI Attach MUST drain cleanly (not BUSY!) */
+    {
+        GateModel m{};
+        m.StreamState       = NUDDC_STATE_ERROR;
+        m.ActiveStreamOwner = NUDDC_OWNER_WASAPI;
+        m.RunningBiasActive = 1U;
+        m.PowerReqActive    = 1U;
+        m.HwPresent         = 1U;
+        m.DevInD0           = 1U;
+        m.KsChildConnected  = 1U;
+        m.CurrentAlt        = 1U;
+        m.AsioShmState      = NUDDC_STATE_READY;
+
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
+        NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_NONE);
+        /* Faulted WASAPI did NOT poison idle ASIO SHM when HW remained present */
+        NUDDC_EXPECT_EQ(m.AsioShmState, NUDDC_STATE_READY);
+    }
+
+    /* 3. Post-cleanup unplug / D3 race (Trap 2A): cleanup returns FALSE -> gate rejects STATUS_DEVICE_REMOVED */
+    {
+        GateModel m{};
+        m.StreamState       = NUDDC_STATE_ERROR;
+        m.ActiveStreamOwner = NUDDC_OWNER_ASIO;
+        m.RunningBiasActive = 1U;
+        m.HwPresent         = 1U;
+        m.DevInD0           = 1U;
+        m.DropHwDuringDrain = 1U;
+
+        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
+        NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_NONE);
+
+        m.StreamState       = NUDDC_STATE_ERROR;
+        m.ActiveStreamOwner = NUDDC_OWNER_WASAPI;
+        m.HwPresent         = 1U;
+        m.DevInD0           = 1U;
+        m.DropHwDuringDrain = 0U;
+        m.DropD0DuringDrain = 1U;
+        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 2U);
+    }
+
+    /* 4. Healthy RUNNING opposite owner (Trap 2B): 0 teardown, ActiveStreamOwner stays protected (BUSY) */
+    {
+        GateModel m{};
+        m.StreamState       = NUDDC_STATE_RUNNING;
+        m.ActiveStreamOwner = NUDDC_OWNER_ASIO;
+        m.RunningBiasActive = 1U;
+        m.PowerReqActive    = 1U;
+        m.HwPresent         = 1U;
+        m.DevInD0           = 1U;
+        m.CurrentAlt        = 1U;
+
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 0U);
+        NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_ASIO);
+        NUDDC_EXPECT_EQ(m.StreamState, NUDDC_STATE_RUNNING);
+    }
+}
+
+NUDDC_TEST(Stage3_TA_T1_3_UrbMsScaledMaxConsecOutErrors128msFloor) {
+    /* Exhaustive valid UrbMs {1, 2, 4, 8, 16} -> exact 128 ms tolerance window */
+    const uint32_t validUrbMs[5]    = { 1U, 2U, 4U, 8U, 16U };
+    const uint32_t expectedLimit[5] = { 128U, 64U, 32U, 16U, 8U };
+    for (uint32_t i = 0U; i < 5U; ++i) {
+        const uint32_t lim = NuddcCalcMaxConsecOutErrors(validUrbMs[i]);
+        NUDDC_EXPECT_EQ(lim, expectedLimit[i]);
+        NUDDC_EXPECT_EQ(lim * validUrbMs[i], 128U);
+    }
+
+    /* Invalid inputs never shift-UB and always return >= 8 (poolIdx fallback = 1 -> 64) */
+    const uint32_t badInputs[] = { 0U, 3U, 5U, 6U, 7U, 12U, 32U, 0xFFFFFFFFU };
+    for (uint32_t bad : badInputs) {
+        const uint32_t lim = NuddcCalcMaxConsecOutErrors(bad);
+        NUDDC_EXPECT_EQ(lim, 64U);
+        NUDDC_EXPECT_LE(8U, lim);
+    }
+}
+
+NUDDC_TEST(Stage3_TA_T1_4_DynamicPosSnap5FieldSeqlockAndSeqWrap) {
+    struct PosSnapModel {
+        int32_t  Seq;
+        uint32_t StreamToken;
+        uint64_t CompletedFrames;
+        uint64_t CompletedPackets;
+        uint64_t LastCompletedQpcTicks;
+        uint32_t PlayRingCursorFrames;
+        uint32_t WriteRingCursorFrames;
+        uint32_t BufferFrames;
+        uint32_t PacketFrames;
+        uint16_t ResetEpoch;
+        uint8_t  StreamOpen;
+        uint8_t  BufferAttached;
+        uint8_t  NotificationCount;
+        uint8_t  IsRunning;
+        uint8_t  FrameStrideBytes;
+        uint8_t  StreamFaulted;
+    };
+
+    PosSnapModel snap{};
+    /* Seed full static fields (as NuddcStreamStartPrepOutBatchLocked does before URB submission) */
+    snap.Seq                   = 0x7FFFFFFE; /* Exercise signed INT32_MAX -> INT32_MIN wrap! */
+    snap.StreamToken           = 0xCAFEU;
+    snap.CompletedFrames       = 100ULL;
+    snap.CompletedPackets      = 1ULL;
+    snap.LastCompletedQpcTicks = 5000ULL;
+    snap.PlayRingCursorFrames  = 100U;
+    snap.WriteRingCursorFrames = 292U;
+    snap.BufferFrames          = 960U;
+    snap.PacketFrames          = 480U;
+    snap.ResetEpoch            = 7U;
+    snap.StreamOpen            = 1U;
+    snap.BufferAttached        = 1U;
+    snap.NotificationCount     = 2U;
+    snap.IsRunning             = 1U;
+    snap.FrameStrideBytes      = 8U;
+    snap.StreamFaulted         = 0U;
+
+    /* Run dynamic 5-field publish twice across 0x7FFFFFFE -> 0x80000000 -> 0x80000002 */
+    for (uint32_t step = 1U; step <= 2U; ++step) {
+        const uint64_t nextFrames = 100ULL + (96ULL * step);
+        const uint64_t nextPkts   = 1ULL + step;
+        const uint64_t nextQpc    = 5000ULL + (20000ULL * step);
+        const uint32_t nextPlay   = static_cast<uint32_t>(nextFrames % snap.BufferFrames);
+        const uint32_t nextWrite  = (nextPlay + 288U) % snap.BufferFrames;
+
+        const uint32_t seq     = static_cast<uint32_t>(snap.Seq);
+        const int32_t  oddSeq  = static_cast<int32_t>(seq + 1U);
+        const int32_t  evenSeq = static_cast<int32_t>(seq + 2U);
+
+        NUDDC_EXPECT_EQ(static_cast<uint32_t>(oddSeq) & 1U, 1U);
+        NUDDC_EXPECT_EQ(static_cast<uint32_t>(evenSeq) & 1U, 0U);
+
+        snap.Seq                   = oddSeq;
+        NUDDC_SL_COMPILER_BARRIER();
+        snap.CompletedFrames       = nextFrames;
+        snap.CompletedPackets      = nextPkts;
+        snap.LastCompletedQpcTicks = nextQpc;
+        snap.PlayRingCursorFrames  = nextPlay;
+        snap.WriteRingCursorFrames = nextWrite;
+        NUDDC_SL_COMPILER_BARRIER();
+        snap.Seq                   = evenSeq;
+
+        /* Verify all 5 dynamic fields updated */
+        NUDDC_EXPECT_EQ(snap.CompletedFrames, nextFrames);
+        NUDDC_EXPECT_EQ(snap.CompletedPackets, nextPkts);
+        NUDDC_EXPECT_EQ(snap.LastCompletedQpcTicks, nextQpc);
+        NUDDC_EXPECT_EQ(snap.PlayRingCursorFrames, nextPlay);
+        NUDDC_EXPECT_EQ(snap.WriteRingCursorFrames, nextWrite);
+
+        /* Verify all static fields (including M-2 StreamFaulted==0) preserved verbatim */
+        NUDDC_EXPECT_EQ(snap.StreamToken, 0xCAFEU);
+        NUDDC_EXPECT_EQ(snap.BufferFrames, 960U);
+        NUDDC_EXPECT_EQ(snap.PacketFrames, 480U);
+        NUDDC_EXPECT_EQ(snap.ResetEpoch, static_cast<uint16_t>(7U));
+        NUDDC_EXPECT_EQ(snap.StreamOpen, static_cast<uint8_t>(1U));
+        NUDDC_EXPECT_EQ(snap.BufferAttached, static_cast<uint8_t>(1U));
+        NUDDC_EXPECT_EQ(snap.NotificationCount, static_cast<uint8_t>(2U));
+        NUDDC_EXPECT_EQ(snap.IsRunning, static_cast<uint8_t>(1U));
+        NUDDC_EXPECT_EQ(snap.FrameStrideBytes, static_cast<uint8_t>(8U));
+        NUDDC_EXPECT_EQ(snap.StreamFaulted, static_cast<uint8_t>(0U));
+    }
+
+    NUDDC_EXPECT_EQ(static_cast<uint32_t>(snap.Seq), 0x80000002U);
+}
+
+/* =========================================================================
+ * Stage 4 (Track A Tier 2): TA-T2-2, TA-T2-3, TA-T2-4 Unit Tests
+ * ========================================================================= */
+
+NUDDC_TEST(Stage4_TA_T2_2_HoistedSafeReadAndAtomic5TupleTimingSeq) {
+    /*
+     * 1. Pure branchless 6-slot SafeRead advance compute (NuddcComputeSafeReadAdvance):
+     *    - Computes min(submittedFrameIndex, zcStartFrames[0..5]) with ~0ULL inactive slots
+     *    - Advances *ioSafeReadFrameIndex strictly monotonically (never regresses)
+     *    - Does NOT touch SHM ReadFrameIndex (caller publishes strictly inside odd..even TimingSeq)
+     */
+    {
+        uint64_t zc[6] = { ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL };
+        uint64_t safeReadState = 0ULL;
+        uint64_t outSafe = 0ULL;
+
+        /* Active ZC slots at 384, 192, 576 with submitted = 768 -> min is 192 */
+        zc[0] = 384ULL;
+        zc[2] = 192ULL;
+        zc[5] = 576ULL;
+        NUDDC_EXPECT_EQ(NuddcComputeSafeReadAdvance(768ULL, zc, &safeReadState, &outSafe), 1);
+        NUDDC_EXPECT_EQ(safeReadState, 192ULL);
+        NUDDC_EXPECT_EQ(outSafe, 192ULL);
+
+        /* Re-running with same state returns 0 (no redundant SHM store) */
+        NUDDC_EXPECT_EQ(NuddcComputeSafeReadAdvance(768ULL, zc, &safeReadState, &outSafe), 0);
+        NUDDC_EXPECT_EQ(safeReadState, 192ULL);
+        NUDDC_EXPECT_EQ(outSafe, 192ULL);
+
+        /* Non-monotonic regression attempt (lower ZC slot = 128 < 192) is strictly clamped */
+        zc[4] = 128ULL;
+        NUDDC_EXPECT_EQ(NuddcComputeSafeReadAdvance(768ULL, zc, &safeReadState, &outSafe), 0);
+        NUDDC_EXPECT_EQ(safeReadState, 192ULL);
+        NUDDC_EXPECT_EQ(outSafe, 192ULL);
+
+        /* Retiring lower slots advances frontier monotonically to next min (384), then submitted (768) */
+        zc[4] = ~0ULL;
+        zc[2] = ~0ULL;
+        NUDDC_EXPECT_EQ(NuddcComputeSafeReadAdvance(768ULL, zc, &safeReadState, &outSafe), 1);
+        NUDDC_EXPECT_EQ(safeReadState, 384ULL);
+        NUDDC_EXPECT_EQ(outSafe, 384ULL);
+
+        zc[0] = ~0ULL;
+        zc[5] = ~0ULL;
+        NUDDC_EXPECT_EQ(NuddcComputeSafeReadAdvance(768ULL, zc, &safeReadState, &outSafe), 1);
+        NUDDC_EXPECT_EQ(safeReadState, 768ULL);
+        NUDDC_EXPECT_EQ(outSafe, 768ULL);
+    }
+
+    /*
+     * 2. Sequential 5-tuple atomicity & wrap verification:
+     *    - Proves ReadFrameIndex in SHM is UNCHANGED during hoisted SafeRead compute
+     *      (NEVER written before odd TimingSeq) and updated strictly inside odd..even TimingSeq.
+     *    - Verifies signed/unsigned wrap across 0x7FFFFFFE -> 0x80000000 and 0xFFFFFFFE -> 0x00000000.
+     */
+    {
+        NUDDC_SHM_HEADER hdr{};
+        std::memset(&hdr, 0, sizeof(hdr));
+        hdr.Consumer.TimingSeq           = 0x7FFFFFFEU;
+        hdr.Consumer.ReadFrameIndex      = 100ULL;
+        hdr.Consumer.SubmittedFrameIndex = 200ULL;
+
+        uint64_t zc[6] = { ~0ULL, 400ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL };
+        uint64_t safeState = 100ULL;
+        uint64_t safeNow   = 0ULL;
+
+        /* Step A: Hoisted compute advances kernel SafeReadState to 400, SHM stays 100 (even seq)! */
+        const int adv1 = NuddcComputeSafeReadAdvance(600ULL, zc, &safeState, &safeNow);
+        NUDDC_EXPECT_EQ(adv1, 1);
+        NUDDC_EXPECT_EQ(safeNow, 400ULL);
+        NUDDC_EXPECT_EQ(hdr.Consumer.TimingSeq, 0x7FFFFFFEU);
+        NUDDC_EXPECT_EQ(hdr.Consumer.ReadFrameIndex, 100ULL);
+        NUDDC_EXPECT_LE(hdr.Consumer.ReadFrameIndex, hdr.Consumer.SubmittedFrameIndex);
+
+        /* Step B: Atomic 5-tuple publish updates ALL 5 fields across INT32_MAX wrap */
+        const uint32_t seq1 = NuddcPublishAsio5TupleTimingSeq(
+            &hdr, 0x7FFFFFFEU, 1, 600ULL, 3U, adv1, safeNow, 1, 300ULL, 999000ULL);
+        NUDDC_EXPECT_EQ(seq1, 0x80000000U);
+        NUDDC_EXPECT_EQ(hdr.Consumer.TimingSeq, 0x80000000U);
+        NUDDC_EXPECT_EQ(hdr.Consumer.SubmittedFrameIndex, 600ULL);
+        NUDDC_EXPECT_EQ(hdr.Consumer.ReadFrameIndex, 400ULL);
+        NUDDC_EXPECT_EQ(hdr.Consumer.XrunCount, 3U);
+        NUDDC_EXPECT_EQ(hdr.Consumer.PresentedFrames, 300ULL);
+        NUDDC_EXPECT_EQ(hdr.Consumer.LastDpcQpcTicks, 999000ULL);
+        NUDDC_EXPECT_LE(hdr.Consumer.ReadFrameIndex, hdr.Consumer.SubmittedFrameIndex);
+
+        /* Step C: Cold path (writeSubIdx=0, writeSafeRead=1, writePresented=0) across UINT32_MAX wrap */
+        zc[1] = ~0ULL;
+        const int adv2 = NuddcComputeSafeReadAdvance(600ULL, zc, &safeState, &safeNow);
+        NUDDC_EXPECT_EQ(adv2, 1);
+        NUDDC_EXPECT_EQ(safeNow, 600ULL);
+        hdr.Consumer.TimingSeq = 0xFFFFFFFEU;
+        const uint32_t seq2 = NuddcPublishAsio5TupleTimingSeq(
+            &hdr, 0xFFFFFFFEU, 0, 0ULL, 4U, adv2, safeNow, 0, 0ULL, 0ULL);
+        NUDDC_EXPECT_EQ(seq2, 0x00000000U);
+        NUDDC_EXPECT_EQ(hdr.Consumer.TimingSeq, 0x00000000U);
+        NUDDC_EXPECT_EQ(hdr.Consumer.SubmittedFrameIndex, 600ULL); /* preserved */
+        NUDDC_EXPECT_EQ(hdr.Consumer.ReadFrameIndex, 600ULL);
+        NUDDC_EXPECT_EQ(hdr.Consumer.XrunCount, 4U);
+        NUDDC_EXPECT_EQ(hdr.Consumer.PresentedFrames, 300ULL);     /* preserved */
+        NUDDC_EXPECT_EQ(hdr.Consumer.LastDpcQpcTicks, 999000ULL);  /* preserved */
+    }
+
+    /*
+     * 3. Concurrent lock-free seqlock reader stress test (zero torn 5-tuple snapshots):
+     *    Writer advances (Submitted, Read, Xrun, Presented, Qpc) monotonically using exact
+     *    hoisted NuddcComputeSafeReadAdvance + NuddcPublishAsio5TupleTimingSeq while reader
+     *    polls TimingSeq lock-free and checks ReadFrameIndex <= SubmittedFrameIndex and exact
+     *    cross-field invariants on every stable snapshot.
+     */
+    {
+        alignas(64) NUDDC_SHM_HEADER hdr{};
+        std::memset(&hdr, 0, sizeof(hdr));
+        std::atomic<bool> done{ false };
+        std::atomic<uint64_t> readsOk{ 0ULL };
+        std::atomic<uint64_t> tornCount{ 0ULL };
+
+        std::thread reader([&]() {
+            const auto* cons = &hdr.Consumer;
+            while (!done.load(std::memory_order_acquire)) {
+                const uint32_t s1 = *static_cast<const volatile uint32_t*>(&cons->TimingSeq);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if ((s1 & 1U) != 0U) {
+                    continue;
+                }
+                const uint64_t rIdx  = *static_cast<const volatile uint64_t*>(&cons->ReadFrameIndex);
+                const uint64_t sIdx  = *static_cast<const volatile uint64_t*>(&cons->SubmittedFrameIndex);
+                const uint32_t xrun  = *static_cast<const volatile uint32_t*>(&cons->XrunCount);
+                const uint64_t pres  = *static_cast<const volatile uint64_t*>(&cons->PresentedFrames);
+                const uint64_t qpc   = *static_cast<const volatile uint64_t*>(&cons->LastDpcQpcTicks);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t s2 = *static_cast<const volatile uint32_t*>(&cons->TimingSeq);
+                if (s1 != s2) {
+                    continue;
+                }
+                /* Every stable 5-tuple MUST preserve Read <= Submitted and exact step invariants */
+                if (rIdx > sIdx || pres > sIdx || (sIdx != 0ULL && qpc != (sIdx * 10ULL + xrun))) {
+                    tornCount.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+                readsOk.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        });
+
+        uint64_t zc[6] = { ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL };
+        uint64_t safeState = 0ULL;
+        uint32_t seq       = 0U;
+        for (uint64_t step = 1ULL; step <= 20000ULL; ++step) {
+            const uint64_t subNow = step * 192ULL;
+            const uint32_t slot   = static_cast<uint32_t>(step % 3ULL);
+            zc[slot] = subNow - 192ULL;
+            uint64_t safeNow = 0ULL;
+            const int adv = NuddcComputeSafeReadAdvance(subNow, zc, &safeState, &safeNow);
+            const uint32_t xrun = static_cast<uint32_t>(step & 0xFFU);
+            const uint64_t pres = (step > 2ULL) ? ((step - 2ULL) * 192ULL) : 0ULL;
+            const uint64_t qpc  = subNow * 10ULL + xrun;
+            seq = NuddcPublishAsio5TupleTimingSeq(
+                &hdr, seq, 1, subNow, xrun, adv, safeNow, 1, pres, qpc);
+        }
+
+        done.store(true, std::memory_order_release);
+        reader.join();
+
+        NUDDC_EXPECT_EQ(tornCount.load(std::memory_order_relaxed), 0ULL);
+        NUDDC_EXPECT_EQ(hdr.Consumer.TimingSeq, 40000U);
+        NUDDC_EXPECT_EQ(hdr.Consumer.SubmittedFrameIndex, 20000ULL * 192ULL);
+        NUDDC_EXPECT_LE(hdr.Consumer.ReadFrameIndex, hdr.Consumer.SubmittedFrameIndex);
+    }
+}
+
+NUDDC_TEST(Stage4_TA_T2_3_CachedEffectiveOutPoolIdxAndResetSurvival) {
+    /*
+     * 1. Exhaustive NuddcResolveEffectiveOutPoolIdx(effUrbMs, poolOutVariants) matrix:
+     *    Valid {1,2,4,8,16} + invalid {0,3,5,6,7,12,32,0xFFFFFFFF} x
+     *    poolOutVariants in {0, 1, 2, 3, 4, 5, 6, 255}.
+     */
+    const uint32_t urbInputs[] = { 1U, 2U, 4U, 8U, 16U, 0U, 3U, 5U, 6U, 7U, 12U, 32U, 0xFFFFFFFFU };
+    const uint8_t  varInputs[] = { 0U, 1U, 2U, 3U, 4U, 5U, 6U, 255U };
+    const uint32_t kExpectedPkts[5] = { 8U, 16U, 32U, 64U, 128U };
+
+    for (uint32_t urbMs : urbInputs) {
+        const uint32_t rawIdx = NuddcUrbMsToPoolIndex(urbMs);
+        for (uint8_t vars : varInputs) {
+            const uint8_t got = NuddcResolveEffectiveOutPoolIdx(urbMs, vars);
+            NUDDC_EXPECT_LT(static_cast<uint32_t>(got), NUDDC_OUT_URB_POOL_VARIANTS);
+
+            const uint32_t cappedVars = (vars > NUDDC_OUT_URB_POOL_VARIANTS)
+                                      ? NUDDC_OUT_URB_POOL_VARIANTS
+                                      : static_cast<uint32_t>(vars);
+            uint32_t expected = rawIdx;
+            if (cappedVars > 0U && expected >= cappedVars) {
+                expected = cappedVars - 1U;
+            }
+            if (expected >= NUDDC_OUT_URB_POOL_VARIANTS) {
+                expected = NUDDC_OUT_URB_POOL_VARIANTS - 1U;
+            }
+            NUDDC_EXPECT_EQ(static_cast<uint32_t>(got), expected);
+            if (vars > 0U) {
+                NUDDC_EXPECT_LT(static_cast<uint32_t>(got), static_cast<uint32_t>(vars));
+            }
+            /* Verify hot-path targetUrbMs = 1U << poolIdx and numPackets = urbMs << 3 */
+            const uint32_t targetUrbMs = 1U << static_cast<uint32_t>(got);
+            NUDDC_EXPECT_EQ(targetUrbMs << 3, kExpectedPkts[got]);
+        }
+    }
+
+    /*
+     * 2. Simulated NuddcStreamStartInitStateLocked per-session reset survival test:
+     *    EffectiveOutPoolIdx (+423) lies INSIDE the 124 B [352..475] session reset block.
+     *    Verify zeroing wipes it to 0 and post-zero sync restores exact [0..4] across all
+     *    UrbMs {1,2,4,8,16}, AND post-clamp sync in StartPrepOutBatchLocked updates it
+     *    immediately when NuddcClampTuningToPoolCeiling reduces EffectiveUrbMs.
+     */
+    {
+        struct SessionResetModel {
+            NUDDC_TUNING_PARAMS ActiveTuning;
+            uint8_t             PoolAllocated;
+            uint8_t             PoolOutVariants;
+            uint8_t             PoolMaxUrbMs;
+            uint8_t             PoolOutSlots;
+            uint8_t             PoolMaxFbUrbMs;
+            /* Contiguous 124 B per-session reset block with EffectiveOutPoolIdx at relative +71 (423-352) */
+            uint8_t             SessionResetBlock[124];
+        };
+
+        constexpr size_t kRelPoolIdxOff = 423U - 352U;
+        const uint32_t validUrbs[5] = { 1U, 2U, 4U, 8U, 16U };
+
+        for (uint32_t i = 0U; i < 5U; ++i) {
+            SessionResetModel m{};
+            NuddcTuningInitDefaults(&m.ActiveTuning, 48000U);
+            m.ActiveTuning.EffectiveUrbMs = validUrbs[i];
+            m.PoolAllocated               = 1U;
+            m.PoolOutVariants             = 5U;
+            m.PoolMaxUrbMs                = 16U;
+            m.PoolOutSlots                = 6U;
+            m.PoolMaxFbUrbMs              = 16U;
+
+            /* Pre-zero value gets wiped by NuddcZeroMemScalar */
+            m.SessionResetBlock[kRelPoolIdxOff] =
+                NuddcResolveEffectiveOutPoolIdx(m.ActiveTuning.EffectiveUrbMs, m.PoolOutVariants);
+            std::memset(m.SessionResetBlock, 0, sizeof(m.SessionResetBlock));
+            NUDDC_EXPECT_EQ(m.SessionResetBlock[kRelPoolIdxOff], static_cast<uint8_t>(0U));
+
+            /* Post-zero sync strictly restores exact poolIdx == i */
+            m.SessionResetBlock[kRelPoolIdxOff] =
+                NuddcResolveEffectiveOutPoolIdx(m.ActiveTuning.EffectiveUrbMs, m.PoolOutVariants);
+            NUDDC_EXPECT_EQ(static_cast<uint32_t>(m.SessionResetBlock[kRelPoolIdxOff]), i);
+            NUDDC_EXPECT_EQ(1U << m.SessionResetBlock[kRelPoolIdxOff], validUrbs[i]);
+        }
+
+        /* StartPrepOutBatchLocked pool-ceiling clamp (e.g., 16 ms clamped to 2 ms retained pool) */
+        SessionResetModel mClamp{};
+        NuddcTuningInitDefaults(&mClamp.ActiveTuning, 48000U);
+        mClamp.ActiveTuning.EffectiveUrbMs = 16U;
+        mClamp.PoolAllocated               = 1U;
+        mClamp.PoolOutVariants             = 2U; /* 1 ms, 2 ms */
+        mClamp.PoolMaxUrbMs                = 2U;
+        mClamp.PoolOutSlots                = 4U;
+        mClamp.PoolMaxFbUrbMs              = 8U;
+        NuddcClampTuningToPoolCeiling(
+            &mClamp.ActiveTuning,
+            mClamp.PoolAllocated,
+            mClamp.PoolMaxUrbMs,
+            mClamp.PoolOutSlots,
+            mClamp.PoolMaxFbUrbMs);
+        mClamp.SessionResetBlock[kRelPoolIdxOff] =
+            NuddcResolveEffectiveOutPoolIdx(mClamp.ActiveTuning.EffectiveUrbMs, mClamp.PoolOutVariants);
+        NUDDC_EXPECT_EQ(mClamp.ActiveTuning.EffectiveUrbMs, 2U);
+        NUDDC_EXPECT_EQ(mClamp.SessionResetBlock[kRelPoolIdxOff], static_cast<uint8_t>(1U));
+    }
+}
+
+NUDDC_TEST(Stage4_TA_T2_4_PacingColdOutliningBitExactEquivalence) {
+    /*
+     * Golden reference implementation of the pre-refactor monolithic NuddcPacingUpdateFeedbackEx.
+     * Every single call compares return code AND full 224B memcmp(&dut, &ref) == 0 across ALL
+     * branches: SeedVerifyPending accept/reject/fallthrough, CaptureStep (cap=1..4 clean & glitch),
+     * LargeDev streak 1/2 Hampel interact & recovery & bipolar & streak 3 recapture, raw bypass k=0,
+     * Crystal Lock enter/escape/snap, Type-2 velocity cap, Legacy 1st-order & live mode switch.
+     */
+    auto refUpdate = [](NUDDC_PACING_STATE* s,
+                        uint32_t fb16_16,
+                        uint32_t effectiveIirShiftK,
+                        uint32_t filterMode) -> int {
+        int64_t  fb16_48;
+        uint32_t curRate16_16;
+        uint32_t rateDev;
+        int8_t   devSign;
+        uint8_t  seedRejectedNow = 0U;
+
+        if (s == nullptr) {
+            return 0;
+        }
+        if (fb16_16 < s->FbMinValid16_16 || fb16_16 > s->FbMaxValid16_16) {
+            s->RateDot16_48 = 0LL;
+            s->FeedbackOutlierCount++;
+            return 0;
+        }
+        if (effectiveIirShiftK > NUDDC_MAX_IIR_SHIFT_K) {
+            effectiveIirShiftK = NUDDC_MAX_IIR_SHIFT_K;
+        }
+        fb16_48 = static_cast<int64_t>(static_cast<uint64_t>(fb16_16) << 32);
+
+        s->FbHist16_16[s->FbHistPos] = fb16_16;
+        {
+            const uint8_t nextPos = static_cast<uint8_t>(s->FbHistPos + 1U);
+            s->FbHistPos = (nextPos >= 3U) ? 0U : nextPos;
+        }
+        if (s->FbHistCount < 3U) {
+            s->FbHistCount++;
+        }
+
+        if (s->SeedVerifyPending != 0U) {
+            const int64_t seedDiff    = fb16_48 - s->SeedRate16_48;
+            const int64_t absSeedDiff = (seedDiff >= 0) ? seedDiff : -seedDiff;
+            const int8_t  seedSign    = (seedDiff >= 0) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
+            if (s->SeedVerifyRemaining > 0U) {
+                s->SeedVerifyRemaining--;
+            }
+            if (absSeedDiff > s->SeedVerifyThresh16_48) {
+                if (s->SeedDeviateCount == 0U || s->SeedDeviateSign == seedSign) {
+                    s->SeedDeviateCount++;
+                    s->SeedDeviateSign = seedSign;
+                }
+            }
+            if (s->SeedDeviateCount >= 2U) {
+                s->SeedVerifyPending   = 0U;
+                s->SeedVerifyRemaining = 0U;
+                s->SeedDeviateCount    = 0U;
+                s->SeedDeviateSign     = 0;
+                s->SeedRejected        = 1U;
+                NuddcPacingSnapAndRecapture(s, fb16_16, fb16_48, effectiveIirShiftK, 1U);
+                seedRejectedNow        = 1U;
+            } else if (s->SeedVerifyRemaining == 0U) {
+                s->SeedVerifyPending = 0U;
+                s->SeedDeviateCount  = 0U;
+                s->SeedDeviateSign   = 0;
+            }
+        }
+
+        if (seedRejectedNow != 0U) {
+            /* telemetry below */
+        } else if (s->CaptureRemaining > 0U) {
+            NuddcPacingCaptureStep(s, fb16_16, fb16_48, effectiveIirShiftK);
+        } else if (filterMode == NUDDC_FB_FILTER_ULTRAPURE_2) {
+            curRate16_16 = static_cast<uint32_t>((s->Rate16_48 + 0x80000000LL) >> 32);
+            if (fb16_16 >= curRate16_16) {
+                rateDev = fb16_16 - curRate16_16;
+                devSign = static_cast<int8_t>(1);
+            } else {
+                rateDev = curRate16_16 - fb16_16;
+                devSign = static_cast<int8_t>(-1);
+            }
+            if (rateDev > s->FbRecaptureThreshold16_16) {
+                if (s->ConsecutiveLargeDevCount == 0U || s->LargeDevSign == devSign) {
+                    if (s->ConsecutiveLargeDevCount < NUDDC_FB_RECAPTURE_CONSEC_LIMIT) {
+                        s->ConsecutiveLargeDevCount++;
+                    }
+                } else {
+                    s->ConsecutiveLargeDevCount = 1U;
+                }
+                s->LargeDevSign = devSign;
+            } else {
+                s->ConsecutiveLargeDevCount = 0U;
+                s->LargeDevSign             = 0;
+            }
+
+            if (s->ConsecutiveLargeDevCount >= NUDDC_FB_RECAPTURE_CONSEC_LIMIT) {
+                NuddcPacingSnapAndRecapture(s, fb16_16, fb16_48, effectiveIirShiftK, 0U);
+            } else {
+                uint32_t activeK;
+                if (s->FbHistCount >= 3U) {
+                    const uint32_t med = NuddcMedian3U32(s->FbHist16_16[0], s->FbHist16_16[1], s->FbHist16_16[2]);
+                    const uint32_t dev = (fb16_16 >= med) ? (fb16_16 - med) : (med - fb16_16);
+                    if (dev > s->FbSpikeThreshold16_16) {
+                        s->RateDot16_48 = 0LL;
+                        s->FeedbackSpikeRejectedCount++;
+                        return 0;
+                    }
+                }
+                if (effectiveIirShiftK > 0U) {
+                    s->FastMon_16_48 += NuddcRoundShift64(fb16_48 - s->FastMon_16_48, NUDDC_FB_FASTMON_SHIFT_K);
+                    const int64_t monDiff    = s->FastMon_16_48 - s->Rate16_48;
+                    const int64_t absMonDiff = (monDiff >= 0) ? monDiff : -monDiff;
+                    if (absMonDiff > s->LockEscapeThresh16_48) {
+                        s->CrystalLocked      = 0U;
+                        s->CrystalStableCount = 0U;
+                        if (absMonDiff > s->LockSnapThresh16_48) {
+                            s->Stage1_16_48 = s->FastMon_16_48;
+                        }
+                    } else if (absMonDiff <= s->LockEnterThresh16_48) {
+                        if (s->CrystalLocked == 0U) {
+                            s->CrystalStableCount++;
+                            if (s->CrystalStableCount >= NUDDC_FB_CRYSTAL_LOCK_TICKS) {
+                                s->CrystalLocked = 1U;
+                            }
+                        }
+                    } else if (s->CrystalLocked == 0U) {
+                        s->CrystalStableCount = 0U;
+                    }
+                    activeK = effectiveIirShiftK;
+                    if (s->CrystalLocked != 0U) {
+                        const uint32_t maxLockK = NuddcPacingMaxLockShiftK(s->SampleRateHz);
+                        uint32_t lockK = effectiveIirShiftK + 2U;
+                        if (lockK > maxLockK) {
+                            lockK = maxLockK;
+                        }
+                        if (lockK > activeK) {
+                            activeK = lockK;
+                        }
+                    }
+                    s->EffectiveActiveShiftK = static_cast<uint8_t>(activeK);
+                } else {
+                    s->CrystalLocked         = 0U;
+                    s->CrystalStableCount    = 0U;
+                    s->EffectiveActiveShiftK = 0U;
+                    s->FastMon_16_48         = fb16_48;
+                    activeK                  = 0U;
+                }
+                {
+                    uint32_t kStage = activeK;
+                    int64_t  pred1  = s->Stage1_16_48;
+                    int64_t  err1;
+                    int64_t  rdot   = 0LL;
+                    int64_t  pred2;
+                    if (s->CrystalLocked != 0U && activeK >= 5U) {
+                        const int64_t cap = s->MaxRateDot16_48;
+                        kStage = (activeK >= 8U) ? 7U : ((activeK >= 6U) ? 6U : activeK);
+                        pred1 += s->RateDot16_48;
+                        err1   = fb16_48 - pred1;
+                        rdot   = s->RateDot16_48 + NuddcRoundShift64(err1, (kStage << 1) + 2U);
+                        if (rdot > cap) {
+                            rdot = cap;
+                        } else if (rdot < -cap) {
+                            rdot = -cap;
+                        }
+                    } else {
+                        err1 = fb16_48 - pred1;
+                    }
+                    s->RateDot16_48 = rdot;
+                    s->Stage1_16_48 = pred1 + NuddcRoundShift64(err1, kStage);
+                    pred2           = s->Rate16_48 + rdot;
+                    s->Rate16_48    = pred2 + NuddcRoundShift64(s->Stage1_16_48 - pred2, kStage);
+                    s->Rate32_32    = static_cast<uint64_t>((s->Rate16_48 + 0x8000LL) >> 16);
+                }
+            }
+        } else {
+            s->Rate16_48               += NuddcRoundShift64(fb16_48 - s->Rate16_48, effectiveIirShiftK);
+            s->Stage1_16_48             = s->Rate16_48;
+            s->RateDot16_48             = 0LL;
+            s->FastMon_16_48            = s->Rate16_48;
+            s->Rate32_32                = static_cast<uint64_t>((s->Rate16_48 + 0x8000LL) >> 16);
+            s->ConsecutiveLargeDevCount = 0U;
+            s->LargeDevSign             = 0;
+            s->CrystalLocked            = 0U;
+            s->CrystalStableCount       = 0U;
+            s->EffectiveActiveShiftK    = static_cast<uint8_t>(effectiveIirShiftK);
+        }
+
+        if (s->HasLastFeedback != 0U) {
+            const uint32_t delta = (fb16_16 >= s->FbLast16_16)
+                                 ? (fb16_16 - s->FbLast16_16)
+                                 : (s->FbLast16_16 - fb16_16);
+            if (delta > s->FbJitterMaxDelta16_16) {
+                s->FbJitterMaxDelta16_16 = delta;
+            }
+        }
+        if (fb16_16 < s->FbMin16_16) {
+            s->FbMin16_16 = fb16_16;
+        }
+        if (fb16_16 > s->FbMax16_16) {
+            s->FbMax16_16 = fb16_16;
+        }
+        s->FbLast16_16   = fb16_16;
+        s->HasLastFeedback = 1U;
+        s->FeedbackValidCount++;
+        return 1;
+    };
+
+    auto stepAndCheck = [&](NUDDC_PACING_STATE& dut,
+                            NUDDC_PACING_STATE& ref,
+                            uint32_t fb,
+                            uint32_t k,
+                            uint32_t mode) {
+        const int rcDut = NuddcPacingUpdateFeedbackEx(&dut, fb, k, mode);
+        const int rcRef = refUpdate(&ref, fb, k, mode);
+        NUDDC_EXPECT_EQ(rcDut, rcRef);
+        NUDDC_EXPECT_EQ(std::memcmp(&dut, &ref, sizeof(NUDDC_PACING_STATE)), 0);
+        return rcDut;
+    };
+
+    /* 0. NULL pointer guard */
+    NUDDC_EXPECT_EQ(NuddcPacingUpdateFeedbackEx(nullptr, 0x00060000U, 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 0);
+
+    /* 1. SeedVerifyPending accept + fallthrough to ULTRAPURE_2 (Hampel/FastMon) vs LEGACY_1ST */
+    for (uint32_t mode : { static_cast<uint32_t>(NUDDC_FB_FILTER_ULTRAPURE_2),
+                           static_cast<uint32_t>(NUDDC_FB_FILTER_LEGACY_1ST) }) {
+        NUDDC_PACING_STATE dut{}, ref{};
+        NuddcPacingInit(&dut, 48000U, 776U, 4U);
+        const int64_t seed48 = static_cast<int64_t>(static_cast<uint64_t>(RateWithPpm16_16(48000U, +10.0)) << 32);
+        NuddcPacingSeedFromCachedRate(&dut, seed48);
+        ref = dut;
+
+        /* Outlier during SeedVerifyPending MUST be rejected cleanly */
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, RateWithPpm16_16(48000U, +6000.0), 6U, mode), 0);
+        /* 2 clean samples: SeedVerifyPending runs AND falls through into mode filtering */
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, RateWithPpm16_16(48000U, +15.0), 6U, mode), 1);
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, RateWithPpm16_16(48000U, +12.0), 6U, mode), 1);
+        NUDDC_EXPECT_EQ(dut.SeedVerifyPending, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(dut.SeedRejected, static_cast<uint8_t>(0U));
+        /* Confirm UltraPure actually updated FastMon on those fallthrough samples */
+        if (mode == NUDDC_FB_FILTER_ULTRAPURE_2) {
+            NUDDC_EXPECT_NE(dut.Rate16_48, seed48);
+        }
+    }
+
+    /* 2. SeedVerifyPending stale rejection (2x same-sign >45ppm) + opposite-sign non-reject */
+    {
+        NUDDC_PACING_STATE dut{}, ref{};
+        NuddcPacingInit(&dut, 44100U, 776U, 4U);
+        const int64_t seed48 = static_cast<int64_t>(static_cast<uint64_t>(RateWithPpm16_16(44100U, 0.0)) << 32);
+        NuddcPacingSeedFromCachedRate(&dut, seed48);
+        ref = dut;
+
+        /* Opposite-sign >45ppm does NOT reject seed (falls through!) */
+        stepAndCheck(dut, ref, RateWithPpm16_16(44100U, +80.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        stepAndCheck(dut, ref, RateWithPpm16_16(44100U, -80.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        NUDDC_EXPECT_EQ(dut.SeedRejected, static_cast<uint8_t>(0U));
+
+        /* Same-sign 2x >45ppm DOES reject seed and re-arms Capture */
+        NuddcPacingInit(&dut, 44100U, 776U, 4U);
+        NuddcPacingSeedFromCachedRate(&dut, seed48);
+        ref = dut;
+        stepAndCheck(dut, ref, RateWithPpm16_16(44100U, +90.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        stepAndCheck(dut, ref, RateWithPpm16_16(44100U, +95.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        NUDDC_EXPECT_EQ(dut.SeedRejected, static_cast<uint8_t>(1U));
+        NUDDC_EXPECT_EQ(dut.CaptureRemaining, 3U);
+        /* Finish capture + outlier + glitch */
+        stepAndCheck(dut, ref, RateWithPpm16_16(44100U, +400.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        stepAndCheck(dut, ref, RateWithPpm16_16(44100U, +92.0),  6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        stepAndCheck(dut, ref, RateWithPpm16_16(44100U, +93.0),  6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        NUDDC_EXPECT_EQ(dut.CaptureRemaining, 0U);
+    }
+
+    /* 3. Full steady-state + LargeDev (streak 1/2 Hampel reject, recovery, bipolar, streak 3 recapture)
+     *    + Crystal Lock enter/Type-2 ramp/escape/snap + raw bypass k=0 + live LEGACY_1ST switch */
+    {
+        NUDDC_PACING_STATE dut{}, ref{};
+        NuddcPacingInit(&dut, 192000U, 776U, 3U);
+        ref = dut;
+
+        QuantizedFbGen gen(192000U, +5.0);
+        /* Capture + settle into Crystal Lock + Type-2 active */
+        for (uint32_t i = 0U; i < 3U + NUDDC_FB_CRYSTAL_LOCK_TICKS + 32U; ++i) {
+            stepAndCheck(dut, ref, gen.Next(), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        }
+        NUDDC_EXPECT_EQ(dut.CrystalLocked, static_cast<uint8_t>(1U));
+
+        /* Steady-state outliers (low & high) + k > NUDDC_MAX_IIR_SHIFT_K */
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, dut.FbMinValid16_16 - 1U, 15U, NUDDC_FB_FILTER_ULTRAPURE_2), 0);
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, dut.FbMaxValid16_16 + 1U, 15U, NUDDC_FB_FILTER_ULTRAPURE_2), 0);
+
+        /* LargeDev streak 1 -> Hampel rejects, then recovery sample resets ConsecutiveLargeDevCount to 0 */
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, RateWithPpm16_16(192000U, +400.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 0);
+        NUDDC_EXPECT_EQ(dut.ConsecutiveLargeDevCount, static_cast<uint8_t>(1U));
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, gen.Next(), 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 1);
+        NUDDC_EXPECT_EQ(dut.ConsecutiveLargeDevCount, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(dut.LargeDevSign, static_cast<int8_t>(0));
+
+        /* Bipolar LargeDev (+400, -400, +400) NEVER triggers recapture */
+        stepAndCheck(dut, ref, RateWithPpm16_16(192000U, +400.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        stepAndCheck(dut, ref, RateWithPpm16_16(192000U, -400.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        stepAndCheck(dut, ref, RateWithPpm16_16(192000U, +400.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        NUDDC_EXPECT_EQ(dut.CaptureRemaining, 0U);
+        NUDDC_EXPECT_EQ(dut.ConsecutiveLargeDevCount, static_cast<uint8_t>(1U));
+
+        /* Live switch to LEGACY_1ST while ConsecutiveLargeDevCount==1 resets streak cleanly */
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, gen.Next(), 4U, NUDDC_FB_FILTER_LEGACY_1ST), 1);
+        NUDDC_EXPECT_EQ(dut.ConsecutiveLargeDevCount, static_cast<uint8_t>(0U));
+        NUDDC_EXPECT_EQ(dut.CrystalLocked, static_cast<uint8_t>(0U));
+
+        /* Back to ULTRAPURE_2: raw bypass k=0, then FastMon escape (>25ppm) & Stage1 snap (>60ppm) */
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, gen.Next(), 0U, NUDDC_FB_FILTER_ULTRAPURE_2), 1);
+        for (uint32_t i = 0U; i < NUDDC_FB_CRYSTAL_LOCK_TICKS + 8U; ++i) {
+            stepAndCheck(dut, ref, gen.Next(), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        }
+        NUDDC_EXPECT_EQ(dut.CrystalLocked, static_cast<uint8_t>(1U));
+        /* Gentle +40 ppm drift -> unlock without snap; then +120 ppm -> snap Stage1 = FastMon */
+        for (uint32_t i = 0U; i < 40U; ++i) {
+            stepAndCheck(dut, ref, RateWithPpm16_16(192000U, +45.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        }
+        for (uint32_t i = 0U; i < 20U; ++i) {
+            stepAndCheck(dut, ref, RateWithPpm16_16(192000U, +130.0), 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        }
+
+        /* 3x same-sign >244 ppm triggers Auto-Recapture */
+        const uint32_t stepClock = RateWithPpm16_16(192000U, +600.0);
+        stepAndCheck(dut, ref, stepClock, 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        stepAndCheck(dut, ref, stepClock, 6U, NUDDC_FB_FILTER_ULTRAPURE_2);
+        NUDDC_EXPECT_EQ(stepAndCheck(dut, ref, stepClock, 6U, NUDDC_FB_FILTER_ULTRAPURE_2), 1);
+        NUDDC_EXPECT_EQ(dut.CaptureRemaining, 2U);
+    }
 }
 
 NUDDC_TEST_MAIN("test_pacing")

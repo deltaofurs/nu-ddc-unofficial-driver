@@ -1749,4 +1749,189 @@ NUDDC_TEST(C_R4_3_ExtFlagsStatusPriorityAndBoolToggleTable) {
     }
 }
 
+NUDDC_TEST(Stage5_CU_T1_2_CustomExpectedDpcCoreCollisionDiag) {
+    auto isPureAscii = [](const std::string& s) -> bool {
+        for (unsigned char c : s) {
+            if (c < 0x20U || c > 0x7EU) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    /* 0. Generic xHCI single-CPU IRQ affinity mask resolution (Intel/AMD/ASMedia/Renesas) */
+    {
+        uint32_t cpuIdx = 99U;
+        NUDDC_EXPECT_FALSE(TryResolvePinnedSingleCpuFromMask(0ULL, cpuIdx));
+        NUDDC_EXPECT_FALSE(TryResolvePinnedSingleCpuFromMask(0x3ULL, cpuIdx));
+        NUDDC_EXPECT_FALSE(TryResolvePinnedSingleCpuFromMask(0xFFULL, cpuIdx));
+        NUDDC_EXPECT_TRUE(TryResolvePinnedSingleCpuFromMask(1ULL << 0, cpuIdx));
+        NUDDC_EXPECT_EQ(cpuIdx, 0U);
+        NUDDC_EXPECT_TRUE(TryResolvePinnedSingleCpuFromMask(1ULL << 1, cpuIdx));
+        NUDDC_EXPECT_EQ(cpuIdx, 1U);
+        NUDDC_EXPECT_TRUE(TryResolvePinnedSingleCpuFromMask(1ULL << 3, cpuIdx));
+        NUDDC_EXPECT_EQ(cpuIdx, 3U);
+        NUDDC_EXPECT_TRUE(TryResolvePinnedSingleCpuFromMask(1ULL << 63, cpuIdx));
+        NUDDC_EXPECT_EQ(cpuIdx, 63U);
+    }
+
+    /* 1. ClassifyLiveAsioCpuDiag with default (expectedDpcCore=1) and custom (expectedDpcCore=3) */
+    {
+        /* Custom DPC #3: live auto-follow onto #3 MUST WARN (not Info!) */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 3U, 2U, 3U), AsioCpuDiagSeverity::Warn);
+        /* Custom DPC #3: active == target == DPC #3 MUST STILL WARN (Trap 2A priority!) */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 3U, 3U, 3U), AsioCpuDiagSeverity::Warn);
+        /* OS CPU #0: active == target == 0 MUST STILL WARN even with custom DPC #3 */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, 0U, 3U), AsioCpuDiagSeverity::Warn);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, 2U, 3U), AsioCpuDiagSeverity::Warn);
+        /* Invalid CPU (>= 64) MUST WARN */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 64U, 2U, 3U), AsioCpuDiagSeverity::Warn);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0xFFFFFFFFU, 2U, 3U), AsioCpuDiagSeverity::Warn);
+        /* Separated custom layout (DPC #3 + live ASIO #2 == target #2) -> Ok */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 2U, 2U, 3U), AsioCpuDiagSeverity::Ok);
+        /* Swapped custom layout (DPC #3 + live ASIO #1): exact target -> Ok, auto-follow -> Info */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 1U, 1U, 3U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 1U, 2U, 3U), AsioCpuDiagSeverity::Info);
+        /* 2-bit split (DPC #1 + live ASIO #3, target #2) -> Info */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 3U, 2U, 1U), AsioCpuDiagSeverity::Info);
+        /* Public edition default target=auto (NUDDC_CPU_UNCHANGED): separated -> Ok, collision -> Warn */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 4U, NUDDC_CPU_UNCHANGED, 3U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 3U, NUDDC_CPU_UNCHANGED, 3U), AsioCpuDiagSeverity::Warn);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, NUDDC_CPU_UNCHANGED, 3U), AsioCpuDiagSeverity::Warn);
+        /* Idle / non-owner -> Ok even if activeCpu == expectedDpcCore */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(false, true, 3U, 2U, 3U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, false, 3U, 2U, 3U), AsioCpuDiagSeverity::Ok);
+    }
+
+    /* 2. EvaluateCpuTopologyDiag with custom expectedDpcCore=3 across hybrid, CLI 0xFF0, uniform8, uniform2 */
+    CpuTopologySnapshot hybridUnparked{};
+    hybridUnparked.cpuSetQueryOk    = true;
+    hybridUnparked.cacheQueryOk     = true;
+    hybridUnparked.affinityOk       = true;
+    hybridUnparked.isHybrid         = true;
+    hybridUnparked.logicalCpuCount  = 12U;
+    hybridUnparked.pCoreMask        = 0x00FULL; /* CPUs 0..3 all unparked P-Cores */
+    hybridUnparked.eCoreMask        = 0xFF0ULL;
+    hybridUnparked.parkedMask       = 0x000ULL;
+    hybridUnparked.procAffinityMask = 0xFFFULL;
+    hybridUnparked.sysAffinityMask  = 0xFFFULL;
+
+    /* 2a. Live ASIO worker auto-following onto custom DPC #3 MUST WARN (TargetCollidesOsOrXhci) */
+    {
+        const CpuTopologyDiagResult r = EvaluateCpuTopologyDiag(hybridUnparked, 2U, true, 3U, false, 3U);
+        NUDDC_EXPECT_EQ(r.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(r.isWarn);
+        NUDDC_EXPECT_FALSE(r.isInfo);
+        NUDDC_EXPECT_TRUE(isPureAscii(r.summary));
+        NUDDC_EXPECT_TRUE(r.summary.find("CPU #3") != std::string::npos);
+        NUDDC_EXPECT_TRUE(r.summary.find("DPC core #3") != std::string::npos);
+    }
+
+    /* 2b. Live ASIO worker colliding with custom DPC #3 MUST STILL WARN even under CLI ProcMask=0xFF0! */
+    {
+        CpuTopologySnapshot cliInherited = hybridUnparked;
+        cliInherited.procAffinityMask    = 0xFF0ULL;
+
+        const CpuTopologyDiagResult rCol = EvaluateCpuTopologyDiag(cliInherited, 2U, true, 3U, false, 3U);
+        NUDDC_EXPECT_EQ(rCol.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(rCol.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(rCol.summary));
+
+        /* Live ASIO worker on OS CPU #0 under CLI ProcMask=0xFF0 MUST STILL WARN */
+        const CpuTopologyDiagResult rZero = EvaluateCpuTopologyDiag(cliInherited, 2U, true, 0U, false, 3U);
+        NUDDC_EXPECT_EQ(rZero.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(rZero.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(rZero.summary));
+        NUDDC_EXPECT_TRUE(rZero.summary.find("CPU #0") != std::string::npos);
+
+        /* Clean separated target #2 + live #2 under CLI ProcMask=0xFF0 preserves [INFO] CliShellMaskExcluded */
+        const CpuTopologyDiagResult rClean = EvaluateCpuTopologyDiag(cliInherited, 2U, true, 2U, false, 3U);
+        NUDDC_EXPECT_EQ(rClean.status, CpuTopologyDiagStatus::CliShellMaskExcluded);
+        NUDDC_EXPECT_FALSE(rClean.isWarn);
+        NUDDC_EXPECT_TRUE(rClean.isInfo);
+        NUDDC_EXPECT_TRUE(isPureAscii(rClean.summary));
+    }
+
+    /* 2c. Target ASIO CPU configured to custom DPC #3 -> TargetCollidesOsOrXhci WARN */
+    {
+        const CpuTopologyDiagResult r = EvaluateCpuTopologyDiag(hybridUnparked, 3U, false, 0U, false, 3U);
+        NUDDC_EXPECT_EQ(r.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(r.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(r.summary));
+        NUDDC_EXPECT_TRUE(r.summary.find("#0/#3") != std::string::npos);
+    }
+
+    /* 2d. Separated custom DPC #3 + ASIO #2 -> Healthy */
+    {
+        const CpuTopologyDiagResult r = EvaluateCpuTopologyDiag(hybridUnparked, 2U, true, 2U, false, 3U);
+        NUDDC_EXPECT_EQ(r.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_FALSE(r.isWarn);
+        NUDDC_EXPECT_FALSE(r.isInfo);
+    }
+
+    /* 2e. Swapped custom DPC #3 + ASIO #1 (target #1 and live #1) -> Healthy */
+    {
+        const CpuTopologyDiagResult r = EvaluateCpuTopologyDiag(hybridUnparked, 1U, true, 1U, false, 3U);
+        NUDDC_EXPECT_EQ(r.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_FALSE(r.isWarn);
+        NUDDC_EXPECT_FALSE(r.isInfo);
+    }
+
+    /* 2f. 2-bit split (DPC #1 + target #2 + live unparked P-Core #3) -> Healthy */
+    {
+        const CpuTopologyDiagResult r = EvaluateCpuTopologyDiag(hybridUnparked, 2U, true, 3U, false, 1U);
+        NUDDC_EXPECT_EQ(r.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_FALSE(r.isWarn);
+        NUDDC_EXPECT_FALSE(r.isInfo);
+    }
+
+    /* 2g. Uniform 8-CPU system with custom DPC #3 */
+    {
+        CpuTopologySnapshot uniform8{};
+        uniform8.cpuSetQueryOk    = true;
+        uniform8.affinityOk       = true;
+        uniform8.isHybrid         = false;
+        uniform8.logicalCpuCount  = 8U;
+        uniform8.pCoreMask        = 0xFFULL;
+        uniform8.procAffinityMask = 0xFFULL;
+        uniform8.sysAffinityMask  = 0xFFULL;
+
+        const CpuTopologyDiagResult rWarn = EvaluateCpuTopologyDiag(uniform8, 2U, true, 3U, false, 3U);
+        NUDDC_EXPECT_EQ(rWarn.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(rWarn.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(rWarn.summary));
+
+        const CpuTopologyDiagResult rOk = EvaluateCpuTopologyDiag(uniform8, 2U, true, 2U, false, 3U);
+        NUDDC_EXPECT_EQ(rOk.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_FALSE(rOk.isWarn);
+
+        /* Generic public edition default target=auto (NUDDC_CPU_UNCHANGED): idle Healthy, live DPC collision WARN */
+        const CpuTopologyDiagResult rAutoIdle = EvaluateCpuTopologyDiag(uniform8, NUDDC_CPU_UNCHANGED, false, 0U, false, 3U);
+        NUDDC_EXPECT_EQ(rAutoIdle.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_FALSE(rAutoIdle.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(rAutoIdle.summary));
+
+        const CpuTopologyDiagResult rAutoCol = EvaluateCpuTopologyDiag(uniform8, NUDDC_CPU_UNCHANGED, true, 3U, false, 3U);
+        NUDDC_EXPECT_EQ(rAutoCol.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(rAutoCol.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(rAutoCol.summary));
+    }
+
+    /* 2h. 2-CPU uniform system MUST NEVER false-warn on live CPU #1 (logicalCpuCount < 3) */
+    {
+        CpuTopologySnapshot uniform2{};
+        uniform2.cpuSetQueryOk    = true;
+        uniform2.affinityOk       = true;
+        uniform2.isHybrid         = false;
+        uniform2.logicalCpuCount  = 2U;
+        uniform2.pCoreMask        = 0x3ULL;
+        uniform2.procAffinityMask = 0x3ULL;
+        uniform2.sysAffinityMask  = 0x3ULL;
+
+        const CpuTopologyDiagResult r = EvaluateCpuTopologyDiag(uniform2, 1U, true, 1U, false, 1U);
+        NUDDC_EXPECT_EQ(r.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_FALSE(r.isWarn);
+    }
+}
+
 NUDDC_TEST_MAIN("test_ctl_core")

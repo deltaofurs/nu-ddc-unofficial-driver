@@ -300,7 +300,7 @@ NuddcEvtDeviceAdd(
     NuddcKernelTuningInitDefaults(&hot->Engine.ActiveTuning, 44100U);
     hot->Engine.RequestedPrerollMs      = hot->Engine.ActiveTuning.RateChangePrerollMs;
     NuddcStreamLoadPersistedTuning(devCtx);
-    hot->Engine.EffectiveTelemFull      = (hot->Engine.ActiveTuning.TelemetryMode == NUDDC_TELEM_FULL) ? 1U : 0U;
+    NuddcRefreshEngineDerivedFlagsLocked(&hot->Engine);
     hot->Engine.ActiveRateSlot          = -1;
     hot->Engine.LastOutEndedWithSilence = 1U;
     hot->Engine.ShmUrbMetaDirty         = 1U;
@@ -691,12 +691,48 @@ NuddcEvtDeviceD0Exit(
 }
 
 /*
+ * TA-T1-2: Shared non-paged async ERROR passive teardown helper (cold .text, 0 B PAGE,
+ * 0 B Hot-6). Caller MUST hold DevCtx->ControlLock.
+ * Drains stale async ERROR (preserving MarkErrorState=TRUE for the faulted owner while
+ * releasing ActiveStreamOwner -> NONE, pools, Alt 0, and PowerRequest), then returns
+ * TRUE iff HardwarePresent != 0 && DeviceInD0 != 0 AFTER teardown.
+ */
+_Use_decl_annotations_
+__declspec(noinline) BOOLEAN
+NuddcCleanupAsyncErrorIfStaleLocked(
+    PNUDDC_DEVICE_CONTEXT DevCtx
+)
+{
+    if (DevCtx == NULL) {
+        return FALSE;
+    }
+
+    if (DevCtx->Hot != NULL) {
+        BOOLEAN hwPresent   = (ReadAcquire(&DevCtx->HardwarePresent) != 0) ? TRUE : FALSE;
+        BOOLEAN devInD0     = (ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
+        BOOLEAN canTalkToHw = (hwPresent && devInD0) ? TRUE : FALSE;
+
+        if (NuddcShouldRunErrorCleanupTeardown(
+                (int32_t)ReadAcquire(&DevCtx->StreamState),
+                (int32_t)ReadAcquire(&DevCtx->ActiveStreamOwner),
+                DevCtx->Hot->Engine.RunningBiasActive,
+                DevCtx->SystemPowerRequestActive ? 1U : 0U,
+                hwPresent ? 1U : 0U,
+                devInD0 ? 1U : 0U,
+                DevCtx->CurrentAsAltSetting) != 0) {
+            NuddcStreamStopAndDrain(DevCtx, canTalkToHw, TRUE, FALSE, FALSE);
+            NUDDC_LOG_INFO("Async ERROR passive teardown complete (canTalkToHw=%u)",
+                (unsigned)canTalkToHw);
+        }
+    }
+
+    return (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
+            ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
+}
+
+/*
  * Non-paged async DPC ERROR cleanup workitem callback (PASSIVE_LEVEL, 0 B PAGE, 0 B Hot-6):
- * KA-2: performs full passive teardown (URB purge/drain, pool release, PowerRequest clear,
- * IF 1 Alt 0 return, ActiveStreamOwner -> NONE, idle tuning restore) if an async DPC faulted
- * the stream into NUDDC_STATE_ERROR and the client stays open/hung.
- * Strictly idempotent under ControlLock (0 Stop+Restart race; lock order ControlLock -> SpinLock,
- * never acquires PersistLock).
+ * KA-2: delegates to NuddcCleanupAsyncErrorIfStaleLocked under ControlLock.
  */
 _Use_decl_annotations_
 VOID
@@ -716,24 +752,7 @@ NuddcEvtErrorCleanupWorkItem(
     }
 
     NuddcAcquireControlLock(devCtx);
-    if (devCtx->Hot != NULL) {
-        BOOLEAN hwPresent   = (ReadAcquire(&devCtx->HardwarePresent) != 0) ? TRUE : FALSE;
-        BOOLEAN devInD0     = (ReadAcquire(&devCtx->DeviceInD0) != 0) ? TRUE : FALSE;
-        BOOLEAN canTalkToHw = (hwPresent && devInD0) ? TRUE : FALSE;
-
-        if (NuddcShouldRunErrorCleanupTeardown(
-                (int32_t)ReadAcquire(&devCtx->StreamState),
-                (int32_t)ReadAcquire(&devCtx->ActiveStreamOwner),
-                devCtx->Hot->Engine.RunningBiasActive,
-                devCtx->SystemPowerRequestActive ? 1U : 0U,
-                hwPresent ? 1U : 0U,
-                devInD0 ? 1U : 0U,
-                devCtx->CurrentAsAltSetting) != 0) {
-            NuddcStreamStopAndDrain(devCtx, canTalkToHw, TRUE, FALSE, FALSE);
-            NUDDC_LOG_INFO("Async ERROR workitem completed full passive teardown (canTalkToHw=%u)",
-                (unsigned)canTalkToHw);
-        }
-    }
+    (void)NuddcCleanupAsyncErrorIfStaleLocked(devCtx);
     NuddcReleaseControlLock(devCtx);
 }
 

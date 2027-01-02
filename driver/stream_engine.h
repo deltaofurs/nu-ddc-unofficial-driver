@@ -122,6 +122,11 @@ typedef struct _NUDDC_LIVE_TUNING_SNAPSHOT {
 } NUDDC_LIVE_TUNING_SNAPSHOT;
 
 /* Shared non-paged SpinLock snapshot/commit helpers (eliminates per-TU duplicates from .text) */
+void
+NuddcRefreshEngineDerivedFlagsLocked(
+    _Inout_ PNUDDC_STREAM_ENGINE Eng
+);
+
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void
 NuddcStreamLiveTuningSnapshotLocked(

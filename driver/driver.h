@@ -276,7 +276,7 @@ typedef struct _NUDDC_STREAM_ENGINE {
     uint8_t             FbContigConsecEmptyWin;  /* 420: Consecutive empty 16 ms windows in Contiguous FB */
     uint8_t             DrainingPostroll;        /* 421: 1 while clean STOP/PAUSE zero-tail post-roll runs */
     uint8_t             PostrollUrbsRemaining;   /* 422: Remaining post-roll URBs to submit (16-24 ms) */
-    uint8_t             PostrollUrbMs;           /* 423: R5-K2: Latched stop-fade URB ms */
+    uint8_t             EffectiveOutPoolIdx;     /* 423: CL6 steady-state RO: cached OUT poolIdx [0..4] (TA-T2-3) */
     uint32_t            ActiveOutCount;          /* 424..427 */
     uint32_t            FbWindowMsAccum;         /* 428..431: Contiguous FB 16ms deduplication accumulator */
     uint32_t            FbWindowLastValid16_16;  /* 432..435: Last valid 4B FB pkt in current 16ms window */
@@ -318,7 +318,8 @@ typedef struct _NUDDC_STREAM_ENGINE {
     uint8_t             PoolMaxFbUrbMs;          /* 523: Max FB URB ms supported by active pool (4..16) */
     int8_t              ActiveRateSlot;          /* 524: Cached NuddcPacingSampleRateToSlot(SampleRateHz) */
     uint8_t             EffectiveTelemFull;      /* 525: 1 when TelemetryMode==FULL or TelemetryLease>0 */
-    uint8_t             ReservedHotRoPad[2];     /* 526..527 */
+    uint8_t             PostrollUrbMs;           /* 526: R5-K2: Latched stop-fade URB ms (STOP-only) */
+    uint8_t             ReservedHotRoPad;        /* 527: Alignment pad */
 
     /* --- Cold / synchronization / diagnostic region (64B guard prevents false sharing) --- */
     uint8_t             HotColdCacheGuard[64];
@@ -348,6 +349,8 @@ typedef struct _NUDDC_STREAM_ENGINE {
 /* Compile-time verification of C6 dirty cache-line compaction & per-session zero span [TotalFramesSent..PrerollFramesRemaining) */
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, SubmittedFrameIndex) == 312);
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent)     == 352);
+C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, EffectiveOutPoolIdx) == 423);
+C_ASSERT(NUDDC_URB_SIZE_VARIANTS == NUDDC_OUT_URB_POOL_VARIANTS);
 C_ASSERT(FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining) == 476);
 C_ASSERT((FIELD_OFFSET(NUDDC_STREAM_ENGINE, PrerollFramesRemaining) - FIELD_OFFSET(NUDDC_STREAM_ENGINE, TotalFramesSent)) == 124);
 /* Cross-START persistent fields MUST stay strictly outside [TotalFramesSent..PrerollFramesRemaining) */
@@ -568,12 +571,31 @@ NuddcKsPublishPosSnapLocked(
     _In_ BOOLEAN IsRunning
 );
 
+/* TA-T1-4: 5-field dynamic PosSnap seqlock publish in .text$04wasapi1 (RUNNING steady state) */
+_IRQL_requires_(DISPATCH_LEVEL)
+void
+NuddcKsPublishPosSnapDynamicLocked(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+);
+
 /* Publish live ActiveTuning fields to mapped ASIO SHM Consumer header under SpinLock */
 _IRQL_requires_(DISPATCH_LEVEL)
 void
 NuddcPublishTuningToShmLocked(
     _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
     _In_ BOOLEAN IncludeAsioCpu
+);
+
+/*
+ * TA-T1-2: Shared non-paged PASSIVE_LEVEL async ERROR cleanup helper
+ * (cold .text, 0 B PAGE, 0 B Hot-6). Caller MUST hold DevCtx->ControlLock.
+ * Runs idempotent teardown (MarkErrorState=TRUE) if StreamState==ERROR still holds resources,
+ * then returns TRUE iff HardwarePresent != 0 && DeviceInD0 != 0 after teardown.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN
+NuddcCleanupAsyncErrorIfStaleLocked(
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
 );
 
 /*

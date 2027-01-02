@@ -296,6 +296,62 @@ TuningClampsDiagResult ClassifyTuningClampsDiag(uint32_t streamOwner,
                                                 uint32_t sampleRateHz,
                                                 const NUDDC_TUNING_PARAMS& tuning);
 
+/* CU-T1-2: Live ASIO CPU & OS4-1 CPU topology diagnostics with dynamic generic xHCI DPC core. */
+enum class AsioCpuDiagSeverity {
+    Ok,
+    Info,
+    Warn
+};
+
+AsioCpuDiagSeverity ClassifyLiveAsioCpuDiag(bool streamRunning,
+                                            bool activeOwner,
+                                            uint32_t activeCpu,
+                                            uint32_t targetCpu,
+                                            uint32_t expectedDpcCore = 1U) noexcept;
+
+bool TryResolvePinnedSingleCpuFromMask(uint64_t affinityMask,
+                                       uint32_t& outCpuIndex) noexcept;
+
+struct CpuTopologySnapshot {
+    bool                  cpuSetQueryOk    = false;
+    bool                  cacheQueryOk     = false;
+    bool                  affinityOk       = false;
+    bool                  isHybrid         = false;
+    uint32_t              logicalCpuCount  = 0U;   /* Group 0 logical CPU count */
+    uint64_t              pCoreMask        = 0ULL; /* Highest EfficiencyClass CPUs (or all CPUs if uniform) */
+    uint64_t              eCoreMask        = 0ULL; /* Lower EfficiencyClass CPUs (0 if uniform) */
+    uint64_t              parkedMask       = 0ULL; /* Group 0 CPUs with CpuSet.Parked == 1 */
+    uint64_t              procAffinityMask = 0ULL; /* GetProcessAffinityMask process mask */
+    uint64_t              sysAffinityMask  = 0ULL; /* GetProcessAffinityMask system mask */
+    std::vector<uint64_t> eCoreL2Clusters;         /* Sorted unique Group 0 L2 masks overlapping eCoreMask */
+    uint32_t              totalL2Clusters  = 0U;   /* Count of unique Group 0 L2 cache masks */
+};
+
+enum class CpuTopologyDiagStatus {
+    Healthy,
+    CliShellMaskExcluded,
+    TargetExcludedByProcMask,
+    TargetUnavailableInSystem,
+    TargetParked,
+    TargetOnECore,
+    TargetCollidesOsOrXhci
+};
+
+struct CpuTopologyDiagResult {
+    CpuTopologyDiagStatus status = CpuTopologyDiagStatus::Healthy;
+    bool                  isWarn = false;
+    bool                  isInfo = false;
+    std::string           summary;
+};
+
+CpuTopologySnapshot QueryCpuTopologySnapshot();
+CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
+                                              uint32_t targetAsioCpu,
+                                              bool hasLiveAsioCpu = false,
+                                              uint32_t liveAsioCpu = 0U,
+                                              bool procMaskIsAsioHost = false,
+                                              uint32_t expectedDpcCore = 1U);
+
 /* [S-1 / RT6-1] QueryDosDeviceW zero-DLL discovery & CfgMgr32 Multi-SZ safety helpers. */
 inline constexpr ULONG    kCmMaxListChars   = 1048576UL; /* 1M UTF-16 code units = 2 MiB */
 inline constexpr uint32_t kCmListMaxRetries = 4U;

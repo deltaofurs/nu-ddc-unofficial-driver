@@ -275,7 +275,7 @@ NuddcHandleSetFormat(
         status = STATUS_ACCESS_DENIED;
         goto Exit;
     }
-    if (ReadAcquire(&DevCtx->HardwarePresent) == 0 || ReadAcquire(&DevCtx->DeviceInD0) == 0) {
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(DevCtx)) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
     }
@@ -383,7 +383,7 @@ NuddcHandleStart(
         goto Exit;
     }
 
-    if (ReadAcquire(&DevCtx->HardwarePresent) == 0 || ReadAcquire(&DevCtx->DeviceInD0) == 0) {
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(DevCtx)) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
     }
