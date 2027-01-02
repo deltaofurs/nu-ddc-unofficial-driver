@@ -2298,16 +2298,61 @@ void PutCpuMaskHex(StrBuf& sb, uint64_t mask, uint32_t logicalCpuCount) noexcept
 }
 
 void PutCpuIndexList(StrBuf& sb, uint64_t mask) noexcept {
-    bool first = true;
-    for (uint32_t i = 0U; i < 64U; ++i) {
-        if ((mask & (1ULL << i)) != 0ULL) {
-            if (!first) {
-                sb.PutStr(", ");
-            }
-            sb.PutChar('#').PutU32(i);
-            first = false;
+    bool     first = true;
+    uint32_t i     = 0U;
+    while (i < 64U) {
+        if ((mask & (1ULL << i)) == 0ULL) {
+            ++i;
+            continue;
+        }
+        const uint32_t runStart = i;
+        while ((i + 1U) < 64U && (mask & (1ULL << (i + 1U))) != 0ULL) {
+            ++i;
+        }
+        const uint32_t runEnd = i;
+        if (!first) {
+            sb.PutStr(", ");
+        }
+        sb.PutChar('#').PutU32(runStart);
+        if (runEnd > runStart) {
+            sb.PutStr("-#").PutU32(runEnd);
+        }
+        first = false;
+        ++i;
+    }
+}
+
+uint32_t SelectPreferredAsioCpu(const CpuTopologySnapshot& topo,
+                                uint32_t expectedDpcCore) noexcept {
+    uint64_t pool = (topo.pCoreMask != 0ULL)
+                        ? topo.pCoreMask
+                        : ((topo.affinityOk && topo.sysAffinityMask != 0ULL) ? topo.sysAffinityMask : 0ULL);
+    if (topo.affinityOk && topo.sysAffinityMask != 0ULL) {
+        pool &= topo.sysAffinityMask;
+    }
+    if (topo.logicalCpuCount > 0U && topo.logicalCpuCount < 64U) {
+        pool &= ((1ULL << topo.logicalCpuCount) - 1ULL);
+    }
+    pool &= ~topo.parkedMask;
+    pool &= ~1ULL; /* Exclude OS timer CPU #0 */
+    if (expectedDpcCore < 64U) {
+        pool &= ~(1ULL << expectedDpcCore);
+    }
+
+    /* Prefer lowest unparked P-Core >= #2 (avoids #0/#1 SMT sibling pair), else #1. */
+    for (uint32_t i = 2U; i < 64U; ++i) {
+        if ((pool & (1ULL << i)) != 0ULL) {
+            return i;
         }
     }
+    if ((pool & 2ULL) != 0ULL) {
+        return 1U;
+    }
+
+    constexpr uint32_t kPreferredSeparatedCpu = 2U;
+    return (expectedDpcCore == kPreferredSeparatedCpu)
+               ? ((topo.logicalCpuCount >= 4U) ? 3U : 1U)
+               : kPreferredSeparatedCpu;
 }
 
 void PutTargetCpuTag(StrBuf& sb, uint32_t targetCpu) noexcept {
@@ -2324,16 +2369,22 @@ AsioCpuDiagSeverity ClassifyLiveAsioCpuDiag(bool streamRunning,
                                             bool activeOwner,
                                             uint32_t activeCpu,
                                             uint32_t targetCpu,
-                                            uint32_t expectedDpcCore) noexcept {
+                                            uint32_t expectedDpcCore,
+                                            uint32_t logicalCpuCount) noexcept {
     if (!streamRunning || !activeOwner) {
+        return AsioCpuDiagSeverity::Ok;
+    }
+    /* Public Edition ABI sentinel: 0xFFFFFFFF = worker startup pending/unmapped (not corrupt). */
+    if (activeCpu == NUDDC_CPU_UNCHANGED) {
         return AsioCpuDiagSeverity::Ok;
     }
     if (activeCpu >= 64U) {
         return AsioCpuDiagSeverity::Warn;
     }
-    /* Trap 2A: OS #0 / xHCI DPC collision ALWAYS precedes activeCpu == targetCpu. */
-    if (activeCpu == 0U ||
-        (expectedDpcCore < 64U && activeCpu == expectedDpcCore)) {
+    /* Trap 2A: OS #0 / xHCI DPC collision ALWAYS precedes activeCpu == targetCpu,
+     * gated on >=3 logical CPUs (or unknown == 0) to match EvaluateCpuTopologyDiag. */
+    if ((logicalCpuCount == 0U || logicalCpuCount >= 3U) &&
+        (activeCpu == 0U || (expectedDpcCore < 64U && activeCpu == expectedDpcCore))) {
         return AsioCpuDiagSeverity::Warn;
     }
     if (targetCpu == NUDDC_CPU_UNCHANGED || activeCpu == targetCpu) {
@@ -2430,13 +2481,14 @@ CpuTopologySnapshot QueryCpuTopologySnapshot() {
             uint8_t maxEff   = 0x00U;
 
             size_t offset = 0U;
-            while (offset + sizeof(DWORD) <= static_cast<size_t>(retLen)) {
+            while (offset + sizeof(DWORD) * 2U <= static_cast<size_t>(retLen)) {
                 const auto* entry = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.Data() + offset);
-                if (entry->Size < sizeof(SYSTEM_CPU_SET_INFORMATION) ||
-                    offset + static_cast<size_t>(entry->Size) > static_cast<size_t>(retLen)) {
+                if (static_cast<size_t>(entry->Size) < sizeof(DWORD) * 2U ||
+                    static_cast<size_t>(entry->Size) > static_cast<size_t>(retLen) - offset) {
                     break;
                 }
                 if (entry->Type == CpuSetInformation &&
+                    static_cast<size_t>(entry->Size) >= sizeof(SYSTEM_CPU_SET_INFORMATION) &&
                     entry->CpuSet.Group == 0U &&
                     entry->CpuSet.LogicalProcessorIndex < 64U &&
                     recCount < 64U) {
@@ -2476,8 +2528,19 @@ CpuTopologySnapshot QueryCpuTopologySnapshot() {
         }
     }
 
-    if (!snap.cpuSetQueryOk && snap.affinityOk && snap.sysAffinityMask != 0ULL) {
-        snap.pCoreMask = snap.sysAffinityMask;
+    if (snap.affinityOk && snap.sysAffinityMask != 0ULL) {
+        if (!snap.cpuSetQueryOk) {
+            snap.pCoreMask = snap.sysAffinityMask;
+        }
+        if (snap.logicalCpuCount == 0U) {
+            uint32_t highestPlus1 = 0U;
+            uint64_t m            = snap.sysAffinityMask;
+            while (m != 0ULL) {
+                ++highestPlus1;
+                m >>= 1;
+            }
+            snap.logicalCpuCount = highestPlus1;
+        }
     }
 
     /* 3. Query GetLogicalProcessorInformationEx(RelationCache) for Group 0 L2 cache clusters */
@@ -2570,7 +2633,7 @@ CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
     const uint64_t liveBit           = (hasLiveAsioCpu && liveAsioCpu < 64U) ? (1ULL << liveAsioCpu) : 0ULL;
 
     /* Build concise Pure 7-bit ASCII topology descriptor */
-    StackBuf<384> topoDesc;
+    StackBuf<512> topoDesc;
     if (topo.isHybrid) {
         topoDesc.PutStr("Hybrid (P=");
         PutCpuMaskHex(topoDesc, topo.pCoreMask, topo.logicalCpuCount);
@@ -2578,11 +2641,20 @@ CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
         PutCpuMaskHex(topoDesc, topo.eCoreMask, topo.logicalCpuCount);
         if (!topo.eCoreL2Clusters.empty()) {
             topoDesc.PutStr(", E-L2=");
-            for (size_t i = 0U; i < topo.eCoreL2Clusters.size(); ++i) {
+            constexpr size_t kMaxShownClusters = 8U;
+            const size_t     shown             = (topo.eCoreL2Clusters.size() < kMaxShownClusters)
+                                                     ? topo.eCoreL2Clusters.size()
+                                                     : kMaxShownClusters;
+            for (size_t i = 0U; i < shown; ++i) {
                 if (i > 0U) {
                     topoDesc.PutChar('/');
                 }
                 PutCpuMaskHex(topoDesc, topo.eCoreL2Clusters[i], topo.logicalCpuCount);
+            }
+            if (topo.eCoreL2Clusters.size() > kMaxShownClusters) {
+                topoDesc.PutStr(" (+")
+                        .PutU64(static_cast<uint64_t>(topo.eCoreL2Clusters.size() - kMaxShownClusters))
+                        .PutStr(" more)");
             }
         }
     } else {
@@ -2602,19 +2674,31 @@ CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
     }
     topoDesc.PutChar(')');
 
-    StackBuf<640> msg;
+    StackBuf<768> msg;
     msg.PutStr("CPU Topology (OS4-1): ").PutStr(topoDesc.CStr()).PutStr(" | ");
 
-    /* 1. Explicit target ASIO CPU unavailable in system active affinity mask */
-    if (hasExplicitTarget &&
+    /* 1. Explicit target ASIO CPU out of Group 0 / logical CPU range or unavailable in SysMask */
+    const bool outOfGroup0Range =
+        hasExplicitTarget &&
+        (targetBit == 0ULL || (topo.logicalCpuCount > 0U && effTarget >= topo.logicalCpuCount));
+    const bool missingFromSysMask =
+        hasExplicitTarget &&
         topo.affinityOk &&
         topo.sysAffinityMask != 0ULL &&
-        (targetBit == 0ULL || (topo.sysAffinityMask & targetBit) == 0ULL)) {
+        (targetBit == 0ULL || (topo.sysAffinityMask & targetBit) == 0ULL);
+    if (outOfGroup0Range || missingFromSysMask) {
         res.status = CpuTopologyDiagStatus::TargetUnavailableInSystem;
         res.isWarn = true;
-        msg.PutStr("Target ASIO CPU #").PutU32(effTarget).PutStr(" is unavailable in SysMask=");
-        PutCpuMaskHex(msg, topo.sysAffinityMask, topo.logicalCpuCount);
-        msg.PutChar('!');
+        msg.PutStr("Target ASIO CPU #").PutU32(effTarget);
+        if (missingFromSysMask) {
+            msg.PutStr(" is unavailable in SysMask=");
+            PutCpuMaskHex(msg, topo.sysAffinityMask, topo.logicalCpuCount);
+            msg.PutChar('!');
+        } else if (targetBit == 0ULL) {
+            msg.PutStr(" exceeds Group 0 limit (0..63)!");
+        } else {
+            msg.PutStr(" is out of range (").PutU32(topo.logicalCpuCount).PutStr(" CPUs)!");
+        }
         res.summary = msg.ToString();
         return res;
     }
@@ -2671,7 +2755,7 @@ CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
                 } else if (expectedDpcCore < 64U) {
                     msg.PutStr("Live ASIO worker running on OS timer CPU #0 (target ");
                     PutTargetCpuTag(msg, targetAsioCpu);
-                    msg.PutStr("; collides with OS/xHCI DPC #").PutU32(expectedDpcCore).PutStr(")!");
+                    msg.PutStr("; collides with OS timer #0; xHCI DPC is #").PutU32(expectedDpcCore).PutStr(")!");
                 } else {
                     msg.PutStr("Live ASIO worker running on OS timer CPU #0 (target ");
                     PutTargetCpuTag(msg, targetAsioCpu);
@@ -2694,10 +2778,11 @@ CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
         topo.isHybrid &&
         targetBit != 0ULL &&
         (topo.eCoreMask & targetBit) != 0ULL) {
+        const uint32_t preferCpu = SelectPreferredAsioCpu(topo, expectedDpcCore);
         res.status = CpuTopologyDiagStatus::TargetOnECore;
         res.isWarn = true;
         msg.PutStr("Target ASIO CPU #").PutU32(effTarget)
-           .PutStr(" is on an E-Core (prefer unparked P-Core #2).");
+           .PutStr(" is on an E-Core (prefer unparked P-Core #").PutU32(preferCpu).PutStr(").");
         res.summary = msg.ToString();
         return res;
     }
@@ -2706,11 +2791,7 @@ CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
     if (hasExplicitTarget &&
         topo.logicalCpuCount >= 3U &&
         (effTarget == 0U || (expectedDpcCore < 64U && effTarget == expectedDpcCore))) {
-        constexpr uint32_t kPreferredSeparatedCpu = 2U;
-        const uint32_t     preferCpu =
-            (expectedDpcCore == kPreferredSeparatedCpu)
-                ? ((topo.logicalCpuCount >= 4U) ? 3U : 1U)
-                : kPreferredSeparatedCpu;
+        const uint32_t preferCpu = SelectPreferredAsioCpu(topo, expectedDpcCore);
         res.status = CpuTopologyDiagStatus::TargetCollidesOsOrXhci;
         res.isWarn = true;
         msg.PutStr("Target ASIO CPU #").PutU32(effTarget);

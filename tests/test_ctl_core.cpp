@@ -1784,9 +1784,12 @@ NUDDC_TEST(Stage5_CU_T1_2_CustomExpectedDpcCoreCollisionDiag) {
         /* OS CPU #0: active == target == 0 MUST STILL WARN even with custom DPC #3 */
         NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, 0U, 3U), AsioCpuDiagSeverity::Warn);
         NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, 2U, 3U), AsioCpuDiagSeverity::Warn);
-        /* Invalid CPU (>= 64) MUST WARN */
+        /* Public Edition ABI sentinel (NUDDC_CPU_UNCHANGED = 0xFFFFFFFFU = Worker=pending) -> Ok;
+         * corrupt CPU indices in [64, 0xFFFFFFFE] MUST STILL WARN */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, NUDDC_CPU_UNCHANGED, NUDDC_CPU_UNCHANGED, 3U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, NUDDC_CPU_UNCHANGED, 2U, 3U), AsioCpuDiagSeverity::Ok);
         NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 64U, 2U, 3U), AsioCpuDiagSeverity::Warn);
-        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0xFFFFFFFFU, 2U, 3U), AsioCpuDiagSeverity::Warn);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0xFFFFFFFEU, 2U, 3U), AsioCpuDiagSeverity::Warn);
         /* Separated custom layout (DPC #3 + live ASIO #2 == target #2) -> Ok */
         NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 2U, 2U, 3U), AsioCpuDiagSeverity::Ok);
         /* Swapped custom layout (DPC #3 + live ASIO #1): exact target -> Ok, auto-follow -> Info */
@@ -1837,12 +1840,14 @@ NUDDC_TEST(Stage5_CU_T1_2_CustomExpectedDpcCoreCollisionDiag) {
         NUDDC_EXPECT_TRUE(rCol.isWarn);
         NUDDC_EXPECT_TRUE(isPureAscii(rCol.summary));
 
-        /* Live ASIO worker on OS CPU #0 under CLI ProcMask=0xFF0 MUST STILL WARN */
+        /* Live ASIO worker on OS CPU #0 under CLI ProcMask=0xFF0 MUST STILL WARN with clear wording */
         const CpuTopologyDiagResult rZero = EvaluateCpuTopologyDiag(cliInherited, 2U, true, 0U, false, 3U);
         NUDDC_EXPECT_EQ(rZero.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
         NUDDC_EXPECT_TRUE(rZero.isWarn);
         NUDDC_EXPECT_TRUE(isPureAscii(rZero.summary));
         NUDDC_EXPECT_TRUE(rZero.summary.find("CPU #0") != std::string::npos);
+        NUDDC_EXPECT_TRUE(rZero.summary.find("collides with OS timer #0; xHCI DPC is #3") != std::string::npos);
+        NUDDC_EXPECT_TRUE(rZero.summary.find("collides with OS/xHCI DPC #3") == std::string::npos);
 
         /* Clean separated target #2 + live #2 under CLI ProcMask=0xFF0 preserves [INFO] CliShellMaskExcluded */
         const CpuTopologyDiagResult rClean = EvaluateCpuTopologyDiag(cliInherited, 2U, true, 2U, false, 3U);
@@ -1993,6 +1998,195 @@ NUDDC_TEST(Stage5_CU_T1_2_CustomExpectedDpcCoreCollisionDiag) {
         NUDDC_EXPECT_TRUE(r3Cpu.isWarn);
         NUDDC_EXPECT_TRUE(r3Cpu.summary.find("prefer CPU #1") != std::string::npos);
         NUDDC_EXPECT_TRUE(r3Cpu.summary.find("prefer CPU #3") == std::string::npos);
+    }
+
+    /* 2j. S345 audit regressions: 1/2-CPU ClassifyLiveAsioCpuDiag, pending vs invalid, 64-CPU non-truncation,
+     *     affinityOk==false out-of-range targets, parked/E-Core-aware preferCpu, and live snapshot smoke */
+    {
+        /* #2: 1-CPU / 2-CPU ClassifyLiveAsioCpuDiag matches EvaluateCpuTopologyDiag (no false WARN) */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, 0U, 0U, 1U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, NUDDC_CPU_UNCHANGED, 0U, 1U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 1U, 1U, 1U, 2U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 1U, NUDDC_CPU_UNCHANGED, 1U, 2U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, NUDDC_CPU_UNCHANGED, 1U, 2U), AsioCpuDiagSeverity::Ok);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, 1U, 1U, 2U), AsioCpuDiagSeverity::Info);
+        /* Corrupt CPU >= 64 MUST still WARN even on 2-CPU host; pending sentinel stays Ok */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 64U, 1U, 1U, 2U), AsioCpuDiagSeverity::Warn);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, NUDDC_CPU_UNCHANGED, 1U, 1U, 2U), AsioCpuDiagSeverity::Ok);
+        /* >=3 CPUs (and default 0U) keep strict collision WARN */
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 0U, NUDDC_CPU_UNCHANGED, 1U, 3U), AsioCpuDiagSeverity::Warn);
+        NUDDC_EXPECT_EQ(ClassifyLiveAsioCpuDiag(true, true, 1U, 1U, 1U, 3U), AsioCpuDiagSeverity::Warn);
+
+        /* #4: 64-CPU Hybrid with 12 E-L2 clusters + contiguous parked #8-#63 -> coalesced, capped (+4 more), zero truncation */
+        CpuTopologySnapshot hybrid64{};
+        hybrid64.cpuSetQueryOk    = true;
+        hybrid64.cacheQueryOk     = true;
+        hybrid64.affinityOk       = true;
+        hybrid64.isHybrid         = true;
+        hybrid64.logicalCpuCount  = 64U;
+        hybrid64.pCoreMask        = 0x00000000000000FFULL;
+        hybrid64.eCoreMask        = 0xFFFFFFFFFFFFFF00ULL;
+        hybrid64.parkedMask       = 0xFFFFFFFFFFFFFF00ULL; /* CPUs #8..#63 */
+        hybrid64.procAffinityMask = 0xFFFFFFFFFFFFFFFFULL;
+        hybrid64.sysAffinityMask  = 0xFFFFFFFFFFFFFFFFULL;
+        for (uint32_t c = 0U; c < 12U; ++c) {
+            hybrid64.eCoreL2Clusters.push_back(0xFULL << (8U + c * 4U));
+        }
+        hybrid64.totalL2Clusters = 20U;
+
+        const CpuTopologyDiagResult r64 = EvaluateCpuTopologyDiag(hybrid64, 2U, true, 2U, false, 1U);
+        NUDDC_EXPECT_EQ(r64.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_FALSE(r64.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(r64.summary));
+        NUDDC_EXPECT_TRUE(r64.summary.find("(+4 more)") != std::string::npos);
+        NUDDC_EXPECT_TRUE(r64.summary.find("| parked: #8-#63, avoided)") != std::string::npos);
+        NUDDC_EXPECT_TRUE(r64.summary.find("Target=CPU #2 (unparked P-Core) | Live=CPU #2.") != std::string::npos);
+
+        /* #4 worst-case adversarial: 16 E-L2 clusters + checkerboard 31 isolated parked CPUs + longest CLI ProcMask tail */
+        CpuTopologySnapshot hybrid64Worst = hybrid64;
+        hybrid64Worst.eCoreL2Clusters.clear();
+        for (uint32_t c = 0U; c < 14U; ++c) {
+            hybrid64Worst.eCoreL2Clusters.push_back(0xFULL << (8U + c * 4U));
+        }
+        hybrid64Worst.eCoreL2Clusters.push_back(0xF000000000000000ULL | 0x100ULL);
+        hybrid64Worst.eCoreL2Clusters.push_back(0xF000000000000000ULL | 0x200ULL);
+        hybrid64Worst.parkedMask       = 0xAAAAAAAAAAAAAAA8ULL; /* #3, #5, #7, ..., #63 (31 non-adjacent CPUs; #2 unparked) */
+        hybrid64Worst.procAffinityMask = 0xFFFFFFFFFFFFFFF0ULL; /* Excludes target #2 -> longest Step 6 message */
+
+        const CpuTopologyDiagResult r64Worst = EvaluateCpuTopologyDiag(hybrid64Worst, 2U, true, 2U, false, 1U);
+        NUDDC_EXPECT_EQ(r64Worst.status, CpuTopologyDiagStatus::CliShellMaskExcluded);
+        NUDDC_EXPECT_TRUE(r64Worst.isInfo);
+        NUDDC_EXPECT_FALSE(r64Worst.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(r64Worst.summary));
+        NUDDC_EXPECT_TRUE(r64Worst.summary.find("(+8 more)") != std::string::npos);
+        NUDDC_EXPECT_TRUE(r64Worst.summary.find(", avoided)") != std::string::npos);
+        NUDDC_EXPECT_TRUE(r64Worst.summary.find("inside player process).") != std::string::npos);
+
+        /* #4 mixed single + range coalescing (#3, #5-#7, #10) */
+        CpuTopologySnapshot mixedParked = hybridUnparked;
+        mixedParked.parkedMask = (1ULL << 3) | (1ULL << 5) | (1ULL << 6) | (1ULL << 7) | (1ULL << 10);
+        const CpuTopologyDiagResult rMixed = EvaluateCpuTopologyDiag(mixedParked, 2U, false, 0U, false, 1U);
+        NUDDC_EXPECT_EQ(rMixed.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_TRUE(rMixed.summary.find("| parked: #3, #5-#7, #10, avoided)") != std::string::npos);
+
+        /* #5: affinityOk == false (multi-group >64 CPU host) + target >= 64 or target >= logicalCpuCount -> WARN */
+        {
+            CpuTopologySnapshot multiGrp{};
+            multiGrp.cpuSetQueryOk    = true;
+            multiGrp.affinityOk       = false;
+            multiGrp.logicalCpuCount  = 64U;
+            multiGrp.pCoreMask        = 0xFFFFFFFFFFFFFFFFULL;
+            multiGrp.procAffinityMask = 0ULL;
+            multiGrp.sysAffinityMask  = 0ULL;
+
+            const CpuTopologyDiagResult r70 = EvaluateCpuTopologyDiag(multiGrp, 70U, false, 0U, false, NUDDC_CPU_UNCHANGED);
+            NUDDC_EXPECT_EQ(r70.status, CpuTopologyDiagStatus::TargetUnavailableInSystem);
+            NUDDC_EXPECT_TRUE(r70.isWarn);
+            NUDDC_EXPECT_TRUE(isPureAscii(r70.summary));
+            NUDDC_EXPECT_TRUE(r70.summary.find("CPU #70") != std::string::npos);
+            NUDDC_EXPECT_TRUE(r70.summary.find("0..63") != std::string::npos);
+            NUDDC_EXPECT_TRUE(r70.summary.find("SysMask=0x0") == std::string::npos);
+
+            /* logicalCpuCount == 0 with target >= 64 still warns cleanly */
+            CpuTopologySnapshot zeroMeta = multiGrp;
+            zeroMeta.logicalCpuCount = 0U;
+            const CpuTopologyDiagResult r64Oor = EvaluateCpuTopologyDiag(zeroMeta, 64U, false, 0U, false, NUDDC_CPU_UNCHANGED);
+            NUDDC_EXPECT_EQ(r64Oor.status, CpuTopologyDiagStatus::TargetUnavailableInSystem);
+            NUDDC_EXPECT_TRUE(r64Oor.isWarn);
+
+            /* affinityOk == false with logicalCpuCount == 16 and target == 20 -> WARN */
+            CpuTopologySnapshot noAff16{};
+            noAff16.cpuSetQueryOk   = true;
+            noAff16.affinityOk      = false;
+            noAff16.logicalCpuCount = 16U;
+            noAff16.pCoreMask       = 0xFFFFULL;
+            const CpuTopologyDiagResult r20 = EvaluateCpuTopologyDiag(noAff16, 20U, false, 0U, false, NUDDC_CPU_UNCHANGED);
+            NUDDC_EXPECT_EQ(r20.status, CpuTopologyDiagStatus::TargetUnavailableInSystem);
+            NUDDC_EXPECT_TRUE(r20.isWarn);
+            NUDDC_EXPECT_TRUE(isPureAscii(r20.summary));
+            NUDDC_EXPECT_TRUE(r20.summary.find("16 CPUs") != std::string::npos);
+        }
+
+        /* #7: Parked / E-Core / DPC-aware preferCpu in BOTH Step 4 (E-Core) and Step 5 (OS/xHCI collision) */
+        {
+            /* Step 4: #2 is parked dark P-Core -> prefer unparked P-Core #3 */
+            CpuTopologySnapshot parked2 = hybridUnparked;
+            parked2.parkedMask = (1ULL << 2);
+            const CpuTopologyDiagResult rStep4Parked2 = EvaluateCpuTopologyDiag(parked2, 4U, false, 0U, false, 1U);
+            NUDDC_EXPECT_EQ(rStep4Parked2.status, CpuTopologyDiagStatus::TargetOnECore);
+            NUDDC_EXPECT_TRUE(rStep4Parked2.isWarn);
+            NUDDC_EXPECT_TRUE(rStep4Parked2.summary.find("prefer unparked P-Core #3") != std::string::npos);
+
+            /* Step 4: expectedDpcCore == 2 -> prefer unparked P-Core #3 (not DPC #2!) */
+            const CpuTopologyDiagResult rStep4Dpc2 = EvaluateCpuTopologyDiag(hybridUnparked, 4U, false, 0U, false, 2U);
+            NUDDC_EXPECT_EQ(rStep4Dpc2.status, CpuTopologyDiagStatus::TargetOnECore);
+            NUDDC_EXPECT_TRUE(rStep4Dpc2.isWarn);
+            NUDDC_EXPECT_TRUE(rStep4Dpc2.summary.find("prefer unparked P-Core #3") != std::string::npos);
+
+            /* Step 4: #2 & #3 both parked, DPC=#0 -> falls back to unparked P-Core #1 */
+            CpuTopologySnapshot parked23 = hybridUnparked;
+            parked23.parkedMask = (1ULL << 2) | (1ULL << 3);
+            const CpuTopologyDiagResult rStep4Fallback1 = EvaluateCpuTopologyDiag(parked23, 4U, false, 0U, false, 0U);
+            NUDDC_EXPECT_EQ(rStep4Fallback1.status, CpuTopologyDiagStatus::TargetOnECore);
+            NUDDC_EXPECT_TRUE(rStep4Fallback1.summary.find("prefer unparked P-Core #1") != std::string::npos);
+
+            /* Step 5: 4-CPU + DPC=#2 -> prefer CPU #3 intact */
+            CpuTopologySnapshot uniform4{};
+            uniform4.cpuSetQueryOk    = true;
+            uniform4.affinityOk       = true;
+            uniform4.isHybrid         = false;
+            uniform4.logicalCpuCount  = 4U;
+            uniform4.pCoreMask        = 0xFULL;
+            uniform4.procAffinityMask = 0xFULL;
+            uniform4.sysAffinityMask  = 0xFULL;
+            const CpuTopologyDiagResult r4CpuDpc2 = EvaluateCpuTopologyDiag(uniform4, 2U, false, 0U, false, 2U);
+            NUDDC_EXPECT_EQ(r4CpuDpc2.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+            NUDDC_EXPECT_TRUE(r4CpuDpc2.isWarn);
+            NUDDC_EXPECT_TRUE(r4CpuDpc2.summary.find("prefer CPU #3") != std::string::npos);
+
+            /* Step 5: Hybrid P=0..3 with #3 parked + DPC=#2 -> skips parked #3 & E-Cores, picks #1 */
+            CpuTopologySnapshot parked3 = hybridUnparked;
+            parked3.parkedMask = (1ULL << 3);
+            const CpuTopologyDiagResult rStep5Parked3 = EvaluateCpuTopologyDiag(parked3, 2U, false, 0U, false, 2U);
+            NUDDC_EXPECT_EQ(rStep5Parked3.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+            NUDDC_EXPECT_TRUE(rStep5Parked3.isWarn);
+            NUDDC_EXPECT_TRUE(rStep5Parked3.summary.find("prefer CPU #1") != std::string::npos);
+
+            /* Step 5: Hybrid P=0..7 with #2&#3 parked + DPC=#1 -> picks unparked P-Core #4 */
+            CpuTopologySnapshot hybridP8{};
+            hybridP8.cpuSetQueryOk    = true;
+            hybridP8.affinityOk       = true;
+            hybridP8.isHybrid         = true;
+            hybridP8.logicalCpuCount  = 12U;
+            hybridP8.pCoreMask        = 0x0FFULL;
+            hybridP8.eCoreMask        = 0xF00ULL;
+            hybridP8.parkedMask       = (1ULL << 2) | (1ULL << 3);
+            hybridP8.procAffinityMask = 0xFFFULL;
+            hybridP8.sysAffinityMask  = 0xFFFULL;
+            const CpuTopologyDiagResult rStep5Pick4 = EvaluateCpuTopologyDiag(hybridP8, 1U, false, 0U, false, 1U);
+            NUDDC_EXPECT_EQ(rStep5Pick4.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+            NUDDC_EXPECT_TRUE(rStep5Pick4.summary.find("prefer CPU #4") != std::string::npos);
+
+            /* Step 5: Hybrid P=0..1, E=2..7 + DPC=#0 -> picks P-Core #1 (never recommends E-Core #2) */
+            CpuTopologySnapshot hybridP2{};
+            hybridP2.cpuSetQueryOk    = true;
+            hybridP2.affinityOk       = true;
+            hybridP2.isHybrid         = true;
+            hybridP2.logicalCpuCount  = 8U;
+            hybridP2.pCoreMask        = 0x03ULL;
+            hybridP2.eCoreMask        = 0xFCULL;
+            hybridP2.procAffinityMask = 0xFFULL;
+            hybridP2.sysAffinityMask  = 0xFFULL;
+            const CpuTopologyDiagResult rStep5NoECore = EvaluateCpuTopologyDiag(hybridP2, 0U, false, 0U, false, 0U);
+            NUDDC_EXPECT_EQ(rStep5NoECore.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+            NUDDC_EXPECT_TRUE(rStep5NoECore.summary.find("prefer CPU #1") != std::string::npos);
+        }
+
+        /* #5/#10: Read-only host smoke check for QueryCpuTopologySnapshot */
+        {
+            const CpuTopologySnapshot liveTopo = QueryCpuTopologySnapshot();
+            NUDDC_EXPECT_TRUE(liveTopo.logicalCpuCount > 0U && liveTopo.logicalCpuCount <= 64U);
+        }
     }
 }
 

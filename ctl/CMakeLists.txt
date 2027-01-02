@@ -51,7 +51,7 @@ if(MSVC)
         $<$<NOT:$<CONFIG:Debug>>:/O1;/Ob1;/Oi;/Gy;/Gw;/GF;/GL;/volatileMetadata->
     )
     target_link_options(nuddc-ctl PRIVATE
-        $<$<NOT:$<CONFIG:Debug>>:/LTCG;/OPT:REF;/OPT:ICF=8;/PDBALTPATH:%_PDB%;/EMITVOLATILEMETADATA:NO;/DELAYLOAD:cfgmgr32.dll;/DELAYLOAD:advapi32.dll>
+        $<$<NOT:$<CONFIG:Debug>>:/LTCG;/OPT:REF;/OPT:ICF=8;/PDBALTPATH:nuddc-ctl.pdb;/EMITVOLATILEMETADATA:NO;/DELAYLOAD:cfgmgr32.dll;/DELAYLOAD:advapi32.dll>
     )
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
         target_link_options(nuddc-ctl PRIVATE

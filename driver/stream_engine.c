@@ -4827,42 +4827,61 @@ NuddcStreamStartInitStateLocked(
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static __declspec(noinline) void
 NuddcStreamStartSeedFramesLocked(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
-    _In_ ULONG CurFrame
+    _In_     PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_opt_ NUDDC_SHM_HEADER* Hdr,
+    _In_     BOOLEAN HasCurFrame,
+    _In_     ULONG CurFrame
 )
 {
     PNUDDC_HOT_RUNTIME   hot = DevCtx->Hot;
     PNUDDC_STREAM_ENGINE eng = &hot->Engine;
     KIRQL                oldIrql;
-    uint32_t             baseFrame;
-    uint32_t             initUrbMs;
-    BOOLEAN              isExplicit;
-    BOOLEAN              isFbAligned;
-    BOOLEAN              initSparse;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    baseFrame   = CurFrame + eng->ActiveTuning.StartMarginFrames;
-    initUrbMs   = eng->ActiveTuning.EffectiveUrbMs;
-    isExplicit  = (eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME) ? TRUE : FALSE;
-    isFbAligned = (isExplicit && eng->ActiveTuning.FbPhaseAlign != 0U) ? TRUE : FALSE;
-    initSparse  = (isFbAligned &&
-                   (eng->ActiveTuning.ExtFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U &&
-                   eng->FbSparseFallbackLatched == 0U) ? TRUE : FALSE;
-
-    if (initUrbMs == 0U) {
-        initUrbMs = 1U;
-    }
-    eng->NextOutStartFrame   = baseFrame;
-    eng->ExplicitFrameSeeded = 1U;
-    eng->OutFrameEverSeeded  = isExplicit ? 1U : 0U;
     /*
-     * Sparse 1-pkt FB IN (bInterval=4, ESIT at uFrame 0) aligns to
-     * (baseFrame + initUrbMs, uFrame 0) -- ~50-125 us AFTER OUT URB #0 ends at
-     * (baseFrame + initUrbMs - 1, uFrame 7) for clean MSI coalescing;
-     * contiguous FB aligns to baseFrame.
+     * TA-T1-1 Trap 1B + TA-T2-3: Publish StreamState == RUNNING strictly inside
+     * SpinLock so any concurrent SET_TUNING_LIVE that snapshotted an idle state
+     * fails CAS, then immediately clamp ActiveTuning to active pool ceilings and
+     * sync derived flags BEFORE seeding initial OUT/FB frames and launching FB URBs.
      */
-    eng->NextFbStartFrame    = initSparse ? (baseFrame + initUrbMs) : baseFrame;
-    eng->FbFrameSeeded       = isFbAligned ? 1U : 0U;
+    WriteRelease(&DevCtx->StreamState, NUDDC_STATE_RUNNING);
+    if (Hdr != NULL) {
+        WriteRelease((volatile LONG*)&Hdr->Consumer.StreamState, NUDDC_STATE_RUNNING);
+    }
+    if (NuddcClampTuningToPoolCeiling(
+            &eng->ActiveTuning,
+            eng->PoolAllocated,
+            eng->PoolMaxUrbMs,
+            eng->PoolOutSlots,
+            eng->PoolMaxFbUrbMs) != 0) {
+        eng->ShmUrbMetaDirty = 1U;
+    }
+    NuddcRefreshEngineDerivedFlagsLocked(eng);
+
+    if (HasCurFrame) {
+        uint32_t baseFrame   = CurFrame + eng->ActiveTuning.StartMarginFrames;
+        uint32_t initUrbMs   = eng->ActiveTuning.EffectiveUrbMs;
+        BOOLEAN  isExplicit  = (eng->ActiveTuning.StartMode == NUDDC_START_EXPLICIT_FRAME) ? TRUE : FALSE;
+        BOOLEAN  isFbAligned = (isExplicit && eng->ActiveTuning.FbPhaseAlign != 0U) ? TRUE : FALSE;
+        BOOLEAN  initSparse  = (isFbAligned &&
+                                (eng->ActiveTuning.ExtFlags & NUDDC_EXT_REQ_FB_SPARSE_1PKT) != 0U &&
+                                eng->FbSparseFallbackLatched == 0U) ? TRUE : FALSE;
+
+        if (initUrbMs == 0U) {
+            initUrbMs = 1U;
+        }
+        eng->NextOutStartFrame   = baseFrame;
+        eng->ExplicitFrameSeeded = 1U;
+        eng->OutFrameEverSeeded  = isExplicit ? 1U : 0U;
+        /*
+         * Sparse 1-pkt FB IN (bInterval=4, ESIT at uFrame 0) aligns to
+         * (baseFrame + initUrbMs, uFrame 0) -- ~50-125 us AFTER OUT URB #0 ends at
+         * (baseFrame + initUrbMs - 1, uFrame 7) for clean MSI coalescing;
+         * contiguous FB aligns to baseFrame.
+         */
+        eng->NextFbStartFrame    = initSparse ? (baseFrame + initUrbMs) : baseFrame;
+        eng->FbFrameSeeded       = isFbAligned ? 1U : 0U;
+    }
     KeReleaseSpinLock(&hot->LockLine.SpinLock, oldIrql);
 }
 
@@ -4928,21 +4947,6 @@ NuddcStreamStartPrepOutBatchLocked(
     KIRQL                oldIrql;
 
     KeAcquireSpinLock(&hot->LockLine.SpinLock, &oldIrql);
-    /*
-     * TA-T1-1 Trap 1B + TA-T2-3: Enforce active pool ceiling inside SpinLock after
-     * StreamState==RUNNING in case a concurrent SET_TUNING_LIVE committed during
-     * PoSetPowerRequest/QueryBusTime, then immediately sync EffectiveOutPoolIdx and
-     * mark ShmUrbMetaDirty if clamped so ASIO SHM receives the clamped values.
-     */
-    if (NuddcClampTuningToPoolCeiling(
-            &eng->ActiveTuning,
-            eng->PoolAllocated,
-            eng->PoolMaxUrbMs,
-            eng->PoolOutSlots,
-            eng->PoolMaxFbUrbMs) != 0) {
-        eng->ShmUrbMetaDirty = 1U;
-    }
-    NuddcRefreshEngineDerivedFlagsLocked(eng);
     targetQueue = eng->ActiveTuning.EffectiveQueueCount;
     if (targetQueue > (uint32_t)eng->PoolOutSlots) {
         targetQueue = (uint32_t)eng->PoolOutSlots;
@@ -5447,20 +5451,17 @@ NuddcStreamStart(
         status = WdfUsbTargetDeviceRetrieveCurrentFrameNumber(DevCtx->UsbDevice, &curFrame);
     }
 
-    if (NT_SUCCESS(status)) {
-        NuddcStreamStartSeedFramesLocked(DevCtx, curFrame);
-    }
-
     /* Establish running bias = 1 so drain event cannot fire prematurely */
     KeClearEvent(&eng->AllUrbsDrainedEvent);
     InterlockedExchange(&hot->DrainLine.TotalActiveUrbCount, 1);
     eng->RunningBiasActive = 1U;
-
     WriteRelease(&DevCtx->StreamingEp0ControlCount, 0L);
-    WriteRelease(&DevCtx->StreamState, NUDDC_STATE_RUNNING);
-    if (hdr != NULL) {
-        WriteRelease((volatile LONG*)&hdr->Consumer.StreamState, NUDDC_STATE_RUNNING);
-    }
+
+    /*
+     * Atomically enter RUNNING, enforce active pool ceilings (TA-T1-1 Trap 1B),
+     * sync derived flags, and seed initial OUT/FB frames BEFORE launching FB URBs.
+     */
+    NuddcStreamStartSeedFramesLocked(DevCtx, hdr, NT_SUCCESS(status) ? TRUE : FALSE, curFrame);
 
     /* Launch 2 rotating Feedback IN URBs (EP 0x81, Sparse 1-pkt or contiguous phase-aligned) */
     for (i = 0U; i < NUDDC_FB_URB_SLOTS; ++i) {

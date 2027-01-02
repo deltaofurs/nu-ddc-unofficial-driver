@@ -148,7 +148,7 @@ if(MSVC)
 
     target_link_options(nuddc_asio
         PRIVATE
-            $<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF=8;/LTCG;/PDBALTPATH:%_PDB%;/EMITVOLATILEMETADATA:NO>
+            $<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF=8;/LTCG;/PDBALTPATH:${NUDDC_ASIO_OUTPUT_NAME}.pdb;/EMITVOLATILEMETADATA:NO>
     )
 
     # x64-only CET Shadow Stack compatibility (never pass on x86; generic CPU tuning for Intel & AMD).

@@ -129,12 +129,16 @@ try {
 
     # 6. Pre-stage Zero-Zombie hygiene (TA-T1-6 + TA-T1-5):
     #    (a) Detect same-INF bound collision (identical .inf SHA-256 with different .sys SHA-256).
-    #        Releases ONLY bound parent package (/uninstall /force, NEVER nuddc_ks.inf), clears
+    #        Backs up ONLY bound custom NU-DDC DriverStore folder(s) to $env:TEMP before releasing
+    #        ONLY the bound parent package (/uninstall /force, NEVER nuddc_ks.inf), clears
     #        disconnected KS phantoms & stale unbound packages, and re-scans oem*.inf.
-    #        On 3010 or unresolved collision, abort BEFORE staging; set $rebootRequired ONLY on
-    #        ParentRebootRequired so catch-block rollback stays active if parent was already released.
-    #    (b) Otherwise clear disconnected KS phantoms and purge ONLY stale unbound custom packages
-    #        (/force only, NO /uninstall; never blanket Remove-All).
+    #        On ParentRebootRequired (3010) or unresolved collision, abort BEFORE staging; set
+    #        $parentCollisionRebootRequired ONLY on ParentRebootRequired so catch-block rollback
+    #        stays active if parent was already released. Non-parent 3010 with CollisionCleared=$true
+    #        propagates $rebootRequired=$true and proceeds cleanly to staging/binding.
+    #    (b) Otherwise clear disconnected KS phantoms, purge ONLY stale unbound custom packages
+    #        (/force only, NO /uninstall; never blanket Remove-All), and verify no unbound/phantom
+    #        same-INF collision remains before Step 7 staging.
     $expectedPkgMap = if ($Edition -eq 'Hybrid') {
         @{
             'nuddc_ks.inf' = @{
@@ -166,8 +170,9 @@ try {
     $collisionRes = Clear-NuddcPublicSameInfBoundCollision `
         -ExpectedByInfName $expectedPkgMap `
         -ExpectedInfPaths $expectedInfPaths `
-        -DriverModified ([ref]$driverBindingMutated)
-    if ($collisionRes.CollisionDetected -and ($collisionRes.RebootRequired -or (-not $collisionRes.CollisionCleared))) {
+        -DriverModified ([ref]$driverBindingMutated) `
+        -PreSwitchState $preSwitchState
+    if ($collisionRes.CollisionDetected -and ($collisionRes.ParentRebootRequired -or (-not $collisionRes.CollisionCleared))) {
         if ($collisionRes.ParentRebootRequired) {
             $rebootRequired = $true
             $parentCollisionRebootRequired = $true
@@ -178,7 +183,7 @@ try {
         } else {
             'active driver handle still held'
         }
-        if ($collisionRes.RebootRequired) {
+        if ($collisionRes.ParentRebootRequired -or $collisionRes.RebootRequired) {
             throw ("Same-INF bound collision release returned RebootRequired (3010) before staging {0} package ({1}). Close all audio apps (foobar2000/Qobuz/Spotify/browsers) or reboot Windows and retry." -f $Edition, $remText)
         }
         throw ("Same-INF bound collision could not be cleared before staging {0} package ({1}). Close all audio apps or reboot Windows and retry." -f $Edition, $remText)
@@ -191,6 +196,16 @@ try {
         if ($preCleanRes.RebootRequired) { $rebootRequired = $true }
         if (@($preCleanRes.RemovedOemInfs).Count -gt 0) {
             Write-Host ("[OK] Pre-cleaned stale unbound custom package(s): {0}" -f ($preCleanRes.RemovedOemInfs -join ', ')) -ForegroundColor DarkGray
+        }
+        if (@($preCleanRes.FailedOemInfs).Count -gt 0 -or @($preCleanRes.SkippedBoundOemInfs).Count -gt 0 -or $preCleanRes.RebootRequired -or $prePhRes.RebootRequired) {
+            $unboundCollisions = @(Find-NuddcPublicSameInfCollisions -ExpectedByInfName $expectedPkgMap)
+            if ($unboundCollisions.Count -gt 0) {
+                $remText = ($unboundCollisions | ForEach-Object { "{0} ({1})" -f $_.OemInf, $_.OriginalInf }) -join ', '
+                if ($preCleanRes.RebootRequired -or $prePhRes.RebootRequired) {
+                    throw ("Same-INF bound collision release returned RebootRequired (3010) before staging {0} package ({1}). Close all audio apps (foobar2000/Qobuz/Spotify/browsers) or reboot Windows and retry." -f $Edition, $remText)
+                }
+                throw ("Same-INF bound collision could not be cleared before staging {0} package ({1}). Close all audio apps or reboot Windows and retry." -f $Edition, $remText)
+            }
         }
     }
 
@@ -546,17 +561,46 @@ try {
     Write-Host '======================================================================' -ForegroundColor Red
     Write-Host ("Error: {0}" -f $errMsg) -ForegroundColor Red
 
-    if ($driverBindingMutated -and (-not $parentCollisionRebootRequired) -and $null -ne $preSwitchState -and $preSwitchState.ParentWasNuddcDrv) {
-        try {
-            $rbRes = Invoke-NuddcPublicSafeRollbackRestore -PreSwitchState $preSwitchState -ParentInstanceIds $parentIds
-            if ($null -ne $rbRes -and $rbRes.Attempted) {
-                Write-Host ("[INFO] Safe rollback result: Restored={0}, RebootRequired={1} ({2})" -f $rbRes.Restored, $rbRes.RebootRequired, $rbRes.Message) -ForegroundColor Yellow
+    if ($driverBindingMutated -and (-not $parentCollisionRebootRequired)) {
+        $needFallbackScan = $false
+        if ($null -ne $preSwitchState -and $preSwitchState.ParentWasNuddcDrv) {
+            try {
+                $rbRes = Invoke-NuddcPublicSafeRollbackRestore -PreSwitchState $preSwitchState -ParentInstanceIds $parentIds
+                if ($null -ne $rbRes -and $rbRes.Attempted) {
+                    Write-Host ("[INFO] Safe rollback result: Restored={0}, RebootRequired={1} ({2})" -f $rbRes.Restored, $rbRes.RebootRequired, $rbRes.Message) -ForegroundColor Yellow
+                    if (-not $rbRes.Restored -and (-not $rbRes.RebootRequired)) {
+                        $needFallbackScan = $true
+                    }
+                } else {
+                    $rbMsg = if ($null -ne $rbRes -and $rbRes.PSObject.Properties['Message'] -and $rbRes.Message) { [string]$rbRes.Message } else { 'Automatic custom rollback was not attempted.' }
+                    Write-Warning ("Safe rollback not attempted: {0}" -f $rbMsg)
+                    $needFallbackScan = $true
+                }
+            } catch {
+                Write-Warning ("Safe rollback handler failed: {0}" -f $_.Exception.Message)
+                $needFallbackScan = $true
             }
-        } catch {
-            Write-Warning ("Safe rollback handler failed: {0}" -f $_.Exception.Message)
+        } else {
+            Write-Warning 'Previous driver was not nuddc_drv; skipping automatic custom rollback and triggering PnP rescan.'
+            $needFallbackScan = $true
+        }
+
+        if ($needFallbackScan) {
+            try {
+                [void](Invoke-NuddcNativeCommand -FilePath $script:NuddcPnpUtilExe -Arguments @('/scan-devices'))
+                Write-Host '[INFO] Triggered Windows PnP rescan so an existing or Inbox driver can re-bind.' -ForegroundColor Yellow
+            } catch {
+                Write-Warning ("Fallback pnputil /scan-devices failed: {0}" -f $_.Exception.Message)
+            }
         }
     }
 } finally {
+    if ($null -ne $preSwitchState -and
+        $preSwitchState.PSObject.Properties['RollbackBackupDir'] -and
+        (-not [string]::IsNullOrWhiteSpace([string]$preSwitchState.RollbackBackupDir))) {
+        Remove-NuddcPublicRollbackBackup -BackupDir ([string]$preSwitchState.RollbackBackupDir)
+        $preSwitchState.RollbackBackupDir = ''
+    }
     Stop-NuddcOptionalTranscript -Started $transcriptStarted
     if ($PauseOnExit -and -not $NoPause) {
         Wait-NuddcPauseIfInteractive -Prompt 'Press Enter to close this window'

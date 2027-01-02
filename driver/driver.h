@@ -590,12 +590,13 @@ NuddcPublishTuningToShmLocked(
  * TA-T1-2: Shared non-paged PASSIVE_LEVEL async ERROR cleanup helper
  * (cold .text, 0 B PAGE, 0 B Hot-6). Caller MUST hold DevCtx->ControlLock.
  * Runs idempotent teardown (MarkErrorState=TRUE) if StreamState==ERROR still holds resources,
- * then returns TRUE iff HardwarePresent != 0 && DeviceInD0 != 0 after teardown.
+ * then returns TRUE iff HardwarePresent != 0 && (!RequireD0 || DeviceInD0 != 0) after teardown.
  */
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 NuddcCleanupAsyncErrorIfStaleLocked(
-    _In_ PNUDDC_DEVICE_CONTEXT DevCtx
+    _In_ PNUDDC_DEVICE_CONTEXT DevCtx,
+    _In_ BOOLEAN RequireD0
 );
 
 /*

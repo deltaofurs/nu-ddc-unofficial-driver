@@ -1841,10 +1841,11 @@ namespace NuddcPanel
                        "本ドライバは WATERFALL NU-DDC 専用です。他社製品には使用しないでください。";
             }
             else if (ContainsCI(combined, "returned RebootRequired") ||
-                     ContainsCI(combined, "Same-INF bound collision"))
+                     ContainsCI(combined, "Same-INF bound collision release") ||
+                     ContainsCI(combined, "Same-INF bound collision could not be cleared"))
             {
                 body = "他のアプリがデバイスまたは音声出力を使用中のため、再起動なしで切り替えできませんでした。\n" +
-                       "foobar2000・Qobuz・Spotify・ブラウザ等をすべて閉じてから、もう一度お試しください。";
+                       "foobar2000・Qobuz・Spotify・ブラウザ等をすべて閉じてからもう一度お試しください。改善しない場合は Windows を再起動してから再実行してください。";
             }
             else if (ContainsCI(combined, "Hybrid KS child") ||
                 ContainsCI(combined, "KS child PDO not present") ||
@@ -11751,9 +11752,34 @@ namespace NuddcPanel
                 "Same-INF bound collision release returned RebootRequired (3010) before staging Hybrid package (oem10.inf (nuddc_hybrid.inf)).",
                 string.Empty);
             if (mCollision.IndexOf("再起動なしで切り替えできませんでした", StringComparison.Ordinal) < 0 ||
-                mCollision.IndexOf("foobar2000", StringComparison.Ordinal) < 0)
+                mCollision.IndexOf("foobar2000", StringComparison.Ordinal) < 0 ||
+                mCollision.IndexOf("Windows を再起動", StringComparison.Ordinal) < 0)
             {
                 failures.Add("Friendly error formatter missed TA-T1-6 Same-INF RebootRequired guidance: " + mCollision);
+            }
+
+            string mCollisionNotCleared = DriverService.FormatFriendlySwitchError(
+                "Hybrid版へ切り替え",
+                1,
+                "Same-INF bound collision could not be cleared before staging Hybrid package (oem11.inf (nuddc_ks.inf)). Close all audio apps or reboot Windows and retry.",
+                string.Empty);
+            if (mCollisionNotCleared.IndexOf("再起動なしで切り替えできませんでした", StringComparison.Ordinal) < 0 ||
+                mCollisionNotCleared.IndexOf("foobar2000", StringComparison.Ordinal) < 0 ||
+                mCollisionNotCleared.IndexOf("Windows を再起動", StringComparison.Ordinal) < 0)
+            {
+                failures.Add("Friendly error formatter missed TA-T1-6 non-3010 Same-INF could-not-be-cleared guidance: " + mCollisionNotCleared);
+            }
+
+            string mCollisionWarnThenCode52 = DriverService.FormatFriendlySwitchError(
+                "Hybrid版へ切り替え",
+                1,
+                "Device USB\\VID_20B1&PID_3066\\0 reported PnP ProblemCode=52 after bind (Code 52 = signature/testsigning issue).",
+                "WARNING: Same-INF bound collision detected but no bound custom parent OEM package found on USB\\VID_20B1&PID_3066; proceeding with phantom and unbound DriverStore cleanup.\r\n" +
+                "Error: Device USB\\VID_20B1&PID_3066\\0 reported PnP ProblemCode=52 after bind (Code 52 = signature/testsigning issue).\r\n");
+            if (mCollisionWarnThenCode52.IndexOf("テスト署名", StringComparison.Ordinal) < 0 ||
+                mCollisionWarnThenCode52.IndexOf("再起動なしで切り替えできませんでした", StringComparison.Ordinal) >= 0)
+            {
+                failures.Add("Friendly error formatter let non-fatal Same-INF warning hijack ProblemCode=52 Test Signing guidance: " + mCollisionWarnThenCode52);
             }
 
             string rawUnknown = "発生場所 C:\\x.ps1:10\n+ throw 'boom'\n[FAIL] Custom unexpected reason 42\n+ CategoryInfo : NotSpecified";

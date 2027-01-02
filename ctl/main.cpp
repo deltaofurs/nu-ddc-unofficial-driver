@@ -1325,14 +1325,20 @@ int PrintDiagReport(uint32_t deviceIndex,
                   .PutStr(" | Hub siblings=").PutU32(siblingCount)
                   .PutStr(" | IRQ Affinity=");
                 if (hasDevPolicy && devPolicy == 4U && hasAffMask) {
-                    uint32_t pinnedCore = 0U;
-                    sb.PutStr("Pinned (Policy=4, Mask=0x").PutHex(affMask, true);
-                    if (!hasUpperGroupBits && TryResolvePinnedSingleCpuFromMask(affMask, pinnedCore)) {
-                        expectedDpcCore  = pinnedCore;
-                        hasPinnedXhciIrq = true;
-                        sb.PutStr(", CPU #").PutU32(pinnedCore);
+                    if (hasUpperGroupBits) {
+                        sb.PutStr("Pinned (Policy=4, multi-group, Group0Mask=0x")
+                          .PutHex(affMask, true)
+                          .PutStr(").");
+                    } else {
+                        uint32_t pinnedCore = 0U;
+                        sb.PutStr("Pinned (Policy=4, Mask=0x").PutHex(affMask, true);
+                        if (TryResolvePinnedSingleCpuFromMask(affMask, pinnedCore)) {
+                            expectedDpcCore  = pinnedCore;
+                            hasPinnedXhciIrq = true;
+                            sb.PutStr(", CPU #").PutU32(pinnedCore);
+                        }
+                        sb.PutStr(").");
                     }
-                    sb.PutStr(").");
                 } else {
                     sb.PutStr("Default (OS scheduler).");
                 }
@@ -1340,7 +1346,10 @@ int PrintDiagReport(uint32_t deviceIndex,
             }
         }
     }
-    if (!hasPinnedXhciIrq && stats.DpcCount > 0ULL && stats.LastDpcCpuCore < 64U) {
+    if (!hasPinnedXhciIrq &&
+        stats.StreamState == NUDDC_STATE_RUNNING &&
+        stats.DpcCount > 0ULL &&
+        stats.LastDpcCpuCore < 64U) {
         expectedDpcCore = stats.LastDpcCpuCore;
     }
 
@@ -1647,6 +1656,9 @@ int PrintDiagReport(uint32_t deviceIndex,
         sb.PutChar('.');
         ok(sb.CStr());
 
+        /* Query OS4-1 CPU topology before ASIO Runtime so logicalCpuCount stays consistent across both checks */
+        const CpuTopologySnapshot cpuTopo = QueryCpuTopologySnapshot();
+
         if (hasAsioInfo) {
             const uint32_t targetAsioCpu = asioInfo.RequestedAsioCpu;
             StackBuf<32> targetStr;
@@ -1664,7 +1676,8 @@ int PrintDiagReport(uint32_t deviceIndex,
                     workerCpuStr.PutStr("CPU #").PutU32(asioInfo.ActiveAsioCpuIndex);
                 }
                 const AsioCpuDiagSeverity cpuDiag = ClassifyLiveAsioCpuDiag(
-                    streamRunning, activeOwner, asioInfo.ActiveAsioCpuIndex, targetAsioCpu, expectedDpcCore);
+                    streamRunning, activeOwner, asioInfo.ActiveAsioCpuIndex,
+                    targetAsioCpu, expectedDpcCore, cpuTopo.logicalCpuCount);
                 const char* cpuNote = "";
                 if (cpuDiag == AsioCpuDiagSeverity::Info) {
                     cpuNote = "; auto-follow";
@@ -1672,7 +1685,9 @@ int PrintDiagReport(uint32_t deviceIndex,
                     if (asioInfo.ActiveAsioCpuIndex >= 64U) {
                         cpuNote = "; invalid CPU";
                     } else if (asioInfo.ActiveAsioCpuIndex == 0U) {
-                        cpuNote = "; COLLIDES with OS CPU #0";
+                        cpuNote = (expectedDpcCore == 0U)
+                            ? "; COLLIDES with OS/xHCI DPC CPU #0"
+                            : "; COLLIDES with OS CPU #0";
                     } else if (expectedDpcCore < 64U && asioInfo.ActiveAsioCpuIndex == expectedDpcCore) {
                         cpuNote = "; COLLIDES with xHCI DPC core";
                     } else {
@@ -1706,7 +1721,6 @@ int PrintDiagReport(uint32_t deviceIndex,
 
         /* OS4-1 CPU topology & dynamic xHCI DPC / ASIO core separation diagnostic */
         {
-            const CpuTopologySnapshot cpuTopo = QueryCpuTopologySnapshot();
             const bool hasLiveAsioCpuForTopo =
                 hasAsioInfo &&
                 streamRunning &&

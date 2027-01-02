@@ -264,7 +264,7 @@ NuddcShmOpenStreamInCallerContext(
         }
     }
 
-    if (!NuddcCleanupAsyncErrorIfStaleLocked(DevCtx)) {
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(DevCtx, FALSE)) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
     }

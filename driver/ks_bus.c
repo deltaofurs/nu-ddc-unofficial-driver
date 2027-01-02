@@ -860,7 +860,7 @@ NuddcKsOpenWaveRtStream(
 
     NuddcAcquireControlLock(devCtx);
 
-    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx) ||
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx, FALSE) ||
         ReadAcquire(&devCtx->Ks.KsChildConnected) == 0) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
@@ -947,7 +947,7 @@ NuddcKsAttachWaveRtBuffer(
         status = STATUS_INVALID_HANDLE;
         goto Exit;
     }
-    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx) ||
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx, FALSE) ||
         ReadAcquire(&devCtx->Ks.KsChildConnected) == 0) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;
@@ -1135,7 +1135,7 @@ NuddcKsStartWaveRtStream(
 
     NuddcAcquireControlLock(devCtx);
 
-    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx) ||
+    if (!NuddcCleanupAsyncErrorIfStaleLocked(devCtx, TRUE) ||
         ReadAcquire(&devCtx->Ks.KsChildConnected) == 0) {
         status = STATUS_DEVICE_REMOVED;
         goto Exit;

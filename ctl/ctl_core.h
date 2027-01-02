@@ -307,7 +307,8 @@ AsioCpuDiagSeverity ClassifyLiveAsioCpuDiag(bool streamRunning,
                                             bool activeOwner,
                                             uint32_t activeCpu,
                                             uint32_t targetCpu,
-                                            uint32_t expectedDpcCore = 1U) noexcept;
+                                            uint32_t expectedDpcCore = 1U,
+                                            uint32_t logicalCpuCount = 0U) noexcept;
 
 bool TryResolvePinnedSingleCpuFromMask(uint64_t affinityMask,
                                        uint32_t& outCpuIndex) noexcept;

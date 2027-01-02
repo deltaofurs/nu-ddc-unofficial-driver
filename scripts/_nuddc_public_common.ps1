@@ -459,6 +459,41 @@ public static class NuddcPublicInterop
         return QueryDevices(enumerator, hwIdFilter, prefixMatch, true);
     }
 
+    private static string ReadInfPathFromClassReg(string instanceId)
+    {
+        if (string.IsNullOrEmpty(instanceId)) { return string.Empty; }
+        try
+        {
+            string driverKeyRel = null;
+            using (RegistryKey instKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + instanceId, false))
+            {
+                if (instKey != null)
+                {
+                    driverKeyRel = instKey.GetValue("Driver") as string;
+                }
+            }
+            if (string.IsNullOrEmpty(driverKeyRel)) { return string.Empty; }
+            driverKeyRel = driverKeyRel.Trim().TrimStart('\\');
+            if (driverKeyRel.Length == 0 || driverKeyRel.IndexOf("..", StringComparison.Ordinal) >= 0)
+            {
+                return string.Empty;
+            }
+            using (RegistryKey classKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\" + driverKeyRel, false))
+            {
+                if (classKey != null)
+                {
+                    string infPath = classKey.GetValue("InfPath") as string;
+                    if (!string.IsNullOrEmpty(infPath))
+                    {
+                        return infPath.Trim();
+                    }
+                }
+            }
+        }
+        catch (Exception) { }
+        return string.Empty;
+    }
+
     private static NuddcPnpDeviceInfo QueryDisconnectedDeviceInternal(string instanceId, byte[] scratch)
     {
         if (string.IsNullOrEmpty(instanceId)) return null;
@@ -477,6 +512,11 @@ public static class NuddcPublicInterop
         string devDesc = GetDevNodeStringProperty(devInst, DEVPKEY_Device_DeviceDesc, scratch);
         string friendly = GetDevNodeStringProperty(devInst, DEVPKEY_Device_FriendlyName, scratch);
         if (string.IsNullOrEmpty(friendly)) { friendly = devDesc; }
+        string driverInfPath = GetDevNodeStringProperty(devInst, DEVPKEY_Device_DriverInfPath, scratch).Trim();
+        if (string.IsNullOrEmpty(driverInfPath))
+        {
+            driverInfPath = ReadInfPathFromClassReg(canonicalId);
+        }
         return new NuddcPnpDeviceInfo
         {
             InstanceId = canonicalId,
@@ -492,7 +532,7 @@ public static class NuddcPublicInterop
             DeviceDesc = devDesc,
             Manufacturer = GetDevNodeStringProperty(devInst, DEVPKEY_Device_Manufacturer, scratch),
             BusReportedDeviceDesc = GetDevNodeStringProperty(devInst, DEVPKEY_Device_BusReportedDeviceDesc, scratch),
-            DriverInfPath = GetDevNodeStringProperty(devInst, DEVPKEY_Device_DriverInfPath, scratch)
+            DriverInfPath = driverInfPath
         };
     }
 
@@ -1488,7 +1528,7 @@ function Remove-NuddcPublicDisconnectedStaleKsPhantoms {
     )
 
     $useSyntheticPhantoms = $PSBoundParameters.ContainsKey('PhantomDevices')
-    if (-not $useSyntheticPhantoms) {
+    if ((-not $useSyntheticPhantoms) -or ($null -eq $LiveProblemCodeResolver)) {
         Ensure-NuddcNativeInterops
     }
 
@@ -1577,6 +1617,88 @@ function Remove-NuddcPublicDisconnectedStaleKsPhantoms {
     }
 }
 
+function Find-NuddcPublicSameInfCollisions {
+    <#
+    .SYNOPSIS
+        Scans published DriverStore oem*.inf packages (or synthetic test records) for any
+        same-INF strong-name collision: identical .inf SHA-256 to the expected build while
+        the paired .sys SHA-256 is missing or differs.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$ExpectedByInfName,
+        [object[]]$Packages = $null
+    )
+    $collisions = New-Object System.Collections.Generic.List[object]
+    $useSynthetic = $PSBoundParameters.ContainsKey('Packages')
+
+    if ($useSynthetic) {
+        $scanList = if ($null -eq $Packages) { @() } else { @($Packages | Where-Object { $null -ne $_ }) }
+        foreach ($dsInfo in @($scanList)) {
+            $oem = if ($dsInfo.PSObject.Properties['OemInf'] -and $dsInfo.OemInf) {
+                (Split-Path -Leaf ([string]$dsInfo.OemInf).Trim()).ToLowerInvariant()
+            } else { '' }
+            $orig = if ($dsInfo.PSObject.Properties['OriginalInf'] -and $dsInfo.OriginalInf) {
+                ([string]$dsInfo.OriginalInf).ToLowerInvariant()
+            } else { '' }
+            if ($oem -notmatch '(?i)^oem\d+\.inf$' -or (-not $ExpectedByInfName.ContainsKey($orig))) { continue }
+            $spec = $ExpectedByInfName[$orig]
+            $sysFile = if ($spec.ContainsKey('SysFileName') -and -not [string]::IsNullOrWhiteSpace([string]$spec.SysFileName)) { [string]$spec.SysFileName } else { $script:NuddcParentSysName }
+            $expSys  = if ($spec.ContainsKey('ExpectedSysSha256') -and $null -ne $spec.ExpectedSysSha256) { [string]$spec.ExpectedSysSha256 } else { '' }
+            $expInf  = if ($spec.ContainsKey('ExpectedInfSha256') -and $null -ne $spec.ExpectedInfSha256) { [string]$spec.ExpectedInfSha256 } else { '' }
+            if ([string]::IsNullOrWhiteSpace($expSys) -or [string]::IsNullOrWhiteSpace($expInf)) { continue }
+            $infShaVal = if ($dsInfo.PSObject.Properties['InfSha256'] -and $null -ne $dsInfo.InfSha256) { [string]$dsInfo.InfSha256 } else { '' }
+            $sysExists = if ($dsInfo.PSObject.Properties['SysExists']) { [bool]$dsInfo.SysExists } else { $false }
+            $sysShaVal = if ($dsInfo.PSObject.Properties['SysSha256'] -and $null -ne $dsInfo.SysSha256) { [string]$dsInfo.SysSha256 } else { '' }
+            $infMatch = (-not [string]::IsNullOrWhiteSpace($infShaVal)) -and ($infShaVal -ieq $expInf)
+            $sysMatch = $sysExists -and (-not [string]::IsNullOrWhiteSpace($sysShaVal)) -and ($sysShaVal -ieq $expSys)
+            if ($infMatch -and (-not $sysMatch)) {
+                $collisions.Add([PSCustomObject]@{
+                    OemInf      = $oem
+                    OriginalInf = $orig
+                    SysFileName = $sysFile
+                })
+            }
+        }
+        return $collisions.ToArray()
+    }
+
+    Ensure-NuddcNativeInterops
+    $infDir = Join-Path $env:SystemRoot 'inf'
+    if (Test-Path -LiteralPath $infDir) {
+        $oemFiles = @(Get-ChildItem -LiteralPath $infDir -Filter 'oem*.inf' -File -ErrorAction SilentlyContinue)
+        foreach ($f in @($oemFiles)) {
+            $oem = $f.Name.ToLowerInvariant()
+            if ($oem -notmatch '(?i)^oem\d+\.inf$') { continue }
+            $dsPath = [NuddcPublicInterop]::GetDriverStoreLocation($oem)
+            if ([string]::IsNullOrWhiteSpace($dsPath)) { continue }
+            $orig = (Split-Path -Leaf $dsPath).ToLowerInvariant()
+            if (-not $ExpectedByInfName.ContainsKey($orig)) { continue }
+
+            $spec = $ExpectedByInfName[$orig]
+            $sysFile = if ($spec.ContainsKey('SysFileName') -and -not [string]::IsNullOrWhiteSpace([string]$spec.SysFileName)) { [string]$spec.SysFileName } else { $script:NuddcParentSysName }
+            $expSys  = if ($spec.ContainsKey('ExpectedSysSha256') -and $null -ne $spec.ExpectedSysSha256) { [string]$spec.ExpectedSysSha256 } else { '' }
+            $expInf  = if ($spec.ContainsKey('ExpectedInfSha256') -and $null -ne $spec.ExpectedInfSha256) { [string]$spec.ExpectedInfSha256 } else { '' }
+            if ([string]::IsNullOrWhiteSpace($expSys) -or [string]::IsNullOrWhiteSpace($expInf)) { continue }
+
+            $dsInfo = Get-NuddcPublicDriverStorePackageInfo -OemInf $oem -ExpectedSysFileName $sysFile
+            if ($null -ne $dsInfo) {
+                $infShaVal = if ($null -ne $dsInfo.InfSha256) { [string]$dsInfo.InfSha256 } else { '' }
+                $sysShaVal = if ($null -ne $dsInfo.SysSha256) { [string]$dsInfo.SysSha256 } else { '' }
+                $infMatch = (-not [string]::IsNullOrWhiteSpace($infShaVal)) -and ($infShaVal -ieq $expInf)
+                $sysMatch = ([bool]$dsInfo.SysExists) -and (-not [string]::IsNullOrWhiteSpace($sysShaVal)) -and ($sysShaVal -ieq $expSys)
+                if ($infMatch -and (-not $sysMatch)) {
+                    $collisions.Add([PSCustomObject]@{
+                        OemInf      = $oem
+                        OriginalInf = $orig
+                        SysFileName = $sysFile
+                    })
+                }
+            }
+        }
+    }
+    return $collisions.ToArray()
+}
+
 function Clear-NuddcPublicSameInfBoundCollision {
     <#
     .SYNOPSIS
@@ -1584,16 +1706,19 @@ function Clear-NuddcPublicSameInfBoundCollision {
         for in-place Public Edition upgrades (Hybrid -> Hybrid or Direct -> Direct):
         when ANY currently bound custom OEM package (nuddc_hybrid.inf, nuddc_direct.inf,
         nuddc_asio_only.inf, nuddc_drv.inf, or nuddc_ks.inf) has identical INF SHA-256 to
-        the staged INF while its DriverStore .sys SHA-256 differs, releases ONLY the bound
-        parent custom OEM package via 'pnputil /delete-driver <parent_oem> /uninstall /force'
-        (NEVER /uninstall on nuddc_ks.inf!), waits for NUDDC_ENUM to disconnect, removes
-        disconnected KS phantoms & stale unbound packages, re-scans DriverStore oem*.inf,
-        and returns ParentRebootRequired / RemainingCollisions / CollisionCleared.
+        the staged INF while its DriverStore .sys SHA-256 differs, backs up ONLY bound
+        custom NU-DDC DriverStore folder(s) into $env:TEMP (when -PreSwitchState is passed),
+        releases ONLY the bound parent custom OEM package via
+        'pnputil /delete-driver <parent_oem> /uninstall /force' (NEVER /uninstall on
+        nuddc_ks.inf!), waits for NUDDC_ENUM to disconnect, removes disconnected KS
+        phantoms & stale unbound packages, re-scans DriverStore oem*.inf, and returns
+        ParentRebootRequired / RemainingCollisions / CollisionCleared.
     #>
     param(
         [Parameter(Mandatory = $true)][hashtable]$ExpectedByInfName,
         [string[]]$ExpectedInfPaths          = @(),
         [ref]$DriverModified,
+        [object]$PreSwitchState              = $null,
         [string[]]$BoundOemInfs              = $null,
         [object[]]$ParentDevices             = $null,
         [object[]]$PostScanPackages          = $null,
@@ -1605,7 +1730,14 @@ function Clear-NuddcPublicSameInfBoundCollision {
     )
 
     $useSyntheticMap = $PSBoundParameters.ContainsKey('DriverStorePackageMap') -and ($null -ne $DriverStorePackageMap)
-    if (-not $useSyntheticMap) {
+    $needNativeInterop = (-not $useSyntheticMap) -or
+        (-not $PSBoundParameters.ContainsKey('BoundOemInfs')) -or
+        (-not $PSBoundParameters.ContainsKey('ParentDevices')) -or
+        (-not $PSBoundParameters.ContainsKey('PostScanPackages')) -or
+        ($null -eq $WaitKsAbsentRunner) -or
+        ($null -eq $PhantomCleanRunner) -or
+        ($null -eq $StaleCleanRunner)
+    if ($needNativeInterop) {
         Ensure-NuddcNativeInterops
     }
 
@@ -1673,6 +1805,7 @@ function Clear-NuddcPublicSameInfBoundCollision {
             ReleasedParents      = @()
             RebootRequired       = $false
             ParentRebootRequired = $false
+            RollbackBackupDir    = ''
         }
     }
 
@@ -1709,8 +1842,32 @@ function Clear-NuddcPublicSameInfBoundCollision {
     $rebootRequired       = $false
     $parentRebootRequired = $false
     $releasedParents      = New-Object System.Collections.Generic.List[string]
+    $rollbackBackupDir    = ''
 
     if ($boundParentOems.Count -gt 0) {
+        # TA-T1-6: Copy ONLY bound custom NU-DDC DriverStore folder(s) into $env:TEMP BEFORE
+        # deleting the bound parent package so catch-block rollback can re-stage & restore cleanly.
+        if ($null -ne $PreSwitchState -and
+            $PreSwitchState.PSObject.Properties['ParentWasNuddcDrv'] -and
+            [bool]$PreSwitchState.ParentWasNuddcDrv) {
+            $existingBackup = if ($PreSwitchState.PSObject.Properties['RollbackBackupDir'] -and $PreSwitchState.RollbackBackupDir) {
+                [string]$PreSwitchState.RollbackBackupDir
+            } else { '' }
+            if ([string]::IsNullOrWhiteSpace($existingBackup)) {
+                try {
+                    $bkRes = Backup-NuddcPublicCustomDriverStoreForRollback -PreSwitchState $PreSwitchState
+                    if ($null -ne $bkRes -and $bkRes.BackedUp) {
+                        $rollbackBackupDir = $bkRes.BackupDir
+                        Write-Host ("[INFO] Backed up bound custom DriverStore package(s) for rollback: {0}" -f $bkRes.BackupDir) -ForegroundColor DarkGray
+                    }
+                } catch {
+                    Write-Warning ("Could not back up bound custom DriverStore package for rollback: {0}" -f $_.Exception.Message)
+                }
+            } else {
+                $rollbackBackupDir = $existingBackup
+            }
+        }
+
         # Arm rollback protection BEFORE modifying the active bound driver.
         if ($null -ne $DriverModified) {
             $DriverModified.Value = $true
@@ -1768,59 +1925,12 @@ function Clear-NuddcPublicSameInfBoundCollision {
     if ($null -ne $staleRes -and $staleRes.RebootRequired) { $rebootRequired = $true }
 
     # TA-T1-6: Re-scan DriverStore oem*.inf after release/cleanup to verify whether any same-INF mismatch still blocks staging
-    $remainingCollisions = New-Object System.Collections.Generic.List[object]
-    if ($PSBoundParameters.ContainsKey('PostScanPackages')) {
-        $postPkgs = if ($null -eq $PostScanPackages) { @() } else { @($PostScanPackages | Where-Object { $null -ne $_ }) }
-        foreach ($dsPostInfo in @($postPkgs)) {
-            $postOem  = if ($dsPostInfo.PSObject.Properties['OemInf'] -and $dsPostInfo.OemInf) { (Split-Path -Leaf ([string]$dsPostInfo.OemInf).Trim()).ToLowerInvariant() } else { '' }
-            $postOrig = if ($dsPostInfo.PSObject.Properties['OriginalInf'] -and $dsPostInfo.OriginalInf) { ([string]$dsPostInfo.OriginalInf).ToLowerInvariant() } else { '' }
-            if ($postOem -notmatch '(?i)^oem\d+\.inf$' -or (-not $ExpectedByInfName.ContainsKey($postOrig))) { continue }
-            $specPost = $ExpectedByInfName[$postOrig]
-            $sysFilePost = if ($specPost.ContainsKey('SysFileName') -and -not [string]::IsNullOrWhiteSpace([string]$specPost.SysFileName)) { [string]$specPost.SysFileName } else { $script:NuddcParentSysName }
-            $expSysPost  = if ($specPost.ContainsKey('ExpectedSysSha256') -and $null -ne $specPost.ExpectedSysSha256) { [string]$specPost.ExpectedSysSha256 } else { '' }
-            $expInfPost  = if ($specPost.ContainsKey('ExpectedInfSha256') -and $null -ne $specPost.ExpectedInfSha256) { [string]$specPost.ExpectedInfSha256 } else { '' }
-            if ([string]::IsNullOrWhiteSpace($expSysPost) -or [string]::IsNullOrWhiteSpace($expInfPost)) { continue }
-            $infPostMatch = (-not [string]::IsNullOrWhiteSpace([string]$dsPostInfo.InfSha256)) -and ([string]$dsPostInfo.InfSha256 -ieq $expInfPost)
-            $sysPostMatch = ([bool]$dsPostInfo.SysExists) -and (-not [string]::IsNullOrWhiteSpace([string]$dsPostInfo.SysSha256)) -and ([string]$dsPostInfo.SysSha256 -ieq $expSysPost)
-            if ($infPostMatch -and (-not $sysPostMatch)) {
-                $remainingCollisions.Add([PSCustomObject]@{
-                    OemInf      = $postOem
-                    OriginalInf = $postOrig
-                    SysFileName = $sysFilePost
-                })
-            }
-        }
+    $remArr = @(if ($PSBoundParameters.ContainsKey('PostScanPackages')) {
+        Find-NuddcPublicSameInfCollisions -ExpectedByInfName $ExpectedByInfName -Packages $PostScanPackages
     } else {
-        $infDirPost = Join-Path $env:SystemRoot 'inf'
-        if (Test-Path -LiteralPath $infDirPost) {
-            $postOemFiles = @(Get-ChildItem -LiteralPath $infDirPost -Filter 'oem*.inf' -File -ErrorAction SilentlyContinue)
-            foreach ($f in @($postOemFiles)) {
-                $postOem = $f.Name.ToLowerInvariant()
-                if ($postOem -notmatch '(?i)^oem\d+\.inf$') { continue }
-                $postDs = [NuddcPublicInterop]::GetDriverStoreLocation($postOem)
-                if ([string]::IsNullOrWhiteSpace($postDs)) { continue }
-                $postOrig = (Split-Path -Leaf $postDs).ToLowerInvariant()
-                if (-not $ExpectedByInfName.ContainsKey($postOrig)) { continue }
+        Find-NuddcPublicSameInfCollisions -ExpectedByInfName $ExpectedByInfName
+    })
 
-                $specPost = $ExpectedByInfName[$postOrig]
-                $sysFilePost = if ($specPost.ContainsKey('SysFileName') -and -not [string]::IsNullOrWhiteSpace([string]$specPost.SysFileName)) { [string]$specPost.SysFileName } else { $script:NuddcParentSysName }
-                $expSysPost  = if ($specPost.ContainsKey('ExpectedSysSha256') -and $null -ne $specPost.ExpectedSysSha256) { [string]$specPost.ExpectedSysSha256 } else { '' }
-                $expInfPost  = if ($specPost.ContainsKey('ExpectedInfSha256') -and $null -ne $specPost.ExpectedInfSha256) { [string]$specPost.ExpectedInfSha256 } else { '' }
-                if ([string]::IsNullOrWhiteSpace($expSysPost) -or [string]::IsNullOrWhiteSpace($expInfPost)) { continue }
-
-                $dsPostInfo = Get-NuddcPublicDriverStorePackageInfo -OemInf $postOem -ExpectedSysFileName $sysFilePost
-                if ($null -ne $dsPostInfo -and (-not [string]::IsNullOrWhiteSpace([string]$dsPostInfo.InfSha256)) -and ($dsPostInfo.InfSha256 -ieq $expInfPost) -and (-not ($dsPostInfo.SysExists -and ($dsPostInfo.SysSha256 -ieq $expSysPost)))) {
-                    $remainingCollisions.Add([PSCustomObject]@{
-                        OemInf      = $postOem
-                        OriginalInf = $postOrig
-                        SysFileName = $sysFilePost
-                    })
-                }
-            }
-        }
-    }
-
-    $remArr = @($remainingCollisions.ToArray())
     return [PSCustomObject]@{
         CollisionDetected    = $true
         CollisionCleared     = ($remArr.Count -eq 0)
@@ -1828,6 +1938,7 @@ function Clear-NuddcPublicSameInfBoundCollision {
         ReleasedParents      = @($releasedParents.ToArray())
         RebootRequired       = $rebootRequired
         ParentRebootRequired = $parentRebootRequired
+        RollbackBackupDir    = $rollbackBackupDir
     }
 }
 
@@ -2893,15 +3004,350 @@ function Get-NuddcPublicPreSwitchState {
     $baselineMm = Get-NuddcPublicKsMmdevapiEndpointReport
 
     return [PSCustomObject]@{
-        ParentWasNuddcDrv         = $parentWasNuddc
-        PreviousEdition           = $prevEdition
-        ParentOemInf              = $parentOem
-        ParentDriverStoreInf      = $parentDsInf
-        KsChildPresent            = (@($liveKids).Count -gt 0)
-        KsOemInf                  = $ksOem
-        KsDriverStoreInf          = $ksDsInf
-        PreviousEnableWasapiChild = $prevEnableWasapi
-        BaselineMmdevapiReport    = $baselineMm
+        ParentWasNuddcDrv          = $parentWasNuddc
+        PreviousEdition            = $prevEdition
+        ParentOemInf               = $parentOem
+        ParentDriverStoreInf       = $parentDsInf
+        KsChildPresent             = (@($liveKids).Count -gt 0)
+        KsOemInf                   = $ksOem
+        KsDriverStoreInf           = $ksDsInf
+        PreviousEnableWasapiChild  = $prevEnableWasapi
+        BaselineMmdevapiReport     = $baselineMm
+        RollbackBackupDir          = ''
+        BackupParentDriverStoreInf = ''
+        BackupParentInfSha256      = ''
+        BackupParentSysSha256      = ''
+        BackupKsDriverStoreInf     = ''
+        BackupKsInfSha256          = ''
+        BackupKsSysSha256          = ''
+    }
+}
+
+function Copy-NuddcPublicDriverStoreDirForRollback {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$DestinationDir
+    )
+    if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
+        throw ("Source DriverStore directory not found: {0}" -f $SourceDir)
+    }
+    [void][System.IO.Directory]::CreateDirectory($DestinationDir)
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $entries = @(Get-ChildItem -LiteralPath $SourceDir -Force -ErrorAction Stop)
+    foreach ($entry in @($entries)) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        if ($entry -is [System.IO.DirectoryInfo]) {
+            Copy-NuddcPublicDriverStoreDirForRollback -SourceDir $entry.FullName -DestinationDir (Join-Path $DestinationDir $entry.Name)
+            continue
+        }
+        if ($entry.Extension -ieq '.pnf') { continue }
+        $dstFile = Join-Path $DestinationDir $entry.Name
+        $inStream = [System.IO.File]::Open($entry.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+        try {
+            $outStream = [System.IO.File]::Create($dstFile)
+            try {
+                $inStream.CopyTo($outStream)
+            } finally {
+                $outStream.Dispose()
+            }
+        } finally {
+            $inStream.Dispose()
+        }
+    }
+}
+
+function Remove-NuddcPublicRollbackBackup {
+    param(
+        [AllowEmptyString()][string]$BackupDir = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($BackupDir)) { return }
+    try {
+        $fullDir = Resolve-NuddcPublicFullPath -Path $BackupDir
+        $leaf = Split-Path -Leaf $fullDir
+        if ($leaf -notmatch '^nuddc_rollback_[0-9]+_[0-9A-Fa-f]{12}$') {
+            Write-Warning ("Refusing to delete unexpected rollback backup path: {0}" -f $fullDir)
+            return
+        }
+        if (Test-Path -LiteralPath $fullDir -PathType Container) {
+            Remove-Item -LiteralPath $fullDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Write-Warning ("Could not remove temporary rollback backup '{0}': {1}" -f $BackupDir, $_.Exception.Message)
+    }
+}
+
+function Backup-NuddcPublicCustomDriverStoreForRollback {
+    <#
+    .SYNOPSIS
+        Copies ONLY currently bound custom NU-DDC DriverStore folder(s) (parent
+        nuddc_hybrid.inf / nuddc_direct.inf / nuddc_asio_only.inf / nuddc_drv.inf
+        + live nuddc_ks.inf when Hybrid) into a temporary rollback backup folder
+        under $env:TEMP so Invoke-NuddcPublicSafeRollbackRestore can re-stage and
+        restore them if TA-T1-6 same-INF collision release deletes the live
+        DriverStore\FileRepository folder before a later error aborts switching.
+        NEVER copies, exports, or touches third-party OEM drivers.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$PreSwitchState,
+        [string]$BackupRootParent = ''
+    )
+    if ($null -eq $PreSwitchState -or
+        (-not $PreSwitchState.PSObject.Properties['ParentWasNuddcDrv']) -or
+        (-not [bool]$PreSwitchState.ParentWasNuddcDrv)) {
+        return [PSCustomObject]@{
+            BackedUp        = $false
+            BackupDir       = ''
+            BackupParentInf = ''
+            BackupKsInf     = ''
+            Message         = 'Previous driver is not custom nuddc_drv; refusing to back up non-custom driver.'
+        }
+    }
+
+    $parentDsInf = if ($PreSwitchState.PSObject.Properties['ParentDriverStoreInf'] -and $PreSwitchState.ParentDriverStoreInf) {
+        [string]$PreSwitchState.ParentDriverStoreInf
+    } else { '' }
+    if ([string]::IsNullOrWhiteSpace($parentDsInf) -or (-not (Test-Path -LiteralPath $parentDsInf -PathType Leaf))) {
+        return [PSCustomObject]@{
+            BackedUp        = $false
+            BackupDir       = ''
+            BackupParentInf = ''
+            BackupKsInf     = ''
+            Message         = 'Bound custom parent DriverStore INF not found on disk.'
+        }
+    }
+
+    $parentLeaf = (Split-Path -Leaf $parentDsInf).ToLowerInvariant()
+    if (@($script:NuddcCustomParentInfNames) -notcontains $parentLeaf) {
+        return [PSCustomObject]@{
+            BackedUp        = $false
+            BackupDir       = ''
+            BackupParentInf = ''
+            BackupKsInf     = ''
+            Message         = ("Refusing to back up non-custom parent INF '{0}'." -f $parentLeaf)
+        }
+    }
+
+    $parentDsDir = Split-Path -Parent $parentDsInf
+    if ([string]::IsNullOrWhiteSpace($parentDsDir) -or (-not (Test-Path -LiteralPath $parentDsDir -PathType Container))) {
+        return [PSCustomObject]@{
+            BackedUp        = $false
+            BackupDir       = ''
+            BackupParentInf = ''
+            BackupKsInf     = ''
+            Message         = 'Bound custom parent DriverStore folder not found on disk.'
+        }
+    }
+
+    $tempBase = if (-not [string]::IsNullOrWhiteSpace($BackupRootParent)) {
+        Resolve-NuddcPublicFullPath -Path $BackupRootParent
+    } else {
+        [System.IO.Path]::GetTempPath()
+    }
+    $backupDirName = "nuddc_rollback_{0}_{1}" -f $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 12))
+    $backupDir = Join-Path $tempBase $backupDirName
+
+    $backupParentInf = ''
+    $backupParentInfSha = ''
+    $backupParentSysSha = ''
+    $backupKsInf = ''
+    $backupKsInfSha = ''
+    $backupKsSysSha = ''
+
+    try {
+        [void][System.IO.Directory]::CreateDirectory($backupDir)
+        $parentDstDir = Join-Path $backupDir 'parent'
+        Copy-NuddcPublicDriverStoreDirForRollback -SourceDir $parentDsDir -DestinationDir $parentDstDir
+
+        $candParentInf = Join-Path $parentDstDir $parentLeaf
+        if (-not (Test-Path -LiteralPath $candParentInf -PathType Leaf)) {
+            throw ("Backed-up parent INF missing after copy: {0}" -f $candParentInf)
+        }
+        $backupParentInf = $candParentInf
+        try { $backupParentInfSha = Get-NuddcPublicFileSha256 -Path $backupParentInf } catch { $backupParentInfSha = '' }
+        $bkParentSys = Join-Path $parentDstDir $script:NuddcParentSysName
+        if (Test-Path -LiteralPath $bkParentSys -PathType Leaf) {
+            try { $backupParentSysSha = Get-NuddcPublicFileSha256 -Path $bkParentSys } catch { $backupParentSysSha = '' }
+        }
+
+        $ksDsInf = if ($PreSwitchState.PSObject.Properties['KsDriverStoreInf'] -and $PreSwitchState.KsDriverStoreInf) {
+            [string]$PreSwitchState.KsDriverStoreInf
+        } else { '' }
+        if (-not [string]::IsNullOrWhiteSpace($ksDsInf) -and (Test-Path -LiteralPath $ksDsInf -PathType Leaf)) {
+            $ksLeaf = (Split-Path -Leaf $ksDsInf).ToLowerInvariant()
+            if (@($script:NuddcCustomChildInfNames) -contains $ksLeaf) {
+                $ksDsDir = Split-Path -Parent $ksDsInf
+                if (-not [string]::IsNullOrWhiteSpace($ksDsDir) -and (Test-Path -LiteralPath $ksDsDir -PathType Container)) {
+                    $ksDstDir = Join-Path $backupDir 'ks'
+                    Copy-NuddcPublicDriverStoreDirForRollback -SourceDir $ksDsDir -DestinationDir $ksDstDir
+                    $candKsInf = Join-Path $ksDstDir $ksLeaf
+                    if (Test-Path -LiteralPath $candKsInf -PathType Leaf) {
+                        $backupKsInf = $candKsInf
+                        try { $backupKsInfSha = Get-NuddcPublicFileSha256 -Path $backupKsInf } catch { $backupKsInfSha = '' }
+                        $bkKsSys = Join-Path $ksDstDir $script:NuddcKsSysName
+                        if (Test-Path -LiteralPath $bkKsSys -PathType Leaf) {
+                            try { $backupKsSysSha = Get-NuddcPublicFileSha256 -Path $bkKsSys } catch { $backupKsSysSha = '' }
+                        }
+                    }
+                }
+            }
+        }
+
+        $PreSwitchState | Add-Member -MemberType NoteProperty -Name 'RollbackBackupDir'          -Value $backupDir          -Force
+        $PreSwitchState | Add-Member -MemberType NoteProperty -Name 'BackupParentDriverStoreInf' -Value $backupParentInf    -Force
+        $PreSwitchState | Add-Member -MemberType NoteProperty -Name 'BackupParentInfSha256'      -Value $backupParentInfSha -Force
+        $PreSwitchState | Add-Member -MemberType NoteProperty -Name 'BackupParentSysSha256'      -Value $backupParentSysSha -Force
+        $PreSwitchState | Add-Member -MemberType NoteProperty -Name 'BackupKsDriverStoreInf'     -Value $backupKsInf        -Force
+        $PreSwitchState | Add-Member -MemberType NoteProperty -Name 'BackupKsInfSha256'          -Value $backupKsInfSha     -Force
+        $PreSwitchState | Add-Member -MemberType NoteProperty -Name 'BackupKsSysSha256'          -Value $backupKsSysSha     -Force
+
+        return [PSCustomObject]@{
+            BackedUp        = $true
+            BackupDir       = $backupDir
+            BackupParentInf = $backupParentInf
+            BackupKsInf     = $backupKsInf
+            Message         = 'Backed up bound custom NU-DDC DriverStore package(s) for safe rollback.'
+        }
+    } catch {
+        Remove-NuddcPublicRollbackBackup -BackupDir $backupDir
+        throw
+    }
+}
+
+function Clear-NuddcPublicRollbackReverseCollision {
+    <#
+    .SYNOPSIS
+        Clears reverse DriverStore same-INF deduplication collisions before rollback re-stages
+        backed-up custom NU-DDC packages (e.g. when a same-INF upgrade failed in Step 7-10 after
+        staging or binding the new .sys under the identical .inf SHA-256).
+        Invokes Clear-NuddcPublicSameInfBoundCollision WITHOUT -PreSwitchState (preserving the
+        temporary rollback backup) and NEVER passes /uninstall on nuddc_ks.inf.
+    #>
+    param(
+        [AllowEmptyString()][string]$ParentInfPath = '',
+        [bool]$ParentFromBackup = $false,
+        [AllowEmptyString()][string]$ParentInfSha256 = '',
+        [AllowEmptyString()][string]$ParentSysSha256 = '',
+        [AllowEmptyString()][string]$KsInfPath = '',
+        [bool]$KsFromBackup = $false,
+        [AllowEmptyString()][string]$KsInfSha256 = '',
+        [AllowEmptyString()][string]$KsSysSha256 = '',
+        [scriptblock]$CollisionClearRunner = $null,
+        [scriptblock]$PhantomCleanRunner   = $null,
+        [scriptblock]$StaleCleanRunner     = $null
+    )
+    if ((-not $ParentFromBackup) -and (-not $KsFromBackup)) {
+        return [PSCustomObject]@{
+            Attempted        = $false
+            CollisionCleared = $false
+            RebootRequired   = $false
+            ExpectedInfPaths = @()
+        }
+    }
+
+    $rbExpectedMap = @{}
+    $rbExpInfList = New-Object System.Collections.Generic.List[string]
+
+    if (-not [string]::IsNullOrWhiteSpace($ParentInfPath) -and (Test-Path -LiteralPath $ParentInfPath -PathType Leaf)) {
+        $pOrig = (Split-Path -Leaf $ParentInfPath).ToLowerInvariant()
+        if (@($script:NuddcCustomParentInfNames) -contains $pOrig) {
+            $rbExpInfList.Add($ParentInfPath)
+            if ($ParentFromBackup) {
+                $pInfSha = $ParentInfSha256
+                if ([string]::IsNullOrWhiteSpace($pInfSha)) {
+                    try { $pInfSha = Get-NuddcPublicFileSha256 -Path $ParentInfPath } catch { $pInfSha = '' }
+                }
+                $pSysSha = $ParentSysSha256
+                if ([string]::IsNullOrWhiteSpace($pSysSha)) {
+                    $pSysPath = Join-Path (Split-Path -Parent $ParentInfPath) $script:NuddcParentSysName
+                    if (Test-Path -LiteralPath $pSysPath -PathType Leaf) {
+                        try { $pSysSha = Get-NuddcPublicFileSha256 -Path $pSysPath } catch { $pSysSha = '' }
+                    }
+                }
+                if ((-not [string]::IsNullOrWhiteSpace($pInfSha)) -and (-not [string]::IsNullOrWhiteSpace($pSysSha))) {
+                    $rbExpectedMap[$pOrig] = @{
+                        SysFileName       = $script:NuddcParentSysName
+                        ExpectedSysSha256 = $pSysSha
+                        ExpectedInfSha256 = $pInfSha
+                    }
+                }
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($KsInfPath) -and (Test-Path -LiteralPath $KsInfPath -PathType Leaf)) {
+        $kOrig = (Split-Path -Leaf $KsInfPath).ToLowerInvariant()
+        if (@($script:NuddcCustomChildInfNames) -contains $kOrig) {
+            if (-not $rbExpInfList.Contains($KsInfPath)) { $rbExpInfList.Add($KsInfPath) }
+            if ($KsFromBackup) {
+                $kInfSha = $KsInfSha256
+                if ([string]::IsNullOrWhiteSpace($kInfSha)) {
+                    try { $kInfSha = Get-NuddcPublicFileSha256 -Path $KsInfPath } catch { $kInfSha = '' }
+                }
+                $kSysSha = $KsSysSha256
+                if ([string]::IsNullOrWhiteSpace($kSysSha)) {
+                    $kSysPath = Join-Path (Split-Path -Parent $KsInfPath) $script:NuddcKsSysName
+                    if (Test-Path -LiteralPath $kSysPath -PathType Leaf) {
+                        try { $kSysSha = Get-NuddcPublicFileSha256 -Path $kSysPath } catch { $kSysSha = '' }
+                    }
+                }
+                if ((-not [string]::IsNullOrWhiteSpace($kInfSha)) -and (-not [string]::IsNullOrWhiteSpace($kSysSha))) {
+                    $rbExpectedMap[$kOrig] = @{
+                        SysFileName       = $script:NuddcKsSysName
+                        ExpectedSysSha256 = $kSysSha
+                        ExpectedInfSha256 = $kInfSha
+                    }
+                }
+            }
+        }
+    }
+
+    $rbExpInfPaths = @($rbExpInfList.ToArray())
+    if ($rbExpectedMap.Count -eq 0) {
+        return [PSCustomObject]@{
+            Attempted        = $false
+            CollisionCleared = $false
+            RebootRequired   = $false
+            ExpectedInfPaths = $rbExpInfPaths
+        }
+    }
+
+    $rebootRequired = $false
+    # Invoke WITHOUT -PreSwitchState so the active temporary rollback backup dir is preserved.
+    $rbCol = if ($null -ne $CollisionClearRunner) {
+        & $CollisionClearRunner $rbExpectedMap $rbExpInfPaths
+    } else {
+        Clear-NuddcPublicSameInfBoundCollision -ExpectedByInfName $rbExpectedMap -ExpectedInfPaths $rbExpInfPaths
+    }
+    if ($null -ne $rbCol -and $rbCol.PSObject.Properties['RebootRequired'] -and [bool]$rbCol.RebootRequired) {
+        $rebootRequired = $true
+    }
+    $cleared = ($null -ne $rbCol -and $rbCol.PSObject.Properties['CollisionCleared'] -and [bool]$rbCol.CollisionCleared)
+
+    if (-not $cleared) {
+        $rbPh = if ($null -ne $PhantomCleanRunner) {
+            & $PhantomCleanRunner
+        } else {
+            Remove-NuddcPublicDisconnectedStaleKsPhantoms
+        }
+        if ($null -ne $rbPh -and $rbPh.PSObject.Properties['RebootRequired'] -and [bool]$rbPh.RebootRequired) {
+            $rebootRequired = $true
+        }
+
+        $rbStale = if ($null -ne $StaleCleanRunner) {
+            & $StaleCleanRunner $rbExpInfPaths
+        } else {
+            Remove-NuddcPublicStaleUnboundPackages -ExpectedInfPaths $rbExpInfPaths
+        }
+        if ($null -ne $rbStale -and $rbStale.PSObject.Properties['RebootRequired'] -and [bool]$rbStale.RebootRequired) {
+            $rebootRequired = $true
+        }
+    }
+
+    return [PSCustomObject]@{
+        Attempted        = $true
+        CollisionCleared = $cleared
+        RebootRequired   = $rebootRequired
+        ExpectedInfPaths = $rbExpInfPaths
     }
 }
 
@@ -2911,6 +3357,10 @@ function Invoke-NuddcPublicSafeRollbackRestore {
         Best-effort zero-zombie rollback when a live switch fails after mutating the parent binding.
         Restores the previously bound custom DriverStore parent INF first (and in-place KS INF for
         Hybrid) without ever issuing /uninstall on nuddc_ks.inf or deleting third-party drivers.
+        Falls back to temporary custom rollback backups when the original DriverStore folder was
+        deleted during TA-T1-6 same-INF collision release, clears any reverse same-INF DriverStore
+        deduplication collision before re-staging via Invoke-NuddcPublicStageDriverInf, and accepts
+        the newly assigned oem*.inf.
     #>
     param(
         [Parameter(Mandatory = $true)]$PreSwitchState,
@@ -2924,17 +3374,45 @@ function Invoke-NuddcPublicSafeRollbackRestore {
             Message        = 'Previous driver was not nuddc_drv; skipping automatic custom rollback.'
         }
     }
-    if ([string]::IsNullOrWhiteSpace($PreSwitchState.ParentDriverStoreInf) -or
-        -not (Test-Path -LiteralPath $PreSwitchState.ParentDriverStoreInf -PathType Leaf)) {
+
+    $prevEdition = if ($PreSwitchState.PSObject.Properties['PreviousEdition'] -and $PreSwitchState.PreviousEdition) {
+        [string]$PreSwitchState.PreviousEdition
+    } else { '' }
+
+    $parentInfToUse = ''
+    $parentFromBackup = $false
+    $liveParentDsInf = if ($PreSwitchState.PSObject.Properties['ParentDriverStoreInf'] -and $PreSwitchState.ParentDriverStoreInf) {
+        [string]$PreSwitchState.ParentDriverStoreInf
+    } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($liveParentDsInf) -and
+        (Test-Path -LiteralPath $liveParentDsInf -PathType Leaf)) {
+        $parentInfToUse = $liveParentDsInf
+    } elseif ($PreSwitchState.PSObject.Properties['BackupParentDriverStoreInf'] -and
+        (-not [string]::IsNullOrWhiteSpace([string]$PreSwitchState.BackupParentDriverStoreInf)) -and
+        (Test-Path -LiteralPath ([string]$PreSwitchState.BackupParentDriverStoreInf) -PathType Leaf)) {
+        $bkParentLeaf = (Split-Path -Leaf ([string]$PreSwitchState.BackupParentDriverStoreInf)).ToLowerInvariant()
+        if (@($script:NuddcCustomParentInfNames) -contains $bkParentLeaf) {
+            $parentInfToUse = [string]$PreSwitchState.BackupParentDriverStoreInf
+            $parentFromBackup = $true
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($parentInfToUse)) {
         return [PSCustomObject]@{
             Attempted      = $false
             Restored       = $false
             RebootRequired = $false
-            Message        = 'Previous DriverStore parent INF is no longer present on disk; cannot auto-restore.'
+            Message        = 'Previous DriverStore parent INF is no longer present on disk and no rollback backup is available; cannot auto-restore.'
         }
     }
 
-    Write-Warning ("Attempting zero-zombie rollback to previous {0} driver ({1})..." -f $(if ($PreSwitchState.PreviousEdition) { $PreSwitchState.PreviousEdition } else { 'custom' }), $PreSwitchState.ParentOemInf)
+    $origParentLabel = if ($PreSwitchState.PSObject.Properties['ParentOemInf'] -and -not [string]::IsNullOrWhiteSpace([string]$PreSwitchState.ParentOemInf)) {
+        (Split-Path -Leaf ([string]$PreSwitchState.ParentOemInf).Trim()).ToLowerInvariant()
+    } else {
+        (Split-Path -Leaf $parentInfToUse).ToLowerInvariant()
+    }
+    $backupNote = if ($parentFromBackup) { ', from rollback backup' } else { '' }
+    Write-Warning ("Attempting zero-zombie rollback to previous {0} driver ({1}{2})..." -f $(if ($prevEdition) { $prevEdition } else { 'custom' }), $origParentLabel, $backupNote)
     $reboot = $false
     try {
         $targetParentIds = @($ParentInstanceIds | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
@@ -2943,13 +3421,131 @@ function Invoke-NuddcPublicSafeRollbackRestore {
         }
         $expectedCount = [Math]::Max(1, $targetParentIds.Count)
 
+        $parentBindInfPath = $parentInfToUse
+        $targetParentOem = if ($PreSwitchState.PSObject.Properties['ParentOemInf'] -and -not [string]::IsNullOrWhiteSpace([string]$PreSwitchState.ParentOemInf)) {
+            (Split-Path -Leaf ([string]$PreSwitchState.ParentOemInf).Trim()).ToLowerInvariant()
+        } else { '' }
+        $parentExpectedOrigInf = (Split-Path -Leaf $parentInfToUse).ToLowerInvariant()
+        $parentExpectedInfSha = if ($PreSwitchState.PSObject.Properties['BackupParentInfSha256'] -and $PreSwitchState.BackupParentInfSha256) {
+            [string]$PreSwitchState.BackupParentInfSha256
+        } else { '' }
+        $parentExpectedSysSha = if ($PreSwitchState.PSObject.Properties['BackupParentSysSha256'] -and $PreSwitchState.BackupParentSysSha256) {
+            [string]$PreSwitchState.BackupParentSysSha256
+        } else { '' }
+
+        $ksInfToUse = ''
+        $ksBindInfPath = ''
+        $ksFromBackup = $false
+        $targetKsOem = if ($PreSwitchState.PSObject.Properties['KsOemInf'] -and -not [string]::IsNullOrWhiteSpace([string]$PreSwitchState.KsOemInf)) {
+            (Split-Path -Leaf ([string]$PreSwitchState.KsOemInf).Trim()).ToLowerInvariant()
+        } else { '' }
+        $ksExpectedInfSha = if ($PreSwitchState.PSObject.Properties['BackupKsInfSha256'] -and $PreSwitchState.BackupKsInfSha256) {
+            [string]$PreSwitchState.BackupKsInfSha256
+        } else { '' }
+        $ksExpectedSysSha = if ($PreSwitchState.PSObject.Properties['BackupKsSysSha256'] -and $PreSwitchState.BackupKsSysSha256) {
+            [string]$PreSwitchState.BackupKsSysSha256
+        } else { '' }
+
+        if ($prevEdition -eq 'Hybrid') {
+            $liveKsDsInf = if ($PreSwitchState.PSObject.Properties['KsDriverStoreInf'] -and $PreSwitchState.KsDriverStoreInf) {
+                [string]$PreSwitchState.KsDriverStoreInf
+            } else { '' }
+            if (-not [string]::IsNullOrWhiteSpace($liveKsDsInf) -and
+                (Test-Path -LiteralPath $liveKsDsInf -PathType Leaf)) {
+                $ksInfToUse = $liveKsDsInf
+                $ksBindInfPath = $ksInfToUse
+            } elseif ($PreSwitchState.PSObject.Properties['BackupKsDriverStoreInf'] -and
+                (-not [string]::IsNullOrWhiteSpace([string]$PreSwitchState.BackupKsDriverStoreInf)) -and
+                (Test-Path -LiteralPath ([string]$PreSwitchState.BackupKsDriverStoreInf) -PathType Leaf)) {
+                $bkKsLeaf = (Split-Path -Leaf ([string]$PreSwitchState.BackupKsDriverStoreInf)).ToLowerInvariant()
+                if (@($script:NuddcCustomChildInfNames) -contains $bkKsLeaf) {
+                    $ksInfToUse = [string]$PreSwitchState.BackupKsDriverStoreInf
+                    $ksBindInfPath = $ksInfToUse
+                    $ksFromBackup = $true
+                }
+            }
+        }
+
+        # Clear any reverse DriverStore same-INF deduplication collision (e.g. post-Step-7/8/9/10
+        # failure where the new failing .sys shares the backup's .inf SHA-256) BEFORE re-staging.
+        if ($parentFromBackup -or $ksFromBackup) {
+            $rbRevCol = Clear-NuddcPublicRollbackReverseCollision `
+                -ParentInfPath $parentInfToUse `
+                -ParentFromBackup $parentFromBackup `
+                -ParentInfSha256 $parentExpectedInfSha `
+                -ParentSysSha256 $parentExpectedSysSha `
+                -KsInfPath $ksInfToUse `
+                -KsFromBackup $ksFromBackup `
+                -KsInfSha256 $ksExpectedInfSha `
+                -KsSysSha256 $ksExpectedSysSha
+            if ($null -ne $rbRevCol -and $rbRevCol.RebootRequired) {
+                $reboot = $true
+            }
+        }
+
+        if ($parentFromBackup) {
+            Write-Host ("[INFO] Original DriverStore parent INF ({0}) was deleted; re-staging from rollback backup..." -f $origParentLabel) -ForegroundColor Yellow
+            $parentStageRes = Invoke-NuddcPublicStageDriverInf -InfPath $parentInfToUse
+            if ($parentStageRes.RebootRequired) { $reboot = $true }
+            $restagedParentOem = ''
+            try {
+                $resolvedParent = Resolve-NuddcPublicStagedOemInf -InfPath $parentInfToUse -StageResult $parentStageRes
+                $restagedParentOem = $resolvedParent.OemInf
+                if (-not [string]::IsNullOrWhiteSpace($resolvedParent.DriverStoreInf) -and
+                    (Test-Path -LiteralPath $resolvedParent.DriverStoreInf -PathType Leaf)) {
+                    $parentBindInfPath = $resolvedParent.DriverStoreInf
+                }
+                if ([string]::IsNullOrWhiteSpace($parentExpectedSysSha) -and $resolvedParent.SysSha256) {
+                    $parentExpectedSysSha = [string]$resolvedParent.SysSha256
+                }
+            } catch {
+                Write-Warning ("Could not resolve exact re-staged parent OEM INF from rollback backup: {0}" -f $_.Exception.Message)
+                if (-not [string]::IsNullOrWhiteSpace($parentStageRes.PublishedOemInf)) {
+                    $restagedParentOem = $parentStageRes.PublishedOemInf
+                }
+            }
+            # Accept the newly assigned oem*.inf instead of requiring the deleted old oem*.inf number.
+            $targetParentOem = $restagedParentOem
+        }
+
+        if ($prevEdition -eq 'Hybrid' -and $ksFromBackup -and (-not [string]::IsNullOrWhiteSpace($ksInfToUse))) {
+            $origKsLabel = if ($targetKsOem) { $targetKsOem } else { 'nuddc_ks.inf' }
+            Write-Host ("[INFO] Original DriverStore KS INF ({0}) was deleted; re-staging from rollback backup..." -f $origKsLabel) -ForegroundColor Yellow
+            try {
+                $ksStageRes = Invoke-NuddcPublicStageDriverInf -InfPath $ksInfToUse
+                if ($ksStageRes.RebootRequired) { $reboot = $true }
+                $restagedKsOem = ''
+                try {
+                    $resolvedKs = Resolve-NuddcPublicStagedOemInf -InfPath $ksInfToUse -StageResult $ksStageRes
+                    $restagedKsOem = $resolvedKs.OemInf
+                    if (-not [string]::IsNullOrWhiteSpace($resolvedKs.DriverStoreInf) -and
+                        (Test-Path -LiteralPath $resolvedKs.DriverStoreInf -PathType Leaf)) {
+                        $ksBindInfPath = $resolvedKs.DriverStoreInf
+                    }
+                    if ([string]::IsNullOrWhiteSpace($ksExpectedSysSha) -and $resolvedKs.SysSha256) {
+                        $ksExpectedSysSha = [string]$resolvedKs.SysSha256
+                    }
+                } catch {
+                    Write-Warning ("Could not resolve exact re-staged KS OEM INF from rollback backup: {0}" -f $_.Exception.Message)
+                    if (-not [string]::IsNullOrWhiteSpace($ksStageRes.PublishedOemInf)) {
+                        $restagedKsOem = $ksStageRes.PublishedOemInf
+                    }
+                }
+                # Accept the newly assigned KS oem*.inf instead of requiring the deleted old oem*.inf number.
+                $targetKsOem = $restagedKsOem
+            } catch {
+                Write-Warning ("Could not re-stage KS INF from rollback backup: {0}" -f $_.Exception.Message)
+                $targetKsOem = ''
+            }
+        }
+
         $wantChild = if ($PreSwitchState.PreviousEdition -eq 'Hybrid') { 1 } elseif ($PreSwitchState.PreviousEdition -eq 'Direct') { 0 } else { $PreSwitchState.PreviousEnableWasapiChild }
         if ($wantChild -ge 0 -and $targetParentIds.Count -gt 0) {
             Set-NuddcEnableWasapiChildRegValue -Value $wantChild -InstanceIds $targetParentIds
         }
 
         # Parent-first bind so KMDF parent cleanly manages child PDO without /uninstall on nuddc_ks.inf
-        $bindRes = Invoke-NuddcPublicBindHardwareId -HardwareId $script:NuddcParentHardwareId -InfPath $PreSwitchState.ParentDriverStoreInf
+        $bindRes = Invoke-NuddcPublicBindHardwareId -HardwareId $script:NuddcParentHardwareId -InfPath $parentBindInfPath
         if ($bindRes.RebootRequired) { $reboot = $true }
         if ($wantChild -ge 0 -and $targetParentIds.Count -gt 0) {
             Set-NuddcEnableWasapiChildRegValue -Value $wantChild -InstanceIds $targetParentIds
@@ -2959,9 +3555,6 @@ function Invoke-NuddcPublicSafeRollbackRestore {
         # Verify parent recovery before declaring rollback restored or polling KS child
         $parentVerified = $false
         $parentFailReason = ''
-        $targetParentOem = if ($PreSwitchState.PSObject.Properties['ParentOemInf'] -and -not [string]::IsNullOrWhiteSpace([string]$PreSwitchState.ParentOemInf)) {
-            (Split-Path -Leaf ([string]$PreSwitchState.ParentOemInf).Trim()).ToLowerInvariant()
-        } else { '' }
 
         if (-not $reboot -and $targetParentIds.Count -gt 0) {
             $allParentsOk = $true
@@ -2982,7 +3575,32 @@ function Invoke-NuddcPublicSafeRollbackRestore {
                         }
                         $pSvc = (Get-NuddcDeviceServiceName -Device $pDev)
                         $pOem = if ($pDev.DriverInfPath) { (Split-Path -Leaf ([string]$pDev.DriverInfPath).Trim()).ToLowerInvariant() } else { '' }
-                        $pOemMatch = if ($targetParentOem) { ($pOem -ieq $targetParentOem) } else { $true }
+                        $pOemMatch = $false
+                        if ($targetParentOem) {
+                            if ($pOem -ieq $targetParentOem) {
+                                $pOemMatch = $true
+                            } elseif ($parentFromBackup -and ($pOem -match '(?i)^oem\d+\.inf$')) {
+                                $livePPkg = Get-NuddcPublicDriverStorePackageInfo -OemInf $pOem -ExpectedSysFileName $script:NuddcParentSysName
+                                if ($null -ne $livePPkg -and $livePPkg.IsCustomParent -and ($livePPkg.OriginalInf -ieq $parentExpectedOrigInf)) {
+                                    if ([string]::IsNullOrWhiteSpace($parentExpectedSysSha) -or ($livePPkg.SysExists -and ($livePPkg.SysSha256 -ieq $parentExpectedSysSha))) {
+                                        $pOemMatch = $true
+                                        $targetParentOem = $pOem
+                                    }
+                                }
+                            }
+                        } elseif ($parentFromBackup) {
+                            if ($pOem -match '(?i)^oem\d+\.inf$') {
+                                $livePPkg = Get-NuddcPublicDriverStorePackageInfo -OemInf $pOem -ExpectedSysFileName $script:NuddcParentSysName
+                                if ($null -ne $livePPkg -and $livePPkg.IsCustomParent -and ($livePPkg.OriginalInf -ieq $parentExpectedOrigInf)) {
+                                    if ([string]::IsNullOrWhiteSpace($parentExpectedSysSha) -or ($livePPkg.SysExists -and ($livePPkg.SysSha256 -ieq $parentExpectedSysSha))) {
+                                        $pOemMatch = $true
+                                        $targetParentOem = $pOem
+                                    }
+                                }
+                            }
+                        } else {
+                            $pOemMatch = $true
+                        }
                         if ($pDev.IsStarted -and ($pSvc -ieq $script:NuddcServiceName) -and $pOemMatch) {
                             $pOk = $true
                             break
@@ -2994,7 +3612,8 @@ function Invoke-NuddcPublicSafeRollbackRestore {
                 if (-not $pOk) {
                     $allParentsOk = $false
                     if (-not $parentFailReason) {
-                        $parentFailReason = "Parent $rbPid did not return to started nuddc_drv ($targetParentOem) state."
+                        $expectParentDesc = if (-not [string]::IsNullOrWhiteSpace($targetParentOem)) { $targetParentOem } else { $parentExpectedOrigInf }
+                        $parentFailReason = "Parent $rbPid did not return to started nuddc_drv ($expectParentDesc) state."
                     }
                     break
                 }
@@ -3008,11 +3627,8 @@ function Invoke-NuddcPublicSafeRollbackRestore {
         $childFailReason = ''
         if (-not $reboot -and $parentVerified) {
             if ($PreSwitchState.PreviousEdition -eq 'Hybrid' -and
-                -not [string]::IsNullOrWhiteSpace($PreSwitchState.KsDriverStoreInf) -and
-                (Test-Path -LiteralPath $PreSwitchState.KsDriverStoreInf -PathType Leaf)) {
-                $targetKsOem = if ($PreSwitchState.PSObject.Properties['KsOemInf'] -and -not [string]::IsNullOrWhiteSpace([string]$PreSwitchState.KsOemInf)) {
-                    (Split-Path -Leaf ([string]$PreSwitchState.KsOemInf).Trim()).ToLowerInvariant()
-                } else { '' }
+                -not [string]::IsNullOrWhiteSpace($ksBindInfPath) -and
+                (Test-Path -LiteralPath $ksBindInfPath -PathType Leaf)) {
                 $ksReady = $false
                 $ksNeedsRestart = $false
                 $triedKsBind = $false
@@ -3038,7 +3654,32 @@ function Invoke-NuddcPublicSafeRollbackRestore {
                             $rkOem = if ($rk.PSObject.Properties['DriverInfPath'] -and $rk.DriverInfPath) {
                                 (Split-Path -Leaf ([string]$rk.DriverInfPath).Trim()).ToLowerInvariant()
                             } else { '' }
-                            $oemMatch = if ($targetKsOem) { ($rkOem -ieq $targetKsOem) } else { $true }
+                            $oemMatch = $false
+                            if ($targetKsOem) {
+                                if ($rkOem -ieq $targetKsOem) {
+                                    $oemMatch = $true
+                                } elseif ($ksFromBackup -and ($rkOem -match '(?i)^oem\d+\.inf$')) {
+                                    $liveKPkg = Get-NuddcPublicDriverStorePackageInfo -OemInf $rkOem -ExpectedSysFileName $script:NuddcKsSysName
+                                    if ($null -ne $liveKPkg -and $liveKPkg.IsCustomChild) {
+                                        if ([string]::IsNullOrWhiteSpace($ksExpectedSysSha) -or ($liveKPkg.SysExists -and ($liveKPkg.SysSha256 -ieq $ksExpectedSysSha))) {
+                                            $oemMatch = $true
+                                            $targetKsOem = $rkOem
+                                        }
+                                    }
+                                }
+                            } elseif ($ksFromBackup) {
+                                if ($rkOem -match '(?i)^oem\d+\.inf$') {
+                                    $liveKPkg = Get-NuddcPublicDriverStorePackageInfo -OemInf $rkOem -ExpectedSysFileName $script:NuddcKsSysName
+                                    if ($null -ne $liveKPkg -and $liveKPkg.IsCustomChild) {
+                                        if ([string]::IsNullOrWhiteSpace($ksExpectedSysSha) -or ($liveKPkg.SysExists -and ($liveKPkg.SysSha256 -ieq $ksExpectedSysSha))) {
+                                            $oemMatch = $true
+                                            $targetKsOem = $rkOem
+                                        }
+                                    }
+                                }
+                            } else {
+                                $oemMatch = $true
+                            }
                             if ($rk.Status -ne 'OK' -or $rk.ProblemCode -ne 0 -or (-not $rk.IsStarted) -or ($rkSvc -ine $script:NuddcKsServiceName) -or (-not $oemMatch)) {
                                 $allOk = $false
                                 break
@@ -3052,7 +3693,7 @@ function Invoke-NuddcPublicSafeRollbackRestore {
                         if (($ri - $ksFirstSeen) -ge 4 -and -not $triedKsBind) {
                             $triedKsBind = $true
                             $maxRi = [Math]::Max($maxRi, [Math]::Min(36, $ri + 10))
-                            $ksBind = Invoke-NuddcPublicBindHardwareId -HardwareId $script:NuddcKsChildHardwareId -InfPath $PreSwitchState.KsDriverStoreInf
+                            $ksBind = Invoke-NuddcPublicBindHardwareId -HardwareId $script:NuddcKsChildHardwareId -InfPath $ksBindInfPath
                             if ($ksBind.RebootRequired) {
                                 $reboot = $true
                                 break
@@ -3099,15 +3740,16 @@ function Invoke-NuddcPublicSafeRollbackRestore {
             Write-Warning ("Rollback parent verification incomplete: {0}" -f $parentFailReason)
         }
 
+        $restoredParentLabel = if (-not [string]::IsNullOrWhiteSpace($targetParentOem)) { $targetParentOem } else { $origParentLabel }
         $fullyRestored = $parentVerified -and $childVerified -and (-not $reboot)
         if ($fullyRestored) {
-            Write-Host ("[OK] Zero-zombie rollback restored previous driver ({0})." -f $PreSwitchState.ParentOemInf) -ForegroundColor Yellow
-            $msg = ("Restored previous driver ({0})." -f $PreSwitchState.ParentOemInf)
+            Write-Host ("[OK] Zero-zombie rollback restored previous driver ({0})." -f $restoredParentLabel) -ForegroundColor Yellow
+            $msg = ("Restored previous driver ({0})." -f $restoredParentLabel)
         } elseif ($reboot) {
-            $msg = if ($childFailReason) { $childFailReason } elseif ($parentFailReason) { $parentFailReason } else { ("Rollback of previous driver ({0}) requires Windows reboot or USB replug." -f $PreSwitchState.ParentOemInf) }
+            $msg = if ($childFailReason) { $childFailReason } elseif ($parentFailReason) { $parentFailReason } else { ("Rollback of previous driver ({0}) requires Windows reboot or USB replug." -f $restoredParentLabel) }
             Write-Warning $msg
         } else {
-            $msg = if ($childFailReason) { $childFailReason } elseif ($parentFailReason) { $parentFailReason } else { ("Rollback of previous driver ({0}) did not fully verify." -f $PreSwitchState.ParentOemInf) }
+            $msg = if ($childFailReason) { $childFailReason } elseif ($parentFailReason) { $parentFailReason } else { ("Rollback of previous driver ({0}) did not fully verify." -f $restoredParentLabel) }
         }
 
         return [PSCustomObject]@{

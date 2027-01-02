@@ -695,12 +695,13 @@ NuddcEvtDeviceD0Exit(
  * 0 B Hot-6). Caller MUST hold DevCtx->ControlLock.
  * Drains stale async ERROR (preserving MarkErrorState=TRUE for the faulted owner while
  * releasing ActiveStreamOwner -> NONE, pools, Alt 0, and PowerRequest), then returns
- * TRUE iff HardwarePresent != 0 && DeviceInD0 != 0 AFTER teardown.
+ * TRUE iff HardwarePresent != 0 && (!RequireD0 || DeviceInD0 != 0) AFTER teardown.
  */
 _Use_decl_annotations_
 __declspec(noinline) BOOLEAN
 NuddcCleanupAsyncErrorIfStaleLocked(
-    PNUDDC_DEVICE_CONTEXT DevCtx
+    PNUDDC_DEVICE_CONTEXT DevCtx,
+    BOOLEAN RequireD0
 )
 {
     if (DevCtx == NULL) {
@@ -727,7 +728,7 @@ NuddcCleanupAsyncErrorIfStaleLocked(
     }
 
     return (ReadAcquire(&DevCtx->HardwarePresent) != 0 &&
-            ReadAcquire(&DevCtx->DeviceInD0) != 0) ? TRUE : FALSE;
+            (!RequireD0 || ReadAcquire(&DevCtx->DeviceInD0) != 0)) ? TRUE : FALSE;
 }
 
 /*
@@ -752,7 +753,7 @@ NuddcEvtErrorCleanupWorkItem(
     }
 
     NuddcAcquireControlLock(devCtx);
-    (void)NuddcCleanupAsyncErrorIfStaleLocked(devCtx);
+    (void)NuddcCleanupAsyncErrorIfStaleLocked(devCtx, FALSE);
     NuddcReleaseControlLock(devCtx);
 }
 

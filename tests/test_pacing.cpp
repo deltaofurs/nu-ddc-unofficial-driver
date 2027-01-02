@@ -268,6 +268,9 @@ NUDDC_TEST(ZeroBiasHampelSpikeGateBipolarRejectionAndZeroDcBias) {
     NUDDC_EXPECT_EQ(NuddcMedian3U32(5U, 5U, 9U), 5U);
     NUDDC_EXPECT_EQ(NuddcMedian3U32(9U, 5U, 5U), 5U);
     NUDDC_EXPECT_EQ(NuddcMedian3U32(5U, 9U, 5U), 5U);
+    NUDDC_EXPECT_EQ(NuddcMedian3U32(0U, 0xFFFFFFFFU, 0x80000000U), 0x80000000U);
+    NUDDC_EXPECT_EQ(NuddcMedian3U32(0xFFFFFFFFU, 0U, 0xFFFFFFFFU), 0xFFFFFFFFU);
+    NUDDC_EXPECT_EQ(NuddcMedian3U32(7U, 7U, 7U), 7U);
 
     /*
      * 1. +/-500ppm bipolar SOF slip rejection (100% rejected, zero perturbation to Rate)
@@ -5951,7 +5954,7 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
         uint8_t  DropD0DuringDrain;
     };
 
-    auto cleanupStaleLocked = [](GateModel& m) -> bool {
+    auto cleanupStaleLocked = [](GateModel& m, bool requireD0) -> bool {
         const uint8_t canTalk = (m.HwPresent != 0U && m.DevInD0 != 0U) ? 1U : 0U;
         if (NuddcShouldRunErrorCleanupTeardown(
                 m.StreamState,
@@ -5962,8 +5965,9 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
                 m.DevInD0,
                 m.CurrentAlt) != 0) {
             const int32_t prevOwner = m.ActiveStreamOwner;
+            const uint8_t hwGone    = (m.HwPresent == 0U) ? 1U : 0U;
             m.TeardownCalls++;
-            if (NuddcShouldMarkAsioShmErrorOnStop(prevOwner, (canTalk == 0U) ? 1U : 0U) != 0) {
+            if (NuddcShouldMarkAsioShmErrorOnStop(prevOwner, hwGone) != 0) {
                 m.AsioShmState = NUDDC_STATE_ERROR;
             }
             /* MarkErrorState=TRUE preserves ERROR while freeing owner/bias/powerReq/Alt0 */
@@ -5981,7 +5985,7 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
                 m.DevInD0 = 0U;
             }
         }
-        return (m.HwPresent != 0U && m.DevInD0 != 0U);
+        return (m.HwPresent != 0U && (!requireD0 || m.DevInD0 != 0U));
     };
 
     /* 1. ASIO faulted into ERROR (workitem not yet run): WASAPI Open/Attach/Start MUST succeed (not BUSY!) */
@@ -5997,7 +6001,7 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
         m.CurrentAlt        = 1U;
         m.AsioShmState      = NUDDC_STATE_RUNNING;
 
-        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m));
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m, true));
         NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
         NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_NONE);
         NUDDC_EXPECT_EQ(m.StreamState, NUDDC_STATE_ERROR);
@@ -6005,7 +6009,7 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
         NUDDC_EXPECT_EQ(m.CurrentAlt, static_cast<uint8_t>(0));
         NUDDC_EXPECT_EQ(m.PowerReqActive, static_cast<uint8_t>(0));
         /* Second call is strictly idempotent (0 redundant teardowns) */
-        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m));
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m, true));
         NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
     }
 
@@ -6022,14 +6026,14 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
         m.CurrentAlt        = 1U;
         m.AsioShmState      = NUDDC_STATE_READY;
 
-        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m));
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m, true));
         NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
         NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_NONE);
         /* Faulted WASAPI did NOT poison idle ASIO SHM when HW remained present */
         NUDDC_EXPECT_EQ(m.AsioShmState, NUDDC_STATE_READY);
     }
 
-    /* 3. Post-cleanup unplug / D3 race (Trap 2A): cleanup returns FALSE -> gate rejects STATUS_DEVICE_REMOVED */
+    /* 3. Post-cleanup unplug / D3 race (Trap 2A): HW-touching gate (RequireD0=true) rejects STATUS_DEVICE_REMOVED */
     {
         GateModel m{};
         m.StreamState       = NUDDC_STATE_ERROR;
@@ -6039,7 +6043,7 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
         m.DevInD0           = 1U;
         m.DropHwDuringDrain = 1U;
 
-        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m));
+        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m, true));
         NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
         NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_NONE);
 
@@ -6049,7 +6053,10 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
         m.DevInD0           = 1U;
         m.DropHwDuringDrain = 0U;
         m.DropD0DuringDrain = 1U;
-        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m));
+        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m, true));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 2U);
+        /* Non-HW-touching Open/Attach gate (RequireD0=false) still allowed while HwPresent==1 in D3 */
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m, false));
         NUDDC_EXPECT_EQ(m.TeardownCalls, 2U);
     }
 
@@ -6064,10 +6071,59 @@ NUDDC_TEST(Stage3_TA_T1_2_CrossOwnerAsyncErrorClientGateCleanupMatrix) {
         m.DevInD0           = 1U;
         m.CurrentAlt        = 1U;
 
-        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m));
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m, true));
         NUDDC_EXPECT_EQ(m.TeardownCalls, 0U);
         NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_ASIO);
         NUDDC_EXPECT_EQ(m.StreamState, NUDDC_STATE_RUNNING);
+    }
+
+    /* 5. RequireD0=FALSE (HwPresent=1, DevInD0=0): non-HW-touching Open/Attach gates succeed in D3 */
+    {
+        /* 5a. Healthy idle device in D3: Open/Attach pass, HW-touching SetFormat/Start reject */
+        GateModel m{};
+        m.StreamState       = NUDDC_STATE_CLOSED;
+        m.ActiveStreamOwner = NUDDC_OWNER_NONE;
+        m.HwPresent         = 1U;
+        m.DevInD0           = 0U;
+        m.KsChildConnected  = 1U;
+
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m, false));
+        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m, true));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 0U);
+
+        /* 5b. Stale async ERROR in D3: drains with canTalkToHw=0 (zero USB Alt I/O) and still passes RequireD0=false */
+        m.StreamState       = NUDDC_STATE_ERROR;
+        m.ActiveStreamOwner = NUDDC_OWNER_ASIO;
+        m.RunningBiasActive = 1U;
+        m.PowerReqActive    = 1U;
+        m.CurrentAlt        = 1U;
+        m.AsioShmState      = NUDDC_STATE_RUNNING;
+
+        NUDDC_EXPECT_TRUE(cleanupStaleLocked(m, false));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
+        NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_NONE);
+        NUDDC_EXPECT_EQ(m.RunningBiasActive, static_cast<uint8_t>(0));
+        NUDDC_EXPECT_EQ(m.PowerReqActive, static_cast<uint8_t>(0));
+        NUDDC_EXPECT_EQ(m.CurrentAlt, static_cast<uint8_t>(1)); /* canTalkToHw==0: no USB Alt 0 transfer */
+        NUDDC_EXPECT_EQ(m.AsioShmState, NUDDC_STATE_ERROR);
+        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m, true));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 1U);
+
+        /* 5c. Surprise unplug during D3 teardown (DropHwDuringDrain=1): RequireD0=false MUST reject */
+        m.StreamState       = NUDDC_STATE_ERROR;
+        m.ActiveStreamOwner = NUDDC_OWNER_WASAPI;
+        m.RunningBiasActive = 1U;
+        m.HwPresent         = 1U;
+        m.DevInD0           = 0U;
+        m.DropHwDuringDrain = 1U;
+
+        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m, false));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 2U);
+        NUDDC_EXPECT_EQ(m.ActiveStreamOwner, NUDDC_OWNER_NONE);
+
+        /* 5d. Absent hardware (HwPresent=0, DevInD0=0): RequireD0=false MUST reject */
+        NUDDC_EXPECT_TRUE(!cleanupStaleLocked(m, false));
+        NUDDC_EXPECT_EQ(m.TeardownCalls, 2U);
     }
 }
 
