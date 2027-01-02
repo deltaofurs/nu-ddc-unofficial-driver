@@ -302,28 +302,40 @@ static __inline int NuddcLiveTuningCasStateMatches(
     return (curStreamState == expectedStreamState) ? 1 : 0;
 }
 
-static __inline void NuddcClampTuningToPoolCeiling(
+static __inline int NuddcClampTuningToPoolCeiling(
     NUDDC_TUNING_PARAMS* tuning,
     uint8_t poolAllocated,
     uint8_t poolMaxUrbMs,
     uint8_t poolOutSlots,
     uint8_t poolMaxFbUrbMs)
 {
+    int clamped = 0;
+
     if (tuning == NULL || poolAllocated == 0U) {
-        return;
+        return 0;
     }
     if (poolMaxUrbMs > 0U && tuning->EffectiveUrbMs > (uint32_t)poolMaxUrbMs) {
         tuning->EffectiveUrbMs = (uint32_t)poolMaxUrbMs;
         tuning->ClampedFlags  |= NUDDC_CLAMP_URB_MS;
+        clamped = 1;
     }
     if (poolOutSlots > 0U && tuning->EffectiveQueueCount > (uint32_t)poolOutSlots) {
         tuning->EffectiveQueueCount = (uint32_t)poolOutSlots;
         tuning->ClampedFlags       |= NUDDC_CLAMP_QUEUE_COUNT;
+        clamped = 1;
     }
     if (poolMaxFbUrbMs > 0U && tuning->EffectiveFbUrbMs > (uint32_t)poolMaxFbUrbMs) {
         tuning->EffectiveFbUrbMs = (uint32_t)poolMaxFbUrbMs;
         tuning->ClampedFlags    |= NUDDC_CLAMP_FB_URB_MS;
+        clamped = 1;
     }
+    if (tuning->PacingMode == NUDDC_PACING_INFRA_BLK16 && tuning->EffectiveUrbMs < 16U) {
+        if ((tuning->ClampedFlags & NUDDC_CLAMP_PACING_MODE) == 0U) {
+            tuning->ClampedFlags |= NUDDC_CLAMP_PACING_MODE;
+            clamped = 1;
+        }
+    }
+    return clamped;
 }
 
 /*

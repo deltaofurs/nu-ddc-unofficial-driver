@@ -4931,15 +4931,17 @@ NuddcStreamStartPrepOutBatchLocked(
     /*
      * TA-T1-1 Trap 1B + TA-T2-3: Enforce active pool ceiling inside SpinLock after
      * StreamState==RUNNING in case a concurrent SET_TUNING_LIVE committed during
-     * PoSetPowerRequest/QueryBusTime, then immediately sync EffectiveOutPoolIdx.
+     * PoSetPowerRequest/QueryBusTime, then immediately sync EffectiveOutPoolIdx and
+     * mark ShmUrbMetaDirty if clamped so ASIO SHM receives the clamped values.
      */
-    NuddcClampTuningToPoolCeiling(
-        &eng->ActiveTuning,
-        eng->PoolAllocated,
-        eng->PoolMaxUrbMs,
-        eng->PoolOutSlots,
-        eng->PoolMaxFbUrbMs
-    );
+    if (NuddcClampTuningToPoolCeiling(
+            &eng->ActiveTuning,
+            eng->PoolAllocated,
+            eng->PoolMaxUrbMs,
+            eng->PoolOutSlots,
+            eng->PoolMaxFbUrbMs) != 0) {
+        eng->ShmUrbMetaDirty = 1U;
+    }
     NuddcRefreshEngineDerivedFlagsLocked(eng);
     targetQueue = eng->ActiveTuning.EffectiveQueueCount;
     if (targetQueue > (uint32_t)eng->PoolOutSlots) {
@@ -6424,18 +6426,13 @@ NuddcStreamApplyLiveTuning(
         );
 
         if (snap.Cas.StreamState == NUDDC_STATE_RUNNING || snap.Cas.StreamState == NUDDC_STATE_STOPPING) {
-            NuddcClampTuningToPoolCeiling(
+            (void)NuddcClampTuningToPoolCeiling(
                 &updated,
                 snap.Cas.PoolAllocated,
                 snap.Cas.PoolMaxUrbMs,
                 snap.Cas.PoolOutSlots,
                 snap.Cas.PoolMaxFbUrbMs
             );
-            if (snap.Cas.PoolAllocated != 0U &&
-                updated.PacingMode == NUDDC_PACING_INFRA_BLK16 &&
-                updated.EffectiveUrbMs < 16U) {
-                updated.ClampedFlags |= NUDDC_CLAMP_PACING_MODE;
-            }
         }
 
         {

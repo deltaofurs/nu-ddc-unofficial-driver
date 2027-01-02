@@ -1932,6 +1932,68 @@ NUDDC_TEST(Stage5_CU_T1_2_CustomExpectedDpcCoreCollisionDiag) {
         NUDDC_EXPECT_EQ(r.status, CpuTopologyDiagStatus::Healthy);
         NUDDC_EXPECT_FALSE(r.isWarn);
     }
+
+    /* 2i. Generic unpinned PC (expectedDpcCore == NUDDC_CPU_UNCHANGED) & DPC-on-#0 & 3-CPU preferCpu */
+    {
+        CpuTopologySnapshot uniform8{};
+        uniform8.cpuSetQueryOk    = true;
+        uniform8.affinityOk       = true;
+        uniform8.isHybrid         = false;
+        uniform8.logicalCpuCount  = 8U;
+        uniform8.pCoreMask        = 0xFFULL;
+        uniform8.procAffinityMask = 0xFFULL;
+        uniform8.sysAffinityMask  = 0xFFULL;
+
+        /* Unpinned generic PC: target #1 idle MUST NOT false-warn */
+        const CpuTopologyDiagResult rUnpinned1 =
+            EvaluateCpuTopologyDiag(uniform8, 1U, false, 0U, false, NUDDC_CPU_UNCHANGED);
+        NUDDC_EXPECT_EQ(rUnpinned1.status, CpuTopologyDiagStatus::Healthy);
+        NUDDC_EXPECT_FALSE(rUnpinned1.isWarn);
+
+        /* Unpinned generic PC: target #0 & live #0 MUST warn cleanly WITHOUT '#4294967295' */
+        const CpuTopologyDiagResult rUnpinnedTarget0 =
+            EvaluateCpuTopologyDiag(uniform8, 0U, false, 0U, false, NUDDC_CPU_UNCHANGED);
+        NUDDC_EXPECT_EQ(rUnpinnedTarget0.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(rUnpinnedTarget0.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(rUnpinnedTarget0.summary));
+        NUDDC_EXPECT_TRUE(rUnpinnedTarget0.summary.find("4294967295") == std::string::npos);
+
+        const CpuTopologyDiagResult rUnpinnedLive0 =
+            EvaluateCpuTopologyDiag(uniform8, NUDDC_CPU_UNCHANGED, true, 0U, false, NUDDC_CPU_UNCHANGED);
+        NUDDC_EXPECT_EQ(rUnpinnedLive0.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(rUnpinnedLive0.isWarn);
+        NUDDC_EXPECT_TRUE(isPureAscii(rUnpinnedLive0.summary));
+        NUDDC_EXPECT_TRUE(rUnpinnedLive0.summary.find("4294967295") == std::string::npos);
+
+        /* Observed xHCI DPC on CPU #0: MUST NOT emit duplicate '#0/#0' */
+        const CpuTopologyDiagResult rDpc0Target0 =
+            EvaluateCpuTopologyDiag(uniform8, 0U, false, 0U, false, 0U);
+        NUDDC_EXPECT_EQ(rDpc0Target0.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(rDpc0Target0.isWarn);
+        NUDDC_EXPECT_TRUE(rDpc0Target0.summary.find("#0/#0") == std::string::npos);
+
+        const CpuTopologyDiagResult rDpc0Live0 =
+            EvaluateCpuTopologyDiag(uniform8, NUDDC_CPU_UNCHANGED, true, 0U, false, 0U);
+        NUDDC_EXPECT_EQ(rDpc0Live0.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(rDpc0Live0.isWarn);
+        NUDDC_EXPECT_TRUE(rDpc0Live0.summary.find("#0/#0") == std::string::npos);
+
+        /* 3-CPU system with expectedDpcCore == 2 MUST recommend valid CPU #1 (NOT non-existent #3) */
+        CpuTopologySnapshot uniform3{};
+        uniform3.cpuSetQueryOk    = true;
+        uniform3.affinityOk       = true;
+        uniform3.isHybrid         = false;
+        uniform3.logicalCpuCount  = 3U;
+        uniform3.pCoreMask        = 0x7ULL;
+        uniform3.procAffinityMask = 0x7ULL;
+        uniform3.sysAffinityMask  = 0x7ULL;
+
+        const CpuTopologyDiagResult r3Cpu = EvaluateCpuTopologyDiag(uniform3, 2U, false, 0U, false, 2U);
+        NUDDC_EXPECT_EQ(r3Cpu.status, CpuTopologyDiagStatus::TargetCollidesOsOrXhci);
+        NUDDC_EXPECT_TRUE(r3Cpu.isWarn);
+        NUDDC_EXPECT_TRUE(r3Cpu.summary.find("prefer CPU #1") != std::string::npos);
+        NUDDC_EXPECT_TRUE(r3Cpu.summary.find("prefer CPU #3") == std::string::npos);
+    }
 }
 
 NUDDC_TEST_MAIN("test_ctl_core")

@@ -5898,14 +5898,14 @@ NUDDC_TEST(Stage3_TA_T1_1_LiveTuningCasStreamStateAndStartPoolClamp) {
         t.ClampedFlags        = 0U;
 
         /* Unallocated pool (PoolAllocated==0): untouched */
-        NuddcClampTuningToPoolCeiling(&t, 0U, 2U, 3U, 8U);
+        NUDDC_EXPECT_EQ(NuddcClampTuningToPoolCeiling(&t, 0U, 2U, 3U, 8U), 0);
         NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 4U);
         NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 6U);
         NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 16U);
         NUDDC_EXPECT_EQ(t.ClampedFlags, 0U);
 
         /* Allocated retained pool (PoolMaxUrbMs=2, PoolOutSlots=3, PoolMaxFbUrbMs=8): all 3 clamped + flags */
-        NuddcClampTuningToPoolCeiling(&t, 1U, 2U, 3U, 8U);
+        NUDDC_EXPECT_EQ(NuddcClampTuningToPoolCeiling(&t, 1U, 2U, 3U, 8U), 1);
         NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 2U);
         NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
         NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 8U);
@@ -5915,11 +5915,23 @@ NUDDC_TEST(Stage3_TA_T1_1_LiveTuningCasStreamStateAndStartPoolClamp) {
 
         /* Values already within pool ceiling: 0 extra clamp flags */
         t.ClampedFlags = 0U;
-        NuddcClampTuningToPoolCeiling(&t, 1U, 4U, 4U, 16U);
+        NUDDC_EXPECT_EQ(NuddcClampTuningToPoolCeiling(&t, 1U, 4U, 4U, 16U), 0);
         NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 2U);
         NUDDC_EXPECT_EQ(t.EffectiveQueueCount, 3U);
         NUDDC_EXPECT_EQ(t.EffectiveFbUrbMs, 8U);
         NUDDC_EXPECT_EQ(t.ClampedFlags, 0U);
+
+        /* INFRA_BLK16 clamped below 16 ms MUST also set NUDDC_CLAMP_PACING_MODE */
+        t.PacingMode          = NUDDC_PACING_INFRA_BLK16;
+        t.EffectiveUrbMs      = 16U;
+        t.EffectiveQueueCount = 3U;
+        t.EffectiveFbUrbMs    = 8U;
+        t.ClampedFlags        = 0U;
+        NUDDC_EXPECT_EQ(NuddcClampTuningToPoolCeiling(&t, 1U, 8U, 4U, 16U), 1);
+        NUDDC_EXPECT_EQ(t.EffectiveUrbMs, 8U);
+        NUDDC_EXPECT_EQ(
+            t.ClampedFlags,
+            static_cast<uint32_t>(NUDDC_CLAMP_URB_MS | NUDDC_CLAMP_PACING_MODE));
     }
 }
 

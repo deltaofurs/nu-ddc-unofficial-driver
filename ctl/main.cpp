@@ -986,8 +986,11 @@ bool ReadRegDwordFromKey(HKEY hKey, const wchar_t* valueName, DWORD& outVal) {
     return true;
 }
 
-bool QueryRegBinaryU64Open(HKEY hKey, const wchar_t* valueName, uint64_t& outVal) {
+bool QueryRegBinaryU64Open(HKEY hKey, const wchar_t* valueName, uint64_t& outVal, bool* outHasUpperGroupBits = nullptr) {
     outVal = 0ULL;
+    if (outHasUpperGroupBits != nullptr) {
+        *outHasUpperGroupBits = false;
+    }
     if (hKey == nullptr) {
         return false;
     }
@@ -1001,6 +1004,14 @@ bool QueryRegBinaryU64Open(HKEY hKey, const wchar_t* valueName, uint64_t& outVal
     const size_t nBytes = (cb < 8U) ? static_cast<size_t>(cb) : 8U;
     for (size_t b = 0U; b < nBytes; ++b) {
         outVal |= (static_cast<uint64_t>(buf[b]) << (b * 8U));
+    }
+    if (outHasUpperGroupBits != nullptr && cb > 8U) {
+        for (size_t b = 8U; b < static_cast<size_t>(cb); ++b) {
+            if (buf[b] != 0U) {
+                *outHasUpperGroupBits = true;
+                break;
+            }
+        }
     }
     return true;
 }
@@ -1118,7 +1129,7 @@ int PrintDiagReport(uint32_t deviceIndex,
     FlushOut(sb);
 
     /* 0. Live kernel version, IOCTL parity, TESTSIGNING, COM & stale-DLL audit */
-    uint32_t expectedDpcCore  = 1U;
+    uint32_t expectedDpcCore  = NUDDC_CPU_UNCHANGED;
     bool     hasPinnedXhciIrq = false;
     {
         const KernelIoctlProbeResult ioctlProbe = ClassifyKernelIoctlProbes(
@@ -1300,11 +1311,12 @@ int PrintDiagReport(uint32_t deviceIndex,
                 bool hasDevPolicy = false;
                 uint64_t affMask = 0ULL;
                 bool hasAffMask = false;
+                bool hasUpperGroupBits = false;
                 HKEY hAffKey = nullptr;
                 if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, affKey.c_str(), 0,
                                   KEY_QUERY_VALUE, &hAffKey) == ERROR_SUCCESS) {
                     hasDevPolicy = ReadRegDwordFromKey(hAffKey, L"DevicePolicy", devPolicy);
-                    hasAffMask   = QueryRegBinaryU64Open(hAffKey, L"AssignmentSetOverride", affMask);
+                    hasAffMask   = QueryRegBinaryU64Open(hAffKey, L"AssignmentSetOverride", affMask, &hasUpperGroupBits);
                     RegCloseKey(hAffKey);
                 }
                 const std::string pciUtf8 = WideToUtf8(pciId);
@@ -1315,7 +1327,7 @@ int PrintDiagReport(uint32_t deviceIndex,
                 if (hasDevPolicy && devPolicy == 4U && hasAffMask) {
                     uint32_t pinnedCore = 0U;
                     sb.PutStr("Pinned (Policy=4, Mask=0x").PutHex(affMask, true);
-                    if (TryResolvePinnedSingleCpuFromMask(affMask, pinnedCore)) {
+                    if (!hasUpperGroupBits && TryResolvePinnedSingleCpuFromMask(affMask, pinnedCore)) {
                         expectedDpcCore  = pinnedCore;
                         hasPinnedXhciIrq = true;
                         sb.PutStr(", CPU #").PutU32(pinnedCore);
@@ -1661,7 +1673,7 @@ int PrintDiagReport(uint32_t deviceIndex,
                         cpuNote = "; invalid CPU";
                     } else if (asioInfo.ActiveAsioCpuIndex == 0U) {
                         cpuNote = "; COLLIDES with OS CPU #0";
-                    } else if (asioInfo.ActiveAsioCpuIndex == expectedDpcCore) {
+                    } else if (expectedDpcCore < 64U && asioInfo.ActiveAsioCpuIndex == expectedDpcCore) {
                         cpuNote = "; COLLIDES with xHCI DPC core";
                     } else {
                         cpuNote = "; CPU mismatch";

@@ -2664,9 +2664,19 @@ CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
             res.status = CpuTopologyDiagStatus::TargetCollidesOsOrXhci;
             res.isWarn = true;
             if (liveAsioCpu == 0U) {
-                msg.PutStr("Live ASIO worker running on OS timer CPU #0 (target ");
-                PutTargetCpuTag(msg, targetAsioCpu);
-                msg.PutStr("; collides with OS/xHCI DPC #").PutU32(expectedDpcCore).PutStr(")!");
+                if (expectedDpcCore == 0U) {
+                    msg.PutStr("Live ASIO worker running on OS/xHCI DPC CPU #0 (target ");
+                    PutTargetCpuTag(msg, targetAsioCpu);
+                    msg.PutStr(")!");
+                } else if (expectedDpcCore < 64U) {
+                    msg.PutStr("Live ASIO worker running on OS timer CPU #0 (target ");
+                    PutTargetCpuTag(msg, targetAsioCpu);
+                    msg.PutStr("; collides with OS/xHCI DPC #").PutU32(expectedDpcCore).PutStr(")!");
+                } else {
+                    msg.PutStr("Live ASIO worker running on OS timer CPU #0 (target ");
+                    PutTargetCpuTag(msg, targetAsioCpu);
+                    msg.PutStr(")!");
+                }
             } else {
                 msg.PutStr("Live ASIO worker running on CPU #").PutU32(liveAsioCpu)
                    .PutStr(" collides with xHCI DPC core #").PutU32(expectedDpcCore)
@@ -2698,12 +2708,20 @@ CpuTopologyDiagResult EvaluateCpuTopologyDiag(const CpuTopologySnapshot& topo,
         (effTarget == 0U || (expectedDpcCore < 64U && effTarget == expectedDpcCore))) {
         constexpr uint32_t kPreferredSeparatedCpu = 2U;
         const uint32_t     preferCpu =
-            (expectedDpcCore == kPreferredSeparatedCpu) ? 3U : kPreferredSeparatedCpu;
+            (expectedDpcCore == kPreferredSeparatedCpu)
+                ? ((topo.logicalCpuCount >= 4U) ? 3U : 1U)
+                : kPreferredSeparatedCpu;
         res.status = CpuTopologyDiagStatus::TargetCollidesOsOrXhci;
         res.isWarn = true;
-        msg.PutStr("Target ASIO CPU #").PutU32(effTarget)
-           .PutStr(" collides with OS/xHCI core (#0/#").PutU32(expectedDpcCore)
-           .PutStr("; prefer CPU #").PutU32(preferCpu).PutStr(").");
+        msg.PutStr("Target ASIO CPU #").PutU32(effTarget);
+        if (expectedDpcCore == 0U) {
+            msg.PutStr(" collides with OS/xHCI core #0 (prefer CPU #").PutU32(preferCpu).PutStr(").");
+        } else if (expectedDpcCore < 64U) {
+            msg.PutStr(" collides with OS/xHCI core (#0/#").PutU32(expectedDpcCore)
+               .PutStr("; prefer CPU #").PutU32(preferCpu).PutStr(").");
+        } else {
+            msg.PutStr(" collides with OS timer core #0 (prefer CPU #").PutU32(preferCpu).PutStr(").");
+        }
         res.summary = msg.ToString();
         return res;
     }

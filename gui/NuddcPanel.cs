@@ -11745,6 +11745,17 @@ namespace NuddcPanel
                 failures.Add("Friendly error formatter missed SAFETY BLOCK Japanese guidance: " + mSafety);
             }
 
+            string mCollision = DriverService.FormatFriendlySwitchError(
+                "Hybrid版へ切り替え",
+                1,
+                "Same-INF bound collision release returned RebootRequired (3010) before staging Hybrid package (oem10.inf (nuddc_hybrid.inf)).",
+                string.Empty);
+            if (mCollision.IndexOf("再起動なしで切り替えできませんでした", StringComparison.Ordinal) < 0 ||
+                mCollision.IndexOf("foobar2000", StringComparison.Ordinal) < 0)
+            {
+                failures.Add("Friendly error formatter missed TA-T1-6 Same-INF RebootRequired guidance: " + mCollision);
+            }
+
             string rawUnknown = "発生場所 C:\\x.ps1:10\n+ throw 'boom'\n[FAIL] Custom unexpected reason 42\n+ CategoryInfo : NotSpecified";
             string m5 = DriverService.FormatFriendlySwitchError("ドライバ切替", 1, rawUnknown, rawUnknown);
             if (m5.IndexOf("Custom unexpected reason 42", StringComparison.Ordinal) < 0 ||
